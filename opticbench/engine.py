@@ -1,0 +1,871 @@
+"""Persistent warm LensBench MCP stdio worker & automated sweep engine."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .compiler import CompiledBench, compile_bench, make_air_baseline_spec
+from .metrics import MetricContext, MetricRegistry, get_default_registry
+from .models import BenchSpec, PlotOptions, SweepAxis, SweepRequest
+from .plotting import compute_layout_data, compute_spot_data
+
+DEFAULT_LB_EXE = Path(os.environ.get("LENSBENCH_EXE", r"E:\LensBench\bridge\lb.exe"))
+
+# Capability matrix: which metrics are valid under afocal mode
+AFOCAL_BLOCKED_METRICS = {
+    "huygens_psf_peak",
+    "huygens_main_lobe_um",
+    "encircled_80_um",
+    "encircled_99_um",
+    "relative_illumination",
+    "focal_shift_um",
+}
+
+
+class LensBenchMcpWorker:
+    """Single-writer persistent `lb.exe mcp` client with watchdog auto-restart."""
+
+    def __init__(self, workspace_root: Path, lb_exe: Path = DEFAULT_LB_EXE):
+        self.workspace_root = workspace_root.resolve()
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        self.lb_exe = lb_exe
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._req_id = 0
+        self.server_info: dict[str, Any] = {}
+        self.started_at: float | None = None
+
+    def _start_locked(self) -> None:
+        self._stop_locked()
+        if not self.lb_exe.exists():
+            raise RuntimeError(f"未找到 LensBench 可执行文件: {self.lb_exe}")
+        self._proc = subprocess.Popen(
+            [str(self.lb_exe), "mcp", "--root", str(self.workspace_root)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._req_id = 0
+        resp = self._rpc_locked(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "opticbench", "version": "0.1.0"},
+            },
+            timeout=60.0,
+        )
+        self.server_info = resp.get("result", {}).get("serverInfo", {})
+        self._notify_locked("notifications/initialized")
+        self.started_at = time.time()
+
+    def _stop_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+    def _ensure_alive_locked(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            self._start_locked()
+
+    def _notify_locked(self, method: str, params: dict[str, Any] | None = None) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+
+    def _rpc_locked(self, method: str, params: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        self._req_id += 1
+        req_id = self._req_id
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+
+        result_holder: list[dict[str, Any]] = []
+        err_holder: list[Exception] = []
+
+        def _reader() -> None:
+            try:
+                assert self._proc is not None and self._proc.stdout is not None
+                while True:
+                    line = self._proc.stdout.readline()
+                    if not line:
+                        err_holder.append(RuntimeError("LensBench MCP 进程意外退出"))
+                        return
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if payload.get("id") == req_id:
+                        result_holder.append(payload)
+                        return
+            except Exception as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        if t.is_alive():
+            self._stop_locked()
+            raise TimeoutError(f"LensBench MCP 调用 {method} 超时 ({timeout}s)，引擎已自动重启")
+        if err_holder:
+            self._stop_locked()
+            raise err_holder[0]
+        if not result_holder:
+            self._stop_locked()
+            raise RuntimeError("LensBench MCP 未返回有效响应")
+        return result_holder[0]
+
+    def warmup(self) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_alive_locked()
+            return {"ok": True, "serverInfo": self.server_info, "started_at": self.started_at}
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def call_tool_raw(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_alive_locked()
+            resp = self._rpc_locked(
+                "tools/call",
+                {"name": name, "arguments": arguments or {}},
+                timeout=timeout,
+            )
+            if "error" in resp:
+                raise RuntimeError(f"MCP error ({name}): {resp['error']}")
+            return resp.get("result", {})
+
+    @staticmethod
+    def parse_mcp_result(result: dict[str, Any]) -> dict[str, Any]:
+        """Extract structuredContent / JSON text / images from an MCP tool result."""
+        out: dict[str, Any] = {
+            "isError": bool(result.get("isError", False)),
+            "text": "",
+            "data": None,
+            "evidence": None,
+            "images": [],
+        }
+        sc = result.get("structuredContent")
+        if isinstance(sc, dict):
+            out["data"] = sc.get("data", sc)
+            out["evidence"] = sc.get("evidence") or (sc.get("data", {}).get("evidence") if isinstance(sc.get("data"), dict) else None)
+            if isinstance(sc.get("text"), str):
+                out["text"] = sc["text"]
+
+        texts: list[str] = []
+        for item in result.get("content", []):
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "text":
+                txt = item.get("text", "")
+                texts.append(txt)
+                if out["data"] is None:
+                    try:
+                        parsed = json.loads(txt)
+                        if isinstance(parsed, dict):
+                            out["data"] = parsed.get("data", parsed)
+                            if parsed.get("evidence"):
+                                out["evidence"] = parsed["evidence"]
+                    except json.JSONDecodeError:
+                        pass
+            elif itype == "image":
+                out["images"].append(
+                    {"mimeType": item.get("mimeType", "image/png"), "data": item.get("data", "")}
+                )
+        if not out["text"] and texts:
+            out["text"] = "\n".join(texts)
+        return out
+
+    def run_session_batch(self, lens_text: str, job_dir: Path, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+        """Atomically write isolated job model.lens, open it in MCP, and run a batch of tools under single-writer lock."""
+        job_dir.mkdir(parents=True, exist_ok=True)
+        lens_path = job_dir / "model.lens"
+        lens_path.write_text(lens_text, encoding="utf-8")
+        rel_lens = lens_path.resolve().relative_to(self.workspace_root).as_posix()
+
+        with self._lock:
+            self._ensure_alive_locked()
+            open_res = self._rpc_locked("tools/call", {"name": "open", "arguments": {"path": rel_lens}})
+            parsed_open = self.parse_mcp_result(open_res.get("result", {}))
+            if parsed_open["isError"]:
+                raise RuntimeError(f"LensBench 打开光路失败: {parsed_open['text']}")
+
+            outputs: list[dict[str, Any]] = []
+            for tool_name, tool_args in calls:
+                # Normalize any output file path relative to workspace_root
+                args_copy = dict(tool_args)
+                if "out" in args_copy and args_copy["out"]:
+                    p = Path(args_copy["out"])
+                    if p.is_absolute():
+                        args_copy["out"] = p.resolve().relative_to(self.workspace_root).as_posix()
+                res = self._rpc_locked("tools/call", {"name": tool_name, "arguments": args_copy})
+                outputs.append(self.parse_mcp_result(res.get("result", {})))
+            return outputs
+
+
+def _extract_scalar_from_analysis(
+    metric: str,
+    results_map: dict[str, dict[str, Any]],
+    field_index: int = 0,
+    mtf_freq: float = 30.0,
+) -> float | None:
+    """Extract clean scalar value from LensBench structured analysis outputs."""
+    def _first_num(obj: Any, keys: list[str]) -> float | None:
+        if isinstance(obj, dict):
+            for k in keys:
+                if k in obj and isinstance(obj[k], (int, float)):
+                    return float(obj[k])
+        return None
+
+    if metric == "effl_mm":
+        d = (results_map.get("paraxial") or {}).get("data") or {}
+        return _first_num(d, ["EFFL", "effl"])
+
+    if metric == "bfl_mm":
+        d = (results_map.get("paraxial") or {}).get("data") or {}
+        return _first_num(d, ["BFL", "bfl"])
+
+    if metric == "totr_mm":
+        d = (results_map.get("paraxial") or {}).get("data") or {}
+        return _first_num(d, ["TOTR", "totr"])
+
+    if metric == "fno":
+        d = (results_map.get("paraxial") or {}).get("data") or {}
+        return _first_num(d, ["FNO", "fno"])
+
+    if metric in ("rms_spot_um", "geo_spot_um"):
+        d = (results_map.get("spot") or {}).get("data") or {}
+        poly_key = "poly_rms" if metric == "rms_spot_um" else "poly_geo"
+        arr = d.get(poly_key)
+        if isinstance(arr, list) and arr:
+            idx = min(field_index, len(arr) - 1)
+            if isinstance(arr[idx], (int, float)):
+                return float(arr[idx])
+        mat_key = "rms" if metric == "rms_spot_um" else "geo"
+        mat = d.get(mat_key)
+        if isinstance(mat, list) and mat:
+            row = mat[min(field_index, len(mat) - 1)]
+            if isinstance(row, list) and row and isinstance(row[0], (int, float)):
+                return float(row[0])
+        return _first_num(d, ["rms_um", "max_rms_um"] if metric == "rms_spot_um" else ["geo_um", "max_geo_um"])
+
+    if metric in ("strehl", "psf_peak", "psf_airy_um"):
+        d = (results_map.get("psf") or {}).get("data") or {}
+        if metric == "psf_airy_um":
+            return _first_num(d, ["airy_um", "airy_radius_um"])
+        return _first_num(d, ["strehl", "peak", "peak_intensity"])
+
+    if metric in ("huygens_psf_peak", "huygens_main_lobe_um"):
+        d = (results_map.get("huygens_psf") or {}).get("data") or {}
+        if metric == "huygens_psf_peak":
+            return _first_num(d, ["strehl", "peak", "peak_intensity"])
+        xs = d.get("x_um")
+        grid = d.get("psf")
+        if isinstance(xs, list) and isinstance(grid, list) and grid and isinstance(grid[0], list):
+            arr2d = np.asarray(grid, dtype=float)
+            xarr = np.asarray(xs, dtype=float)
+            r_idx, c_idx = np.unravel_index(int(np.argmax(arr2d)), arr2d.shape)
+            row = arr2d[r_idx, :]
+            pk = float(row[c_idx])
+            if pk > 0 and len(xarr) == len(row):
+                right = row[c_idx:]
+                below = np.where(right < 0.01 * pk)[0]
+                if len(below) > 0:
+                    return float(abs(xarr[c_idx + int(below[0])] - xarr[c_idx]))
+        return _first_num(d, ["airy_um", "airy_radius_um", "fwhm_um"])
+
+    if metric in ("mtf_t", "mtf_s"):
+        d = (results_map.get("mtf") or {}).get("data") or {}
+        is_t = metric == "mtf_t"
+        # Check summary table first (LensBench `mtf` with `freqs=[f]` returns `table`)
+        tbl = d.get("table")
+        if isinstance(tbl, list) and tbl:
+            # Match field_index (0-based) or take first matching row
+            row = tbl[min(field_index, len(tbl) - 1)]
+            if isinstance(row, dict):
+                v = _first_num(row, ["tan", "T", "t", "mtf_t"] if is_t else ["sag", "S", "s", "mtf_s"])
+                if v is not None:
+                    return v
+        # Fallback: interpolate from `freq` + `fields[i]` curves
+        freqs = d.get("freq") or d.get("freqs")
+        fields = d.get("fields")
+        if isinstance(freqs, list) and isinstance(fields, list) and fields:
+            fobj = fields[min(field_index, len(fields) - 1)]
+            if isinstance(fobj, dict):
+                vals = fobj.get("tan" if is_t else "sag") or fobj.get("t" if is_t else "s") or fobj.get("T" if is_t else "S")
+                if isinstance(vals, list) and len(vals) == len(freqs) and freqs:
+                    return float(np.interp(mtf_freq, np.asarray(freqs, dtype=float), np.asarray(vals, dtype=float)))
+        return None
+
+    if metric in ("field_curvature_t_mm", "field_curvature_s_mm", "astigmatism_mm", "distortion_pct"):
+        d = (results_map.get("field_curvature") or {}).get("data") or {}
+        tan_mat = d.get("tan")
+        sag_mat = d.get("sag")
+        dist_arr = d.get("distortion")
+        if metric == "distortion_pct":
+            if isinstance(dist_arr, list) and dist_arr:
+                # Could be list of floats or list of lists
+                flat = dist_arr[0] if isinstance(dist_arr[0], list) else dist_arr
+                nums = [float(x) for x in flat if isinstance(x, (int, float))]
+                if nums:
+                    return max(nums, key=abs)
+            return _first_num(d, ["max_distortion_pct", "max_abs_distortion_pct"])
+
+        def _pick_curve_end(mat: Any) -> float | None:
+            if not isinstance(mat, list) or not mat:
+                return None
+            curve = mat[0] if isinstance(mat[0], list) else mat
+            nums = [float(x) for x in curve if isinstance(x, (int, float))]
+            return nums[-1] if nums else None
+
+        tv = _pick_curve_end(tan_mat)
+        sv = _pick_curve_end(sag_mat)
+        if metric == "field_curvature_t_mm":
+            return tv
+        if metric == "field_curvature_s_mm":
+            return sv
+        if metric == "astigmatism_mm" and tv is not None and sv is not None:
+            return abs(tv - sv)
+        return None
+
+    if metric == "focal_shift_um":
+        d = (results_map.get("focal_shift") or {}).get("data") or {}
+        v = _first_num(d, ["range_um", "max_shift_um", "peak_to_valley_um", "span_um"])
+        if v is not None:
+            return v
+        shifts = d.get("shift_um")
+        if isinstance(shifts, list) and shifts:
+            nums = [float(x) for x in shifts if isinstance(x, (int, float))]
+            if nums:
+                return float(max(nums) - min(nums))
+        return None
+
+    if metric in ("wavefront_rms_waves", "wavefront_pv_waves"):
+        d = (results_map.get("zernike") or {}).get("data") or {}
+        if metric == "wavefront_rms_waves":
+            v = _first_num(d, ["rms_waves", "rms_wave", "opd_rms_waves", "rms", "fit_rms"])
+            if v is not None:
+                return v
+            coefs = d.get("coef")
+            if isinstance(coefs, list) and len(coefs) > 1:
+                # Approximate RMS from Fringe/Standard coeffs excluding piston (idx 0)
+                return float(np.sqrt(np.mean(np.square(np.asarray(coefs[1:], dtype=float)))))
+            return None
+        return _first_num(d, ["pv_waves", "pv_wave", "opd_pv_waves", "pv"])
+
+    if metric in ("encircled_80_um", "encircled_99_um"):
+        d = (results_map.get("encircled_energy") or {}).get("data") or {}
+        target_frac = 0.80 if metric == "encircled_80_um" else 0.99
+        radii = d.get("radius_um")
+        curves = d.get("ee") or d.get("energy") or d.get("curves")
+        if isinstance(radii, list) and isinstance(curves, list) and curves:
+            curve = curves[min(field_index, len(curves) - 1)]
+            if isinstance(curve, list) and len(curve) == len(radii):
+                for r_val, e_val in zip(radii, curve):
+                    if isinstance(e_val, (int, float)) and e_val >= target_frac:
+                        return float(r_val)
+                return float(radii[-1])
+        fields = d.get("fields") or []
+        if isinstance(fields, list) and fields:
+            fobj = fields[min(field_index, len(fields) - 1)]
+            return _first_num(fobj, ["r80_um", "radius_80_um"] if metric == "encircled_80_um" else ["r99_um", "r90_um"])
+        return None
+
+    if metric == "relative_illumination":
+        d = (results_map.get("relative_illumination") or {}).get("data") or {}
+        v = _first_num(d, ["min_ri", "min_relative_illumination", "edge_ri"])
+        if v is not None:
+            return v
+        ri_arr = d.get("ri")
+        if isinstance(ri_arr, list) and ri_arr:
+            nums = [float(x) for x in ri_arr if isinstance(x, (int, float))]
+            if nums:
+                return float(min(nums))
+        return None
+
+    return None
+
+
+def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpec:
+    """Return a mutated copy of BenchSpec with a single sweep axis set to `value`."""
+    s = copy.deepcopy(spec)
+    if axis.target == "source":
+        if axis.param == "wavelength_um":
+            s.source.wavelengths_um[s.source.primary_index] = float(value)
+        elif axis.param == "aperture_value":
+            s.source.aperture_value = float(value)
+        elif axis.param == "object_distance_mm":
+            s.source.object_distance_mm = float(value)
+        else:
+            raise ValueError(f"不支持的光源扫描参数: {axis.param}")
+    elif axis.target == "image_plane":
+        if axis.param == "distance_mm":
+            s.image_plane.auto_focus = False
+            s.image_plane.distance_mm = float(value)
+        else:
+            raise ValueError(f"不支持的像面扫描参数: {axis.param}")
+    elif axis.target == "chamber":
+        ch = s.image_plane.chamber
+        if axis.param == "air_gap_before_mm":
+            ch.air_gap_before_mm = float(value)
+        elif axis.param == "wall.thickness_mm":
+            ch.wall.thickness_mm = float(value)
+        elif axis.param == "wall.tilt_x_deg":
+            ch.wall.tilt_x_deg = float(value)
+        elif axis.param == "wall.tilt_y_deg":
+            ch.wall.tilt_y_deg = float(value)
+        elif axis.param == "custom_medium_nd":
+            ch.medium = "custom"
+            ch.custom_medium_nd = float(value)
+        elif axis.param == "depth_in_medium_mm":
+            s.image_plane.auto_focus = False
+            ch.depth_in_medium_mm = float(value)
+        else:
+            raise ValueError(f"不支持的成像环境扫描参数: {axis.param}")
+    elif axis.target == "element":
+        el = next((e for e in s.elements if e.id == axis.element_id), None)
+        if el is None:
+            raise ValueError(f"未找到元件 {axis.element_id}")
+        if axis.param == "spacing_before_mm":
+            el.spacing_before_mm = float(value)
+        elif axis.param == "pose.dx_mm":
+            el.pose.dx_mm = float(value)
+        elif axis.param == "pose.dy_mm":
+            el.pose.dy_mm = float(value)
+        elif axis.param == "pose.tx_deg":
+            el.pose.tx_deg = float(value)
+        elif axis.param == "pose.ty_deg":
+            el.pose.ty_deg = float(value)
+        elif axis.param == "pose.tz_deg":
+            el.pose.tz_deg = float(value)
+        elif axis.param == "params.f_mm":
+            el.params["f_mm"] = float(value)
+        elif axis.param == "params.base_angle_deg":
+            el.params["base_angle_deg"] = float(value)
+        else:
+            raise ValueError(f"不支持的元件扫描参数: {axis.param}")
+    return s
+
+
+class SimulationService:
+    """High-level optical analysis, Air-vs-Chamber comparison, and 1D/2D sweep orchestrator."""
+
+    def __init__(self, worker: LensBenchMcpWorker, jobs_root: Path, registry: MetricRegistry | None = None):
+        self.worker = worker
+        self.jobs_root = jobs_root.resolve()
+        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        self.registry = registry or get_default_registry(self.jobs_root.parent)
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._dedup: dict[str, str] = {}
+
+    @staticmethod
+    def _build_layout_view(opts: PlotOptions) -> str:
+        parts = [f"rays={opts.layout_rays}", f"color={opts.layout_color}", "numbers=on"]
+        if opts.layout_fold:
+            parts.append("fold=on")
+        return " ".join(parts)
+
+    @staticmethod
+    def _build_spot_view(opts: PlotOptions) -> str:
+        if opts.spot_mode == "spot_density":
+            return f"rays={opts.spot_density_rays} ref={opts.spot_ref} scale={opts.spot_density_scale}"
+        return f"rings={opts.spot_rings} ref={opts.spot_ref}"
+
+    def render_single_plot(self, spec: BenchSpec, kind: str, options: PlotOptions | None = None) -> dict[str, Any]:
+        """Fast single-plot refresh when user adjusts ray count, rings, color mode, or spot_density."""
+        import base64
+        opts = options or PlotOptions()
+        compiled: CompiledBench = compile_bench(spec)
+        job_id = f"plt-{uuid.uuid4().hex[:8]}"
+        job_dir = self.jobs_root / job_id
+
+        if kind == "layout":
+            out_file = job_dir / "layout.svg"
+            view_str = self._build_layout_view(opts)
+            calls = [("plot", {"kind": "layout", "out": str(out_file), "view": view_str})]
+            res = self.worker.run_session_batch(compiled.lens_text, job_dir, calls)[0]
+            if res.get("isError"):
+                raise RuntimeError(res.get("text") or "2D 光路图绘制失败")
+            svg_txt = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else None
+            return {"kind": "layout", "svg": svg_txt, "png_b64": None, "evidence": res.get("evidence")}
+
+        if kind == "spot":
+            out_file = job_dir / "spot.svg"
+            view_str = f"rings={opts.spot_rings} ref={opts.spot_ref}"
+            calls = [
+                ("spot", {"rings": opts.spot_rings, "ref": opts.spot_ref}),
+                ("plot", {"kind": "spot", "out": str(out_file), "view": view_str}),
+            ]
+            raw_list = self.worker.run_session_batch(compiled.lens_text, job_dir, calls)
+            spot_res, plot_res = raw_list[0], raw_list[1]
+            if plot_res.get("isError"):
+                raise RuntimeError(plot_res.get("text") or "点列图绘制失败")
+            svg_txt = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else None
+            return {"kind": "spot", "svg": svg_txt, "png_b64": None, "spot": spot_res, "evidence": plot_res.get("evidence")}
+
+        if kind == "spot_density":
+            out_file = job_dir / "spot_density.png"
+            view_str = f"rays={opts.spot_density_rays} ref={opts.spot_ref} scale={opts.spot_density_scale}"
+            calls = [("plot", {"kind": "spot_density", "out": str(out_file), "dpi": 220, "view": view_str})]
+            res = self.worker.run_session_batch(compiled.lens_text, job_dir, calls)[0]
+            if res.get("isError"):
+                raise RuntimeError(res.get("text") or "光斑密度图绘制失败")
+            png_b64 = base64.b64encode(out_file.read_bytes()).decode("ascii") if out_file.exists() else None
+            return {"kind": "spot_density", "svg": None, "png_b64": png_b64, "evidence": res.get("evidence")}
+
+        raise ValueError(f"不支持的图型: {kind}")
+
+    def analyze_single(self, spec: BenchSpec, include_plots: bool = True, options: PlotOptions | None = None) -> dict[str, Any]:
+        import base64
+        opts = options or PlotOptions()
+        compiled: CompiledBench = compile_bench(spec)
+        job_id = f"an-{uuid.uuid4().hex[:10]}"
+        job_dir = self.jobs_root / job_id
+
+        calls: list[tuple[str, dict[str, Any]]] = [
+            ("check", {}),
+            ("paraxial", {}),
+            ("spot", {"rings": opts.spot_rings, "ref": opts.spot_ref}),
+            ("field_curvature", {}),
+            ("mtf", {"freqs": [10, 30, 50]}),
+            ("psf", {"field": 1, "sampling": 64}),
+        ]
+        if len(spec.source.wavelengths_um) > 1 and not spec.source.afocal_image:
+            calls.append(("focal_shift", {}))
+
+        layout_svg_path = job_dir / "layout.svg"
+        spot_svg_path = job_dir / "spot.svg"
+        spot_png_path = job_dir / "spot_density.png"
+        if include_plots:
+            calls.append(("plot_layout", {"kind": "layout", "out": str(layout_svg_path), "view": self._build_layout_view(opts)}))
+            if opts.spot_mode == "spot_density":
+                calls.append(("plot_spot", {"kind": "spot_density", "out": str(spot_png_path), "dpi": 220, "view": self._build_spot_view(opts)}))
+            else:
+                calls.append(("plot_spot", {"kind": "spot", "out": str(spot_svg_path), "view": self._build_spot_view(opts)}))
+
+        exec_calls = [(("plot" if n.startswith("plot_") else n), a) for n, a in calls]
+        raw_results = self.worker.run_session_batch(compiled.lens_text, job_dir, exec_calls)
+        mapped: dict[str, dict[str, Any]] = {}
+        evidences: list[str] = []
+        for (name, _), res in zip(calls, raw_results):
+            mapped[name] = res
+            if res.get("evidence"):
+                evidences.append(str(res["evidence"]))
+
+        layout_svg = layout_svg_path.read_text(encoding="utf-8", errors="replace") if (include_plots and layout_svg_path.exists()) else None
+        spot_svg = spot_svg_path.read_text(encoding="utf-8", errors="replace") if (include_plots and spot_svg_path.exists()) else None
+        spot_png_b64 = base64.b64encode(spot_png_path.read_bytes()).decode("ascii") if (include_plots and spot_png_path.exists()) else None
+
+        layout_data = None
+        spot_data = None
+        if include_plots:
+            try:
+                layout_data = compute_layout_data(spec, self.worker, self.jobs_root, opts)
+            except Exception as exc:
+                compiled.warnings.append(f"原生 2D 光路数据提取失败: {exc}")
+            try:
+                if opts.spot_mode == "psf":
+                    sm = "psf"
+                elif opts.spot_mode in ("density", "spot_density"):
+                    sm = "density"
+                else:
+                    sm = "scatter"
+                spot_data = compute_spot_data(
+                    spec, self.worker, self.jobs_root, opts,
+                    mode=sm, field_index=opts.field_index, box_um=opts.spot_box_um,
+                )
+            except Exception as exc:
+                compiled.warnings.append(f"原生点列/光斑数据提取失败: {exc}")
+
+        # Evaluate all registered metric packs (general + bessel + custom/imported)
+        mctx = MetricContext(
+            spec=spec,
+            compiled=compiled,
+            worker=self.worker,
+            job_dir=job_dir,
+            field_index=opts.field_index,
+            enable_wave_layer=opts.enable_wave_layer,
+        )
+        # Seed tool cache with already-computed tools so we don't duplicate calls
+        for k_name, tool_res in mapped.items():
+            if not k_name.startswith("plot_") and tool_res is not None:
+                mctx.tool_cache[f"{k_name}:[]"] = tool_res
+        metric_results = [r.model_dump() for r in self.registry.evaluate(mctx)]
+
+        return {
+            "job_id": job_id,
+            "spec_sha256": compiled.spec_sha256,
+            "lens_text": compiled.lens_text,
+            "element_surface_map": compiled.element_surface_map,
+            "chamber_surfaces": compiled.chamber_surfaces,
+            "has_coordbreak": compiled.has_coordbreak,
+            "warnings": compiled.warnings,
+            "evidence_ids": sorted(set(evidences)),
+            "check": mapped.get("check"),
+            "paraxial": mapped.get("paraxial"),
+            "spot": mapped.get("spot"),
+            "field_curvature": mapped.get("field_curvature"),
+            "mtf": mapped.get("mtf"),
+            "psf": mapped.get("psf"),
+            "focal_shift": mapped.get("focal_shift"),
+            "layout_data": layout_data,
+            "spot_data": spot_data,
+            "metric_results": metric_results,
+            "layout_svg": layout_svg,
+            "spot_svg": spot_svg,
+            "spot_png_b64": spot_png_b64,
+            "spot_mode": opts.spot_mode,
+        }
+
+    def compare_air_vs_chamber(self, spec: BenchSpec) -> dict[str, Any]:
+        """Run both current sample-chamber spec and pure-air baseline for direct comparison."""
+        chamber_res = self.analyze_single(spec, include_plots=True)
+        air_spec = make_air_baseline_spec(spec)
+        air_res = self.analyze_single(air_spec, include_plots=True)
+
+        def _pick(res: dict[str, Any]) -> dict[str, float | None]:
+            return {
+                "effl_mm": _extract_scalar_from_analysis("effl_mm", res),
+                "bfl_mm": _extract_scalar_from_analysis("bfl_mm", res),
+                "totr_mm": _extract_scalar_from_analysis("totr_mm", res),
+                "rms_spot_um": _extract_scalar_from_analysis("rms_spot_um", res),
+                "strehl": _extract_scalar_from_analysis("strehl", res),
+                "focal_shift_um": _extract_scalar_from_analysis("focal_shift_um", res),
+            }
+
+        m_air = _pick(air_res)
+        m_ch = _pick(chamber_res)
+        delta = {}
+        for k in m_air:
+            if m_air[k] is not None and m_ch[k] is not None:
+                delta[k] = round(m_ch[k] - m_air[k], 6)
+            else:
+                delta[k] = None
+
+        return {
+            "air": {"summary": m_air, "full": air_res},
+            "chamber": {"summary": m_ch, "full": chamber_res},
+            "delta_chamber_minus_air": delta,
+        }
+
+    def export_zmx(self, spec: BenchSpec) -> str:
+        compiled = compile_bench(spec)
+        job_id = f"exp-{uuid.uuid4().hex[:8]}"
+        job_dir = self.jobs_root / job_id
+        out_zmx = job_dir / "opticbench_export.zmx"
+        self.worker.run_session_batch(
+            compiled.lens_text,
+            job_dir,
+            [("export_zmx", {"out": str(out_zmx), "check": False})],
+        )
+        if not out_zmx.exists():
+            raise RuntimeError("LensBench 导出 .zmx 失败，未生成目标文件")
+        return out_zmx.read_text(encoding="utf-8", errors="replace")
+
+    def _validate_sweep_metrics(self, req: SweepRequest) -> None:
+        all_specs = self.registry.all_metric_specs()
+        for m in req.metrics:
+            if m not in all_specs:
+                raise ValueError(f"未知扫描指标: {m}")
+            if req.spec.source.afocal_image and m in AFOCAL_BLOCKED_METRICS:
+                raise ValueError(f"无焦像方模式下不支持指标 {m}")
+
+    def _eval_point_metrics(self, pt_spec: BenchSpec, pt_dir: Path, req: SweepRequest) -> tuple[dict[str, float | None], list[str]]:
+        compiled = compile_bench(pt_spec)
+        ctx = MetricContext(
+            spec=pt_spec,
+            compiled=compiled,
+            worker=self.worker,
+            job_dir=pt_dir,
+            field_index=req.field_index,
+            mtf_freq_lpmm=req.mtf_freq_lpmm,
+            psf_sampling=req.psf_sampling,
+            enable_wave_layer=True,  # If user explicitly picked a wave-layer metric in sweep, compute it
+        )
+        res_list = self.registry.evaluate(ctx, metric_ids=req.metrics)
+        out_map: dict[str, float | None] = {m: None for m in req.metrics}
+        ev_ids: list[str] = []
+        for mr in res_list:
+            ev_ids.extend(mr.evidence_ids)
+            if mr.status == "ok" and mr.value is not None:
+                out_map[mr.metric_id] = mr.value
+        return out_map, ev_ids
+
+    def _run_sweep_sync(self, job_id: str, req: SweepRequest) -> None:
+        job = self._jobs[job_id]
+        job["status"] = "running"
+        try:
+            self._validate_sweep_metrics(req)
+            vals1 = np.linspace(req.axis1.start, req.axis1.stop, req.axis1.steps).tolist()
+            vals2 = (
+                np.linspace(req.axis2.start, req.axis2.stop, req.axis2.steps).tolist()
+                if req.axis2 is not None
+                else None
+            )
+
+            # Fix nominal focus once if auto_focus=True AND sweeping a pose/coordbreak parameter,
+            # so all sweep points share the same physical detector plane!
+            base_spec = copy.deepcopy(req.spec)
+            sweep_introduces_cb = (
+                req.axis1.param.startswith("pose.")
+                or req.axis1.param.startswith("wall.tilt")
+                or (req.axis2 is not None and (req.axis2.param.startswith("pose.") or req.axis2.param.startswith("wall.tilt")))
+            )
+            if base_spec.image_plane.auto_focus and sweep_introduces_cb:
+                nom = self.analyze_single(base_spec, include_plots=False)
+                nom_bfl = _extract_scalar_from_analysis("bfl_mm", nom)
+                if nom_bfl is not None:
+                    base_spec.image_plane.auto_focus = False
+                    if base_spec.image_plane.chamber.mode == "air":
+                        base_spec.image_plane.distance_mm = nom_bfl
+                    else:
+                        base_spec.image_plane.chamber.depth_in_medium_mm = nom_bfl
+
+            evidences: list[str] = []
+            if vals2 is None:
+                total = len(vals1)
+                job["total_points"] = total
+                series: dict[str, list[float | None]] = {m: [] for m in req.metrics}
+                for idx, v1 in enumerate(vals1):
+                    if job.get("cancel_requested"):
+                        job["status"] = "cancelled"
+                        return
+                    pt_spec = apply_axis_value(base_spec, req.axis1, v1)
+                    pt_dir = self.jobs_root / job_id / f"pt_{idx}"
+                    try:
+                        vals_map, evs = self._eval_point_metrics(pt_spec, pt_dir, req)
+                        evidences.extend(evs)
+                        for m in req.metrics:
+                            series[m].append(vals_map.get(m))
+                    except Exception:
+                        for m in req.metrics:
+                            series[m].append(None)
+                    job["completed_points"] = idx + 1
+
+                # Atomic publish
+                job["result"] = {
+                    "mode": "1d",
+                    "axis1": req.axis1.model_dump(),
+                    "x": vals1,
+                    "metrics": series,
+                    "evidence_ids": sorted(set(evidences)),
+                }
+            else:
+                total = len(vals1) * len(vals2)
+                job["total_points"] = total
+                grids: dict[str, list[list[float | None]]] = {
+                    m: [[None for _ in vals1] for _ in vals2] for m in req.metrics
+                }
+                done = 0
+                for j, v2 in enumerate(vals2):
+                    for i, v1 in enumerate(vals1):
+                        if job.get("cancel_requested"):
+                            job["status"] = "cancelled"
+                            return
+                        pt_spec = apply_axis_value(apply_axis_value(base_spec, req.axis1, v1), req.axis2, v2)
+                        pt_dir = self.jobs_root / job_id / f"pt_{j}_{i}"
+                        try:
+                            vals_map, evs = self._eval_point_metrics(pt_spec, pt_dir, req)
+                            evidences.extend(evs)
+                            for m in req.metrics:
+                                grids[m][j][i] = vals_map.get(m)
+                        except Exception:
+                            for m in req.metrics:
+                                grids[m][j][i] = None
+                        done += 1
+                        job["completed_points"] = done
+
+                job["result"] = {
+                    "mode": "2d",
+                    "axis1": req.axis1.model_dump(),
+                    "axis2": req.axis2.model_dump(),
+                    "x": vals1,
+                    "y": vals2,
+                    "metrics": grids,
+                    "evidence_ids": sorted(set(evidences)),
+                }
+
+            job["status"] = "done"
+            job["finished_at"] = time.time()
+        except Exception as exc:
+            job["status"] = "failed"
+            job["error"] = str(exc)
+            job["finished_at"] = time.time()
+
+    def submit_sweep(self, req: SweepRequest) -> dict[str, Any]:
+        # Validate upfront before enqueueing
+        self._validate_sweep_metrics(req)
+        engine_ver = self.worker.server_info.get("version", "unknown")
+        dedup_payload = json.dumps(
+            {"req": req.model_dump(mode="json"), "engine": engine_ver},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        dedup_key = hashlib.sha256(dedup_payload.encode("utf-8")).hexdigest()[:20]
+        existing_id = self._dedup.get(dedup_key)
+        if existing_id and existing_id in self._jobs:
+            ex = self._jobs[existing_id]
+            if ex["status"] in ("queued", "running", "done"):
+                return ex
+
+        job_id = f"sw-{uuid.uuid4().hex[:10]}"
+        job = {
+            "job_id": job_id,
+            "dedup_key": dedup_key,
+            "status": "queued",
+            "completed_points": 0,
+            "total_points": req.axis1.steps * (req.axis2.steps if req.axis2 else 1),
+            "created_at": time.time(),
+            "finished_at": None,
+            "cancel_requested": False,
+            "error": None,
+            "result": None,
+        }
+        self._jobs[job_id] = job
+        self._dedup[dedup_key] = job_id
+        t = threading.Thread(target=self._run_sweep_sync, args=(job_id, req), daemon=True)
+        t.start()
+        return job
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._jobs.get(job_id)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        if job is not None and job["status"] in ("queued", "running"):
+            job["cancel_requested"] = True
+        return job

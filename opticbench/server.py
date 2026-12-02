@@ -1,0 +1,587 @@
+"""FastAPI web server for OpticBench."""
+
+from __future__ import annotations
+
+import json
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from .ai_assistant import run_ai_chat
+from .catalog import CATEGORY_LABELS_ZH, CatalogDB, PRIORITY_ZMF_FILES
+from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService
+from .compiler import compile_bench
+from .engine import LensBenchMcpWorker, SimulationService
+from .metrics import CustomMetricRecipe, MetricContext, get_default_registry
+from .metrics.custom_store import CustomMetricStore
+from .models import (
+    AiChatRequest,
+    AnalyzeRequest,
+    BenchSpec,
+    ChromaticRequest,
+    ConvertPackRequest,
+    EvaluateMetricsRequest,
+    PlotDataRequest,
+    PlotOptions,
+    RenderPlotRequest,
+    SweepRequest,
+)
+from .plotting import compute_layout_data, compute_spot_data
+from .zmf_parser import parse_zmx_as_system
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT_DIR / "data"
+JOBS_DIR = DATA_DIR / "jobs"
+WEB_DIR = ROOT_DIR / "web"
+
+app = FastAPI(title="OpticBench — 实验室可视化光路搭台与自动化仿真平台", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+catalog_db = CatalogDB(DATA_DIR / "catalog.sqlite")
+metric_registry = get_default_registry(DATA_DIR)
+worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
+sim_service = SimulationService(worker=worker, jobs_root=JOBS_DIR, registry=metric_registry)
+chromatic_service = ChromaticService(worker=worker, jobs_root=JOBS_DIR)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    # Auto-ingest priority local ZMF catalogs if DB is empty
+    if catalog_db.stats()["total"] == 0:
+        threading.Thread(
+            target=lambda: catalog_db.ingest_stockcat_dir(only_files=PRIORITY_ZMF_FILES),
+            daemon=True,
+        ).start()
+    # Warm up persistent LensBench MCP engine in background so first click is instant
+    threading.Thread(target=_safe_warmup, daemon=True).start()
+
+
+def _safe_warmup() -> None:
+    try:
+        worker.warmup()
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    worker.close()
+
+
+@app.get("/api/health")
+def api_health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "engine_ready": worker._proc is not None and worker._proc.poll() is None,
+        "server_info": worker.server_info,
+        "catalog": catalog_db.stats(),
+    }
+
+
+@app.post("/api/engine/warmup")
+def api_warmup() -> dict[str, Any]:
+    try:
+        return worker.warmup()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/catalog/stats")
+def api_catalog_stats() -> dict[str, Any]:
+    return catalog_db.stats()
+
+
+@app.get("/api/catalog/search")
+def api_catalog_search(
+    category: str | None = Query(default=None),
+    vendor: str | None = Query(default=None),
+    efl: float | None = Query(default=None),
+    efl_tol_pct: float = Query(default=20.0),
+    dia: float | None = Query(default=None),
+    dia_tol_mm: float = Query(default=3.0),
+    glass: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    items = catalog_db.search(
+        category=category,
+        vendor=vendor,
+        target_efl_mm=efl,
+        efl_tol_pct=efl_tol_pct,
+        target_dia_mm=dia,
+        dia_tol_mm=dia_tol_mm,
+        glass=glass,
+        query=q,
+        limit=limit,
+    )
+    return {"items": items, "categories": CATEGORY_LABELS_ZH}
+
+
+@app.post("/api/catalog/upload-zmx")
+async def api_upload_zmx(file: UploadFile = File(...)) -> dict[str, Any]:
+    import hashlib
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    fname = file.filename or "custom.zmx"
+    sha = hashlib.sha256(raw).hexdigest()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        zmx_text = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            zmx_text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            zmx_text = raw.decode("latin1", errors="replace")
+
+    try:
+        item = catalog_db.ingest_zmx_bytes(fname, raw, vendor="USER_CUSTOM")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析 .zmx 失败: {exc}")
+
+    system_info = None
+    try:
+        system_info = parse_zmx_as_system(zmx_text, filename=fname, source_sha256=sha)
+    except Exception:
+        system_info = None
+
+    return {"ok": True, "item": item, "system": system_info}
+
+
+@app.post("/api/catalog/import-all-local-zmf")
+def api_import_all_zmf() -> dict[str, Any]:
+    summary = catalog_db.ingest_stockcat_dir(only_files=None)
+    return {"ok": True, "summary": summary, "stats": catalog_db.stats()}
+
+
+@app.post("/api/catalog/upload-zmf")
+async def api_upload_catalog_zmf(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    fname = file.filename or "vendor.zmf"
+    try:
+        res = catalog_db.ingest_catalog_upload(fname, raw, DATA_DIR / "uploaded_catalogs")
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"镜头库导入失败: {exc}")
+
+
+@app.post("/api/compile")
+def api_compile(spec: BenchSpec) -> dict[str, Any]:
+    try:
+        c = compile_bench(spec)
+        return {
+            "ok": True,
+            "spec_sha256": c.spec_sha256,
+            "lens_text": c.lens_text,
+            "element_surface_map": c.element_surface_map,
+            "chamber_surfaces": c.chamber_surfaces,
+            "image_surface": c.image_surface,
+            "has_coordbreak": c.has_coordbreak,
+            "warnings": c.warnings,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/analyze")
+def api_analyze(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if "spec" in payload:
+            req = AnalyzeRequest(**payload)
+            return sim_service.analyze_single(req.spec, include_plots=True, options=req.options)
+        spec = BenchSpec(**payload)
+        return sim_service.analyze_single(spec, include_plots=True, options=PlotOptions())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/render-plot")
+def api_render_plot(req: RenderPlotRequest) -> dict[str, Any]:
+    try:
+        return sim_service.render_single_plot(req.spec, req.kind, req.options)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/plot-data/layout")
+def api_plot_data_layout(req: PlotDataRequest) -> dict[str, Any]:
+    try:
+        return compute_layout_data(req.spec, worker, JOBS_DIR, req.options)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/plot-data/spot")
+def api_plot_data_spot(req: PlotDataRequest) -> dict[str, Any]:
+    try:
+        if req.options.spot_mode == "psf":
+            mode = "psf"
+        elif req.options.spot_mode in ("density", "spot_density"):
+            mode = "density"
+        else:
+            mode = "scatter"
+        return compute_spot_data(
+            req.spec,
+            worker,
+            JOBS_DIR,
+            req.options,
+            mode=mode,
+            field_index=req.options.field_index,
+            box_um=req.options.spot_box_um,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/metrics/packs")
+def api_list_metric_packs() -> dict[str, Any]:
+    return {"packs": [p.model_dump() for p in metric_registry.list_packs()]}
+
+
+@app.post("/api/metrics/evaluate")
+def api_evaluate_metrics(req: EvaluateMetricsRequest) -> dict[str, Any]:
+    try:
+        compiled = compile_bench(req.spec)
+        job_dir = JOBS_DIR / f"met-{uuid.uuid4().hex[:8]}"
+        ctx = MetricContext(
+            spec=req.spec,
+            compiled=compiled,
+            worker=worker,
+            job_dir=job_dir,
+            field_index=req.field_index,
+            mtf_freq_lpmm=req.mtf_freq_lpmm,
+            enable_wave_layer=req.enable_wave_layer,
+            wave_z_planes=req.wave_z_planes,
+        )
+        res = metric_registry.evaluate(ctx, metric_ids=req.metric_ids, pack_ids=req.pack_ids)
+        return {
+            "spec_sha256": compiled.spec_sha256,
+            "results": [r.model_dump() for r in res],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/metrics/custom")
+def api_add_custom_metric(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        recipe = CustomMetricRecipe(**payload["recipe"])
+        spec = BenchSpec(**payload["spec"])
+        save = bool(payload.get("save", True))
+        compiled = compile_bench(spec)
+        ctx = MetricContext(
+            spec=spec,
+            compiled=compiled,
+            worker=worker,
+            job_dir=JOBS_DIR / f"ctrial-{uuid.uuid4().hex[:8]}",
+            enable_wave_layer=True,
+        )
+        return metric_registry.trial_and_save_custom_recipe(recipe, ctx, save=save)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/metrics/custom/{metric_id}")
+def api_delete_custom_metric(metric_id: str) -> dict[str, Any]:
+    remaining = metric_registry.store.delete_custom_recipe(metric_id)
+    return {"ok": True, "remaining": [r.model_dump() for r in remaining]}
+
+
+@app.post("/api/metrics/packs/convert")
+def api_convert_custom_to_pack(req: ConvertPackRequest) -> dict[str, Any]:
+    """One-click convert user/AI custom metric recipes into a shareable .obpack.json & open-source .py plugin!"""
+    try:
+        all_custom = metric_registry.store.load_custom_recipes()
+        if req.recipe_ids:
+            chosen = [r for r in all_custom if r.id in set(req.recipe_ids)]
+        else:
+            chosen = all_custom
+        pack_obj = CustomMetricStore.build_obpack_json(
+            pack_id=req.pack_id,
+            pack_name=req.pack_name,
+            description=req.description,
+            author=req.author,
+            recipes=chosen,
+        )
+        if req.install_locally:
+            known = set(metric_registry.all_metric_specs().keys())
+            metric_registry.store.import_pack_json(pack_obj, known)
+        py_code = CustomMetricStore.generate_python_plugin_code(pack_obj)
+        return {
+            "ok": True,
+            "pack_json": pack_obj,
+            "python_plugin_code": py_code,
+            "installed_locally": req.install_locally,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/metrics/packs/import")
+async def api_import_metric_pack(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+        known = set(metric_registry.all_metric_specs().keys())
+        installed = metric_registry.store.import_pack_json(data, known)
+        return {"ok": True, "pack": installed}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"导入专项包失败: {exc}")
+
+
+@app.post("/api/compare-chamber")
+def api_compare_chamber(spec: BenchSpec) -> dict[str, Any]:
+    try:
+        return sim_service.compare_air_vs_chamber(spec)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/chromatic/metrics")
+def api_chromatic_metrics() -> dict[str, Any]:
+    return {"metrics": CHROMATIC_METRIC_CATALOG}
+
+
+@app.post("/api/chromatic")
+def api_start_chromatic(req: ChromaticRequest) -> dict[str, Any]:
+    try:
+        return chromatic_service.submit(req)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/chromatic/{job_id}")
+def api_get_chromatic(job_id: str) -> dict[str, Any]:
+    try:
+        return chromatic_service.get(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/chromatic/{job_id}/cancel")
+def api_cancel_chromatic(job_id: str) -> dict[str, Any]:
+    try:
+        return chromatic_service.cancel(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/export-zmx")
+def api_export_zmx(spec: BenchSpec) -> PlainTextResponse:
+    try:
+        zmx_text = sim_service.export_zmx(spec)
+        return PlainTextResponse(
+            content=zmx_text,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="opticbench_export.zmx"'},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/sweeps")
+def api_submit_sweep(req: SweepRequest) -> dict[str, Any]:
+    try:
+        return sim_service.submit_sweep(req)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get("/api/sweeps/{job_id}")
+def api_get_sweep(job_id: str) -> dict[str, Any]:
+    job = sim_service.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="未找到该扫描任务")
+    return job
+
+
+@app.post("/api/sweeps/{job_id}/cancel")
+def api_cancel_sweep(job_id: str) -> dict[str, Any]:
+    job = sim_service.cancel_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="未找到该扫描任务")
+    return job
+
+
+@app.post("/api/ai/chat")
+def api_ai_chat(req: AiChatRequest) -> dict[str, Any]:
+    try:
+        return run_ai_chat(req, catalog_db, metric_registry)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/presets")
+def api_presets() -> dict[str, Any]:
+    """Ready-to-click lab presets (including Light-Sheet Dish+Water preset!)."""
+    # Find real stock lenses from catalog for presets
+    la1207 = catalog_db.search(category="plano_convex", target_efl_mm=100, target_dia_mm=12.7, vendor="THORLABS", limit=1)
+    pc50 = catalog_db.search(category="plano_convex", target_efl_mm=50, target_dia_mm=25.4, vendor="THORLABS", limit=1)
+    ac150 = catalog_db.search(category="achromat", target_efl_mm=150, target_dia_mm=25.4, vendor="THORLABS", limit=1)
+
+    def _to_el(hit_list: list[dict[str, Any]], eid: str, spacing: float, fallback_f: float, fallback_d: float) -> dict[str, Any]:
+        if hit_list:
+            h = hit_list[0]
+            return {
+                "id": eid,
+                "name": f"{h['vendor']} {h['part_no']} (f={h['efl_mm']}mm, Ø{h['diameter_mm']}mm)",
+                "kind": "stock_zmf",
+                "fidelity": h["fidelity"],
+                "catalog_ref": {
+                    "vendor": h["vendor"],
+                    "part_no": h["part_no"],
+                    "source_file": h["source_file"],
+                    "source_sha256": h["source_sha256"],
+                    "ref_wavelength_um": h["ref_wavelength_um"],
+                    "catalog_efl_mm": h["efl_mm"],
+                    "catalog_bfl_mm": h["bfl_mm"],
+                },
+                "spacing_before_mm": spacing,
+                "flipped": False,
+                "is_stop": False,
+                "pose": {"dx_mm": 0, "dy_mm": 0, "tx_deg": 0, "ty_deg": 0, "tz_deg": 0, "order": "decenter_then_tilt", "pivot": "element_center"},
+                "surfaces": h["surfaces"],
+                "catalogs": h["catalogs"],
+            }
+        return {
+            "id": eid,
+            "name": f"近似平凸透镜 f={fallback_f}mm Ø{fallback_d}mm",
+            "kind": "formula_approx",
+            "fidelity": "formula_approx",
+            "spacing_before_mm": spacing,
+            "params": {"f_mm": fallback_f, "diameter_mm": fallback_d, "shape": "plano_convex", "material": "N-BK7"},
+        }
+
+    presets = [
+        {
+            "id": "single_pc_532",
+            "label": "单平凸聚焦 (532nm, Ø12.7, f=100)",
+            "description": "最经典的实验室入门光路：532nm 准直光 + Thorlabs f=100mm 平凸透镜聚焦",
+            "spec": {
+                "title": "532nm 平凸透镜聚焦",
+                "source": {
+                    "wavelengths_um": [0.532],
+                    "primary_index": 0,
+                    "aperture_type": "EPD",
+                    "aperture_value": 12.7,
+                    "object_distance_mm": "inf",
+                    "field_type": "angle",
+                    "fields": [{"x": 0, "y": 0, "weight": 1}, {"x": 0, "y": 2.0, "weight": 1}],
+                },
+                "elements": [_to_el(la1207, "el_1", 0.0, 100.0, 12.7)],
+                "image_plane": {"distance_mm": 98.0, "auto_focus": True, "chamber": {"mode": "air"}},
+            },
+        },
+        {
+            "id": "lightsheet_dish_water",
+            "label": "光片显微照明 → 石英皿 + 水溶液",
+            "description": "405/488/532nm 多波长准直光经消色差透镜 + 10x 理想照明物镜，射入 1mm 石英皿壁与水溶液",
+            "spec": {
+                "title": "光片显微照明 (皿+水溶液)",
+                "source": {
+                    "wavelengths_um": [0.405, 0.488, 0.532],
+                    "primary_index": 2,
+                    "aperture_type": "EPD",
+                    "aperture_value": 8.0,
+                    "object_distance_mm": "inf",
+                    "field_type": "angle",
+                    "fields": [{"x": 0, "y": 0, "weight": 1}, {"x": 0, "y": 1.0, "weight": 1}],
+                },
+                "elements": [
+                    _to_el(ac150, "el_tube", 0.0, 150.0, 25.4),
+                    _to_el(pc50, "el_relay", 200.0, 50.0, 25.4),
+                    {
+                        "id": "el_obj",
+                        "name": "理想 10x 照明物镜 (f=20mm)",
+                        "kind": "paraxial_objective",
+                        "fidelity": "paraxial_ideal",
+                        "spacing_before_mm": 60.0,
+                        "flipped": False,
+                        "is_stop": False,
+                        "params": {"mag": 10.0, "tube_f_mm": 200.0, "na": 0.3},
+                        "pose": {"dx_mm": 0, "dy_mm": 0, "tx_deg": 0, "ty_deg": 0, "tz_deg": 0, "order": "decenter_then_tilt", "pivot": "element_center"},
+                    },
+                ],
+                "image_plane": {
+                    "distance_mm": 20.0,
+                    "auto_focus": True,
+                    "chamber": {
+                        "mode": "dish_liquid",
+                        "air_gap_before_mm": 12.0,
+                        "wall": {
+                            "material": "SILICA",
+                            "thickness_mm": 1.0,
+                            "radius_mm": None,
+                            "tilt_x_deg": 0.0,
+                            "tilt_y_deg": 0.0,
+                        },
+                        "medium": "WATER",
+                        "depth_in_medium_mm": 8.0,
+                    },
+                },
+            },
+        },
+        {
+            "id": "axicon_4f_water",
+            "label": "轴锥镜 + 4f → 培养皿水溶液",
+            "description": "532nm 轴锥镜无衍射照明经 4f 缩束进入石英培养皿与水介质",
+            "spec": {
+                "title": "轴锥镜 4f 培养皿水环境",
+                "source": {
+                    "wavelengths_um": [0.532],
+                    "primary_index": 0,
+                    "aperture_type": "EPD",
+                    "aperture_value": 4.0,
+                    "object_distance_mm": "inf",
+                    "field_type": "angle",
+                    "fields": [{"x": 0, "y": 0, "weight": 1}],
+                },
+                "elements": [
+                    {
+                        "id": "el_axicon",
+                        "name": "熔石英轴锥镜 (底角 2°)",
+                        "kind": "axicon",
+                        "fidelity": "formula_approx",
+                        "spacing_before_mm": 0.0,
+                        "flipped": False,
+                        "params": {"base_angle_deg": 2.0, "thickness_mm": 5.0, "diameter_mm": 25.4, "material": "SILICA"},
+                    },
+                    _to_el(ac150, "el_L1", 150.0, 150.0, 25.4),
+                    _to_el(pc50, "el_L2", 200.0, 50.0, 25.4),
+                ],
+                "image_plane": {
+                    "distance_mm": 45.0,
+                    "auto_focus": False,
+                    "chamber": {
+                        "mode": "dish_liquid",
+                        "air_gap_before_mm": 35.0,
+                        "wall": {"material": "SILICA", "thickness_mm": 1.0},
+                        "medium": "WATER",
+                        "depth_in_medium_mm": 15.0,
+                    },
+                },
+            },
+        },
+    ]
+    return {"presets": presets}
+
+
+if WEB_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(str(WEB_DIR / "index.html"))
