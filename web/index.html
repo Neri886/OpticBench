@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpticBench — 实验室可视化光路搭台与自动化仿真</title>
+  <script src="/static/vendor/tailwindcss.js"></script>
+  <script src="/static/vendor/plotly-2.35.2.min.js"></script>
+  <style>
+    body { background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; }
+    .card-sub { background: #0f172a; border: 1px solid #334155; border-radius: 8px; }
+    .inp { background: #0f172a; border: 1px solid #475569; color: #f8fafc; border-radius: 6px; padding: 4px 8px; font-size: 13px; }
+    .inp:focus { outline: none; border-color: #38bdf8; }
+    .btn { padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; transition: all .15s; cursor: pointer; }
+    .btn-primary { background: #0284c7; color: #fff; }
+    .btn-primary:hover { background: #0369a1; }
+    .btn-emerald { background: #059669; color: #fff; }
+    .btn-emerald:hover { background: #047857; }
+    .btn-ghost { background: #334155; color: #e2e8f0; }
+    .btn-ghost:hover { background: #475569; }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-danger:hover { background: #b91c1c; }
+    .badge { font-size: 11px; padding: 2px 6px; border-radius: 999px; font-weight: 600; }
+    .bench-track::-webkit-scrollbar { height: 8px; }
+    .bench-track::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+    .pz-viewport { position: relative; overflow: hidden; cursor: grab; user-select: none; touch-action: none; background: #ffffff; }
+    .pz-viewport:active { cursor: grabbing; }
+    .pz-stage { transform-origin: 0 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    .pz-stage svg { width: 100%; height: 100%; max-width: 100%; max-height: 100%; pointer-events: none; }
+    .pz-stage img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <!-- Top Bar -->
+  <header class="bg-slate-900 border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-30">
+    <div class="flex items-center gap-3">
+      <div class="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center font-bold text-white">OB</div>
+      <div>
+        <div class="font-bold text-slate-100 leading-tight">OpticBench</div>
+        <div class="text-xs text-slate-400">实验室积木式光路搭台 · 样品环境 · 自动化仿真</div>
+      </div>
+      <div id="statusPill" class="ml-3 flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
+        <span id="engineDot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+        <span id="engineStatusText">引擎预热中...</span>
+        <span class="text-slate-500">|</span>
+        <span id="catalogCountText">现货库加载中</span>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <select id="presetSelect" class="inp text-xs max-w-xs"></select>
+      <button onclick="loadSelectedPreset()" class="btn btn-ghost text-xs">载入模板</button>
+      <button onclick="runAnalyze()" id="btnAnalyze" class="btn btn-primary text-xs">▶ 运行体检</button>
+      <button onclick="runCompareChamber()" id="btnCompare" class="btn btn-emerald text-xs">⚖ 空气 vs 样品环境</button>
+      <button onclick="exportZmx()" class="btn btn-ghost text-xs">导出 .zmx</button>
+      <button onclick="toggleLensCodeModal(true)" class="btn btn-ghost text-xs">查看 .lens</button>
+      <button onclick="toggleAiDrawer()" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">✦ AI 助手</button>
+    </div>
+  </header>
+
+  <!-- Main Content + Optional AI Drawer -->
+  <div class="flex-1 flex overflow-hidden">
+    <main class="flex-1 overflow-y-auto p-4 space-y-4">
+      <!-- Section 1: Optical Bench Track -->
+      <section class="card p-4">
+        <div class="flex items-center justify-between mb-3">
+          <div class="flex items-center gap-2">
+            <h2 class="font-semibold text-slate-100">1. 光具座搭台（从左到右：光源 → 元件链 → 成像环境）</h2>
+            <span id="benchHashBadge" class="badge bg-slate-800 text-slate-400">未编译</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="openAddElementModal('stock')" class="btn btn-primary text-xs">＋ 添加光学元件</button>
+            <button onclick="openAddElementModal('upload')" class="btn btn-ghost text-xs">⬆ 导入自有 .zmx</button>
+          </div>
+        </div>
+
+        <div id="benchTrack" class="bench-track flex items-stretch gap-3 overflow-x-auto pb-2">
+          <!-- Rendered by app.js -->
+        </div>
+      </section>
+
+      <!-- Warnings Banner -->
+      <div id="warningsBox" class="hidden rounded-lg bg-amber-950/60 border border-amber-700/60 p-3 text-xs text-amber-200 space-y-1"></div>
+      <div id="errorBox" class="hidden rounded-lg bg-red-950/70 border border-red-700/70 p-3 text-xs text-red-200"></div>
+
+      <!-- Section 2: Diagnostics & Plots -->
+      <section class="card p-4 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="font-semibold text-slate-100">2. 光路预览与系统体检</h2>
+          <span id="evidenceText" class="text-xs text-slate-400"></span>
+        </div>
+
+        <!-- Summary Metrics Row -->
+        <div id="metricsCards" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <!-- Filled by app.js -->
+        </div>
+
+        <!-- Air vs Chamber Comparison Box -->
+        <div id="compareBox" class="hidden card-sub p-3 space-y-2 border-emerald-700/60">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-emerald-300">空气环境 vs 当前样品环境 对比结果</h3>
+            <button onclick="document.getElementById('compareBox').classList.add('hidden')" class="text-xs text-slate-400 hover:text-white">关闭</button>
+          </div>
+          <div id="compareTable" class="overflow-x-auto text-xs"></div>
+        </div>
+
+        <!-- Native Data-Space Interactive Plots (Plotly / WebGL, zero screenshot overlap) -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <!-- 2D Ray-Trace Layout -->
+          <div class="card-sub p-3 flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-semibold text-sky-300">2D 光路追迹（数据空间真缩放）</span>
+                <span id="layoutProjBadge" class="badge bg-slate-800 text-slate-300">YZ 截面</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <select id="optLayoutAspect" class="inp py-0.5 px-1.5 text-[11px]" onchange="rerenderLayoutAspect()" title="纵横比例">
+                  <option value="equal" selected>1:1 真实比例</option>
+                  <option value="auto">纵轴自适应</option>
+                </select>
+                <label class="text-slate-400">光线</label>
+                <select id="optLayoutRays" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('layout')">
+                  <option value="5">5 条</option>
+                  <option value="7">7 条</option>
+                  <option value="9" selected>9 条</option>
+                  <option value="15">15 条</option>
+                  <option value="21">21 条</option>
+                  <option value="31">31 条</option>
+                </select>
+                <select id="optLayoutColor" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('layout')">
+                  <option value="field">按视场着色</option>
+                  <option value="wave" selected>按波长着色</option>
+                </select>
+                <button onclick="openFullscreenNative('layout')" class="btn btn-ghost py-0.5 px-1.5 text-[11px]" title="全屏放大">⤢ 全屏</button>
+              </div>
+            </div>
+            <div id="layoutPlotly" class="w-full h-[350px] rounded-lg border border-slate-700 bg-slate-950"></div>
+          </div>
+
+          <!-- Spot Scatter & 2D Density Heatmap -->
+          <div class="card-sub p-3 flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-semibold text-emerald-300">交互点列图 / 光斑密度热图</span>
+                <span id="spotMetaBadge" class="badge bg-slate-800 text-slate-400"></span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <select id="optSpotField" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('spot')" title="切换查看视场">
+                  <option value="0" selected>视场 1 (0)</option>
+                </select>
+                <select id="optSpotMode" class="inp py-0.5 px-1.5 text-[11px]" onchange="onSpotModeChange()">
+                  <option value="scatter" selected>交互点列图 (几何追迹)</option>
+                  <option value="psf">波动衍射光斑 (惠更斯 PSF·可看贝塞尔环)</option>
+                </select>
+                <select id="optSpotPattern" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('spot')" title="光瞳采样模式">
+                  <option value="hexapolar" selected>六角采样 (Zemax)</option>
+                  <option value="grid">均匀网格</option>
+                </select>
+                <select id="optSpotRings" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('spot')" title="采样环数">
+                  <option value="4">4环 (61线)</option>
+                  <option value="6" selected>6环 (Zemax默认·127线)</option>
+                  <option value="8">8环 (217线)</option>
+                  <option value="10">10环 (331线)</option>
+                  <option value="15">15环 (721线)</option>
+                  <option value="20">20环 (1261线)</option>
+                </select>
+                <select id="optSpotScale" class="hidden inp py-0.5 px-1.5 text-[11px]" onchange="recolorDensityHeatmap()" title="光强色阶">
+                  <option value="sqrt" selected>开方色阶 (√I·推荐看旁瓣环)</option>
+                  <option value="log">对数色阶 (log·强对比)</option>
+                  <option value="linear">线性光强 (I)</option>
+                </select>
+                <input id="optSpotBoxUm" type="number" step="any" min="1" placeholder="窗口µm(自动)" class="hidden inp w-24 py-0.5 px-1.5 text-[11px]" title="输入衍射观测窗口边长(µm)，留空自动适配主瓣与旁瓣环" onkeydown="if(event.key==='Enter') refreshNativePlot('spot')" />
+                <button id="btnRebinSpot" onclick="refreshNativePlot('spot')" class="hidden btn btn-primary py-0.5 px-1.5 text-[11px]">重算 PSF</button>
+                <select id="optSpotRef" class="inp py-0.5 px-1.5 text-[11px]" onchange="refreshNativePlot('spot')">
+                  <option value="chief" selected>主光线</option>
+                  <option value="centroid">质心</option>
+                </select>
+                <button onclick="openFullscreenNative('spot')" class="btn btn-ghost py-0.5 px-1.5 text-[11px]" title="全屏放大">⤢ 全屏</button>
+              </div>
+            </div>
+            <div id="spotPlotly" class="w-full h-[350px] rounded-lg border border-slate-700 bg-slate-950"></div>
+            <div id="spotFooterNote" class="hidden text-[11px] text-slate-400 px-1"></div>
+          </div>
+        </div>
+
+        <!-- General Optical Imaging Metrics Panel (Placed FIRST, above specialized packs) -->
+        <details id="generalMetricsDetails" open class="card-sub p-3 border-sky-700/40">
+          <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 select-none">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-semibold text-sky-300">通用光学成像评价指标</span>
+              <span id="generalMetricsBadge" class="badge bg-sky-950 text-sky-300 border border-sky-700/50">常规成像口径</span>
+            </div>
+            <span class="text-[11px] text-slate-400">实瞳波前 OPD · MTF · 场曲畸变 · 适用性门控（点击可折叠）</span>
+          </summary>
+          <div id="generalMetricContainer" class="mt-3 space-y-2 text-xs">
+            <div class="text-slate-500">运行体检后自动展示通用成像详细指标（缺测不填零，非圆瞳系统自动门控）</div>
+          </div>
+        </details>
+
+        <!-- Specialized & Extensible Metric Packs Panel (Placed BELOW general metrics, COLLAPSED by default) -->
+        <details id="specializedPacksDetails" class="card-sub p-3 border-violet-700/40">
+          <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 select-none">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-semibold text-violet-300">专项评价指标面板（可扩展插件包）</span>
+              <span id="specializedPacksBadge" class="badge bg-violet-950 text-violet-300 border border-violet-700/50">默认折叠 · 点击展开</span>
+            </div>
+            <span class="text-[11px] text-slate-400">贝塞尔无衍射光束（几何层 + 多 z 面波动层）· AI 共创自定义指标 · 专项包导出/导入</span>
+          </summary>
+          <div class="mt-3 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <span class="text-[11px] text-slate-400">专项指标按需展开与计算，避免占用主面板篇幅</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button onclick="runBesselWaveLayer()" id="btnBesselWave" class="btn bg-cyan-700 hover:bg-cyan-600 text-white text-xs">🌊 计算贝塞尔波动层 (多 z 面 PSF)</button>
+                <button onclick="openConvertPackModal()" class="btn btn-emerald text-xs">📦 转为专项指标包</button>
+                <label class="btn btn-ghost text-xs cursor-pointer">
+                  ⬆ 导入专项包
+                  <input id="importPackFile" type="file" accept=".json,.obpack.json" class="hidden" onchange="importMetricPackFile(this)" />
+                </label>
+              </div>
+            </div>
+            <div id="metricPacksContainer" class="space-y-3 text-xs">
+              <div class="text-slate-500">运行体检后自动展示各专项评价指标包结果（支持缺测不填零与适用性门控）</div>
+            </div>
+          </div>
+        </details>
+
+        <!-- Detailed Text Report (Collapsible) -->
+        <details class="card-sub p-2.5 text-xs">
+          <summary class="cursor-pointer text-slate-300 font-medium">展开原始数值报告（近轴基点 / 点列图 / 场曲畸变 / MTF / 检查诊断）</summary>
+          <pre id="rawReportPre" class="mt-2 p-2 bg-slate-950 rounded text-slate-300 overflow-x-auto max-h-72 whitespace-pre-wrap"></pre>
+        </details>
+      </section>
+
+      <!-- Section 3: Chromatic Aberration Spectral Analysis (1nm-step curves) -->
+      <section class="card p-4 space-y-4 border-amber-700/30">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="font-semibold text-slate-100">3. 色差光谱分析（1 nm 步长轴向色焦移 · 多指标光谱曲线 · 垂轴/纵向色差）</h2>
+            <p class="text-xs text-slate-400">支持任意波段与步长（默认 1 nm），同时追踪焦点偏移、RMS/GEO 光斑、波前 OPD、Strehl、纵向球色差及轴锥无衍射色差</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="syncChromRangeFromSource()" class="btn btn-ghost text-xs" title="按当前光源波长自动填充">⟳ 同步光源波段</button>
+            <button onclick="startChromaticAnalysis()" id="btnStartChrom" class="btn bg-amber-600 hover:bg-amber-700 text-white text-xs">▶ 开始色差分析</button>
+            <button onclick="cancelChromaticAnalysis()" id="btnCancelChrom" class="hidden btn btn-danger text-xs">■ 取消</button>
+            <button onclick="exportChromaticCsv()" id="btnExportChromCsv" class="hidden btn btn-ghost text-xs">⬇ 导出 CSV</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          <!-- Band & Sampling Controls -->
+          <div class="card-sub p-3 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-amber-300">波段与步长设置</span>
+              <span id="chromPointsBadge" class="badge bg-slate-800 text-amber-200">256 点</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <div><label class="text-[11px] text-slate-400">起始波长 λmin (nm)</label><input id="chromWmin" type="number" step="any" value="405" class="inp w-full" oninput="updateChromPointsBadge()" /></div>
+              <div><label class="text-[11px] text-slate-400">终止波长 λmax (nm)</label><input id="chromWmax" type="number" step="any" value="660" class="inp w-full" oninput="updateChromPointsBadge()" /></div>
+              <div><label class="text-[11px] text-slate-400">步长 Δλ (nm)</label><input id="chromStep" type="number" step="any" min="0.2" max="50" value="1" class="inp w-full" oninput="updateChromPointsBadge()" /></div>
+              <div><label class="text-[11px] text-slate-400">参考波长 λref (nm)</label><input id="chromRef" type="number" step="any" value="532" class="inp w-full" /></div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <div>
+                <label class="text-[11px] text-slate-400">观测视场</label>
+                <select id="chromField" class="inp w-full text-xs"><option value="0">视场 1 (0)</option></select>
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-400">点列环数 (RMS/GEO)</label>
+                <select id="chromRings" class="inp w-full text-xs">
+                  <option value="4">4环 (极速)</option>
+                  <option value="6" selected>6环 (Zemax默认)</option>
+                  <option value="8">8环 (精细)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Chromatic Metrics Selection -->
+          <div class="card-sub p-3 space-y-2 lg:col-span-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-emerald-300">色差观测指标（可多选，勾选即同步绘制随波长变化曲线）</span>
+              <div class="flex items-center gap-1.5 text-[11px]">
+                <button onclick="selectChromPreset('standard')" class="btn btn-ghost py-0.5 px-2 text-[11px]">常规成像推荐</button>
+                <button onclick="selectChromPreset('aberration')" class="btn btn-ghost py-0.5 px-2 text-[11px]">像质+波前全套</button>
+                <button onclick="selectChromPreset('bessel')" class="btn btn-ghost py-0.5 px-2 text-[11px]">轴锥/贝塞尔全套</button>
+              </div>
+            </div>
+            <div id="chromMetricsGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-xs max-h-36 overflow-y-auto">
+              <!-- Populated by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Chromatic Progress -->
+        <div id="chromProgressWrap" class="hidden space-y-1">
+          <div class="flex justify-between text-xs text-slate-300">
+            <span id="chromProgressLabel">色差光谱计算中...</span>
+            <span id="chromProgressPct">0%</span>
+          </div>
+          <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+            <div id="chromProgressBar" class="bg-amber-500 h-2 transition-all duration-200" style="width:0%"></div>
+          </div>
+        </div>
+
+        <!-- Chromatic Results -->
+        <div id="chromResultWrap" class="hidden space-y-3">
+          <div id="chromSummaryCards" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs"></div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div id="chromMetricTabs" class="flex flex-wrap gap-1.5"></div>
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              <span class="text-slate-400">叠加右轴对比：</span>
+              <select id="chromOverlaySelect" class="inp py-0.5 px-2 text-xs" onchange="renderActiveChromPlot()">
+                <option value="">无（单指标视图）</option>
+              </select>
+            </div>
+          </div>
+          <div id="chromNoteBanner" class="hidden text-[11px] text-amber-200 bg-amber-950/50 border border-amber-700/40 rounded px-2.5 py-1.5"></div>
+          <div id="chromPlot" class="w-full h-[380px] bg-slate-950 rounded-lg border border-slate-800"></div>
+        </div>
+      </section>
+
+      <!-- Section 4: Automated 1D / 2D Parameter Sweep -->
+      <section class="card p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="font-semibold text-slate-100">4. 自动化因素敏感度扫描（1D 曲线 / 2D 热力图）</h2>
+            <p class="text-xs text-slate-400">任意组合：元件偏心/倾斜/间距、光源波长/孔径、样品皿壁厚/倾斜/溶液折射率 × 多种成像与光强指标</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="startSweep()" id="btnStartSweep" class="btn btn-primary text-xs">▶ 开始自动化扫描</button>
+            <button onclick="cancelSweep()" id="btnCancelSweep" class="hidden btn btn-danger text-xs">■ 取消</button>
+            <button onclick="exportSweepCsv()" id="btnExportCsv" class="hidden btn btn-ghost text-xs">⬇ 导出 CSV</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          <!-- Axis 1 -->
+          <div class="card-sub p-3 space-y-2">
+            <div class="text-xs font-semibold text-sky-300">扫描因素 1（横轴 X）</div>
+            <div class="grid grid-cols-2 gap-2">
+              <select id="ax1Target" class="inp text-xs" onchange="refreshSweepAxisOptions(1)"></select>
+              <select id="ax1Param" class="inp text-xs"></select>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <div><label class="text-[11px] text-slate-400">起点</label><input id="ax1Start" type="number" step="any" value="-1" class="inp w-full" /></div>
+              <div><label class="text-[11px] text-slate-400">终点</label><input id="ax1Stop" type="number" step="any" value="1" class="inp w-full" /></div>
+              <div><label class="text-[11px] text-slate-400">点数</label><input id="ax1Steps" type="number" min="2" max="41" value="11" class="inp w-full" /></div>
+            </div>
+          </div>
+
+          <!-- Axis 2 (Optional 2D) -->
+          <div class="card-sub p-3 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-violet-300">扫描因素 2（可选 2D 热图 Y 轴）</span>
+              <label class="flex items-center gap-1 text-xs text-slate-300 cursor-pointer">
+                <input id="ax2Enable" type="checkbox" onchange="toggleAxis2()" /> 启用 2D
+              </label>
+            </div>
+            <div id="ax2Fields" class="space-y-2 opacity-40 pointer-events-none">
+              <div class="grid grid-cols-2 gap-2">
+                <select id="ax2Target" class="inp text-xs" onchange="refreshSweepAxisOptions(2)"></select>
+                <select id="ax2Param" class="inp text-xs"></select>
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <div><label class="text-[11px] text-slate-400">起点</label><input id="ax2Start" type="number" step="any" value="-0.5" class="inp w-full" /></div>
+                <div><label class="text-[11px] text-slate-400">终点</label><input id="ax2Stop" type="number" step="any" value="0.5" class="inp w-full" /></div>
+                <div><label class="text-[11px] text-slate-400">点数</label><input id="ax2Steps" type="number" min="2" max="21" value="7" class="inp w-full" /></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Metrics Selection -->
+          <div class="card-sub p-3 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-emerald-300">观测指标（可多选）</span>
+              <div class="flex items-center gap-1 text-[11px] text-slate-400">
+                <span>MTF频率</span>
+                <input id="sweepMtfFreq" type="number" value="30" class="inp w-14 text-xs py-0.5" />
+                <span>lp/mm</span>
+              </div>
+            </div>
+            <div id="sweepMetricsGrid" class="grid grid-cols-2 gap-1.5 text-xs max-h-28 overflow-y-auto">
+              <!-- Populated by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Sweep Progress -->
+        <div id="sweepProgressWrap" class="hidden space-y-1">
+          <div class="flex justify-between text-xs text-slate-300">
+            <span id="sweepProgressLabel">扫描中...</span>
+            <span id="sweepProgressPct">0%</span>
+          </div>
+          <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+            <div id="sweepProgressBar" class="bg-sky-500 h-2 transition-all duration-200" style="width:0%"></div>
+          </div>
+        </div>
+
+        <!-- Sweep Metric Selector & Plot -->
+        <div id="sweepResultWrap" class="hidden space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs text-slate-400">当前查看指标：</span>
+            <div id="sweepMetricTabs" class="flex flex-wrap gap-1.5"></div>
+          </div>
+          <div id="sweepPlot" class="w-full h-[380px] bg-slate-950 rounded-lg border border-slate-800"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right AI Assistant Drawer -->
+    <aside id="aiDrawer" class="hidden w-96 bg-slate-900 border-l border-slate-800 flex flex-col">
+      <div class="p-3 border-b border-slate-800 flex items-center justify-between">
+        <div class="font-semibold text-sm text-violet-300">✦ AI 光学搭台与分析助手</div>
+        <div class="flex items-center gap-2">
+          <button onclick="toggleAiConfig()" class="text-xs text-slate-400 hover:text-white">⚙ 配置 API</button>
+          <button onclick="toggleAiDrawer()" class="text-xs text-slate-400 hover:text-white">✕</button>
+        </div>
+      </div>
+
+      <!-- Optional API config panel -->
+      <div id="aiConfigBox" class="hidden p-3 bg-slate-950 border-b border-slate-800 space-y-2 text-xs">
+        <div class="text-slate-400">支持任意 OpenAI 兼容接口（DeepSeek / OpenAI / 本地 Ollama），仅保存在本机浏览器中：</div>
+        <input id="aiApiBase" placeholder="API Base (如 https://api.deepseek.com/v1)" class="inp w-full" />
+        <input id="aiApiKey" type="password" placeholder="API Key (sk-...)" class="inp w-full" />
+        <input id="aiModel" placeholder="Model (如 deepseek-chat)" class="inp w-full" />
+        <button onclick="saveAiConfig()" class="btn btn-primary w-full text-xs">保存配置</button>
+      </div>
+
+      <div id="aiMessages" class="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+        <div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed">
+          你可以直接问我：<br/>
+          • “帮我看看最后一片镜子倾斜 ±1° 时场曲和 Strehl 怎么变”<br/>
+          • “扫一下溶液折射率从水到透明化试剂对焦点的影响”<br/>
+          • （配置 API 后）“帮我推荐一套 532nm 2× 扩束的 Thorlabs 透镜”
+        </div>
+      </div>
+
+      <div class="p-3 border-t border-slate-800 flex gap-2">
+        <input id="aiInput" placeholder="输入搭光路或分析需求..." class="inp flex-1" onkeydown="if(event.key==='Enter') sendAiChat()" />
+        <button onclick="sendAiChat()" id="btnAiSend" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">发送</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Add Element Modal -->
+  <div id="addModal" class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-700 flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <button id="tabBtnStock" onclick="switchAddTab('stock')" class="btn btn-primary text-xs">厂商现货库检索</button>
+          <button id="tabBtnBasic" onclick="switchAddTab('basic')" class="btn btn-ghost text-xs">物镜 / 实验室基础件</button>
+          <button id="tabBtnUpload" onclick="switchAddTab('upload')" class="btn btn-ghost text-xs">上传自有 .zmx</button>
+        </div>
+        <button onclick="closeAddElementModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+
+      <!-- Tab 1: Stock Catalog Search -->
+      <div id="tabStock" class="p-4 flex-1 overflow-y-auto space-y-3">
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <select id="catCategory" class="inp text-xs">
+            <option value="all">全部类型</option>
+            <option value="plano_convex" selected>平凸透镜</option>
+            <option value="biconvex">双凸透镜</option>
+            <option value="plano_concave">平凹透镜</option>
+            <option value="biconcave">双凹透镜</option>
+            <option value="achromat">消色差双胶合</option>
+            <option value="asphere">非球面透镜</option>
+            <option value="meniscus">弯月透镜</option>
+            <option value="cylindrical">柱面透镜</option>
+            <option value="mirror">反射镜</option>
+          </select>
+          <input id="catEfl" type="number" step="any" placeholder="焦距 f (mm)" value="100" class="inp text-xs" />
+          <input id="catDia" type="number" step="any" placeholder="直径 Ø (mm)" value="12.7" class="inp text-xs" />
+          <select id="catVendor" class="inp text-xs"><option value="all">全部厂商</option></select>
+          <button onclick="searchCatalog()" class="btn btn-primary text-xs">🔍 搜索匹配</button>
+        </div>
+        <div class="flex items-center gap-2">
+          <input id="catQuery" placeholder="按料号/关键词筛选（如 LA1207、N-BK7、F_SILICA）" class="inp flex-1 text-xs" onkeydown="if(event.key==='Enter') searchCatalog()" />
+        </div>
+        <div id="catResults" class="space-y-1.5 max-h-72 overflow-y-auto text-xs"></div>
+
+        <!-- Catalog Updater / Importer -->
+        <details class="card-sub p-2.5 border-slate-700/80 text-xs">
+          <summary class="cursor-pointer font-medium text-sky-300 select-none">📥 更新 / 导入厂商现货镜头库（支持 .ZMF 或官方 .zip 包）</summary>
+          <div class="mt-2.5 space-y-2 text-[11px] text-slate-300">
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="btn btn-emerald text-xs cursor-pointer">
+                ⬆ 上传 .ZMF / .zip 镜头库
+                <input id="catalogZmfInput" type="file" accept=".zmf,.ZMF,.zip,.ZIP" class="hidden" onchange="uploadCatalogZmf(this)" />
+              </label>
+              <button onclick="syncLocalStockcat()" id="btnSyncStockcat" class="btn btn-ghost text-xs">🔄 同步本机 Zemax Stockcat 全量库</button>
+              <span id="catalogUpdateStatus" class="text-slate-400"></span>
+            </div>
+            <div class="text-slate-400 leading-relaxed">
+              官方最新库下载入口（浏览器下载后直接点上方按钮导入即可热更新）：
+              <a href="https://www.thorlabs.com/software_pages/ViewSoftwarePage.cfm?Code=Zemax" target="_blank" class="text-sky-400 hover:underline ml-1">Thorlabs</a> ·
+              <a href="https://www.edmundoptics.com/knowledge-center/application-notes/optics/zemax-catalog/" target="_blank" class="text-sky-400 hover:underline">Edmund Optics</a> ·
+              <a href="https://www.asphericon.com" target="_blank" class="text-sky-400 hover:underline">Asphericon</a> ·
+              <a href="https://www.lbtek.com" target="_blank" class="text-sky-400 hover:underline">LBTEK 麓邦</a>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Tab 2: Ideal Objective & Lab Primitives -->
+      <div id="tabBasic" class="hidden p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="card-sub p-3 space-y-2">
+            <div class="font-semibold text-sky-300">理想等效物镜（无厂商 .zmx 时）</div>
+            <div class="grid grid-cols-3 gap-2">
+              <div><label class="text-slate-400">倍率</label><input id="objMag" type="number" value="10" class="inp w-full" /></div>
+              <div><label class="text-slate-400">管镜 f (mm)</label><input id="objTubeF" type="number" value="200" class="inp w-full" /></div>
+              <div><label class="text-slate-400">NA</label><input id="objNa" type="number" step="0.05" value="0.3" class="inp w-full" /></div>
+            </div>
+            <button onclick="addBasicElement('paraxial_objective')" class="btn btn-primary w-full text-xs">＋ 加入理想物镜</button>
+          </div>
+
+          <div class="card-sub p-3 space-y-2">
+            <div class="font-semibold text-sky-300">公式近似透镜（库里无该焦距时）</div>
+            <div class="grid grid-cols-2 gap-2">
+              <select id="approxShape" class="inp"><option value="plano_convex">平凸</option><option value="biconvex">双凸</option><option value="plano_concave">平凹</option><option value="biconcave">双凹</option></select>
+              <select id="approxMat" class="inp"><option value="N-BK7">N-BK7</option><option value="SILICA">熔石英</option></select>
+              <div><label class="text-slate-400">焦距 f (mm)</label><input id="approxF" type="number" value="75" class="inp w-full" /></div>
+              <div><label class="text-slate-400">直径 Ø (mm)</label><input id="approxD" type="number" value="25.4" class="inp w-full" /></div>
+            </div>
+            <button onclick="addBasicElement('formula_approx')" class="btn btn-primary w-full text-xs">＋ 加入近似透镜</button>
+          </div>
+
+          <div class="card-sub p-3 space-y-2">
+            <div class="font-semibold text-sky-300">轴锥镜（无衍射贝塞尔光束）</div>
+            <div class="grid grid-cols-3 gap-2">
+              <div><label class="text-slate-400">底角 (°)</label><input id="axDeg" type="number" step="0.5" value="2" class="inp w-full" /></div>
+              <div><label class="text-slate-400">厚 (mm)</label><input id="axThick" type="number" value="5" class="inp w-full" /></div>
+              <div><label class="text-slate-400">直径 (mm)</label><input id="axDia" type="number" value="25.4" class="inp w-full" /></div>
+            </div>
+            <button onclick="addBasicElement('axicon')" class="btn btn-primary w-full text-xs">＋ 加入轴锥镜</button>
+          </div>
+
+          <div class="card-sub p-3 space-y-2">
+            <div class="font-semibold text-sky-300">平板/滤光片 · 光阑 · 理想薄透镜</div>
+            <div class="grid grid-cols-3 gap-2">
+              <div><label class="text-slate-400">平板厚(mm)</label><input id="plateT" type="number" value="2" class="inp w-full" /></div>
+              <div><label class="text-slate-400">光阑Ø(mm)</label><input id="stopD" type="number" value="10" class="inp w-full" /></div>
+              <div><label class="text-slate-400">薄镜f(mm)</label><input id="thinF" type="number" value="100" class="inp w-full" /></div>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <button onclick="addBasicElement('plate')" class="btn btn-ghost text-xs">＋ 平板</button>
+              <button onclick="addBasicElement('stop')" class="btn btn-ghost text-xs">＋ 光阑</button>
+              <button onclick="addBasicElement('paraxial_lens')" class="btn btn-ghost text-xs">＋ 薄透镜</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Upload .zmx -->
+      <div id="tabUpload" class="hidden p-4 space-y-3 text-xs">
+        <p class="text-slate-300">上传任意 Zemax 序列 `.zmx` 文件（无论是**整套光路系统**如轴锥镜+4f+水池，还是**单个元件/物镜**），自动识别内部所有独立元件与样品环境，供你选择导入方式：</p>
+        <div class="flex items-center gap-2">
+          <input id="zmxFileInput" type="file" accept=".zmx,.ZMX" class="inp flex-1 p-2" onchange="uploadZmx()" />
+          <button onclick="uploadZmx()" class="btn btn-primary text-xs shrink-0">🔍 解析预览</button>
+        </div>
+        <div id="uploadStatus" class="text-slate-400"></div>
+        <div id="uploadPreviewBox" class="hidden card-sub p-3 space-y-2.5 border-sky-700/60">
+          <div id="uploadPreviewHeader" class="font-semibold text-sky-300"></div>
+          <div id="uploadPreviewList" class="space-y-1 max-h-48 overflow-y-auto text-[11px] text-slate-300"></div>
+          <div id="uploadChamberNote" class="hidden text-[11px] text-emerald-300 bg-emerald-950/60 border border-emerald-700/50 rounded p-2"></div>
+          <div class="flex flex-wrap gap-2 pt-1">
+            <button id="btnImportAsSystem" onclick="applyUploadedAsSystem()" class="btn btn-emerald text-xs">🧩 拆分为独立元件，载入整套光路（推荐）</button>
+            <button id="btnImportAsSingle" onclick="applyUploadedAsSingle()" class="btn btn-ghost text-xs">📦 作为单个复合元件插入当前光路</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Native Plotly Lightbox Modal -->
+  <div id="fullscreenPlotModal" class="hidden fixed inset-0 bg-black/85 z-50 flex flex-col p-4">
+    <div class="flex items-center justify-between pb-2">
+      <div class="flex items-center gap-3">
+        <span id="fsPlotTitle" class="font-semibold text-sm text-slate-100">全屏数据空间交互视图</span>
+        <span class="text-xs text-slate-400">框选放大 · 滚轮缩放 · 拖拽移动 · 双击复原</span>
+      </div>
+      <button onclick="closeFullscreenPlot()" class="btn btn-danger text-xs">✕ 关闭</button>
+    </div>
+    <div id="fsPlotly" class="flex-1 rounded-xl border border-slate-700 bg-slate-950"></div>
+  </div>
+
+  <!-- Convert Custom Recipes to Shareable Metric Pack Modal -->
+  <div id="convertPackModal" class="hidden fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-xl p-4 space-y-3 text-xs">
+      <div class="flex items-center justify-between border-b border-slate-700 pb-2">
+        <span class="font-semibold text-sm text-emerald-300">📦 将自定义 / AI 指标配方转换为专项指标包</span>
+        <button onclick="closeConvertPackModal()" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <p class="text-slate-300">把当前「我的自定义 / AI 共创指标」一键打包为标准专项包：同时支持导出 **免代码即插即用 `.obpack.json`**（别人导入即用）与 **开源 Python 插件 `.py`**（方便开发者继续写复杂物理算法）。</p>
+      <div class="grid grid-cols-2 gap-2">
+        <div><label class="text-slate-400">专项包 ID (英文下划线)</label><input id="convPackId" value="my_lab_pack" class="inp w-full" /></div>
+        <div><label class="text-slate-400">专项包中文名</label><input id="convPackName" value="我的实验室专项评价包" class="inp w-full" /></div>
+      </div>
+      <div><label class="text-slate-400">包说明</label><input id="convPackDesc" value="由 AI 共创配方转换生成的专项光学评价包" class="inp w-full" /></div>
+      <div id="convPackStatus" class="text-amber-300"></div>
+      <div class="flex flex-wrap gap-2">
+        <button onclick="doConvertPack('json')" class="btn btn-emerald text-xs">📦 转换安装并下载 .obpack.json</button>
+        <button onclick="doConvertPack('py')" class="btn btn-primary text-xs">🐍 同时下载开源 .py 插件模板</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lens DSL Code Modal -->
+  <div id="lensCodeModal" class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-2xl max-h-[80vh] flex flex-col">
+      <div class="p-3 border-b border-slate-700 flex items-center justify-between">
+        <span class="font-semibold text-sm">编译生成的 LensBench `.lens` 处方文本</span>
+        <button onclick="toggleLensCodeModal(false)" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <pre id="lensCodePre" class="p-4 text-xs text-sky-200 bg-slate-950 overflow-auto flex-1"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

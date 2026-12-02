@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+
+# OpticBench runtime & desktop caches
+data/catalog.sqlite
+data/catalog.sqlite-*
+data/desktop_profile/
+data/webview2_cache/
+data/jobs/
+data/test_jobs/
+data/*.log
+data/imported_packs/*.json
+data/imported_packs/*.py
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
