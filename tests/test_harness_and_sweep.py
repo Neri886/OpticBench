@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from opticbench.ai_tools import AgentRunContext
 from opticbench.models import AiChatRequest, BenchSpec, ElementSpec, ImagePlaneSpec, SourceSpec, SweepAxis, SweepRequest
-from opticbench.server import app, catalog_db, harness, sim_service, zemax_service
+from opticbench.server import SESSION_TOKEN, app, catalog_db, harness, sim_service, zemax_service
 from opticbench.web_catalog import import_lens_from_datasheet, web_search_optics
 
 
@@ -46,6 +46,7 @@ def _make_la1207_spec() -> BenchSpec:
 
 def main() -> None:
     client = TestClient(app)
+    hdrs = {"X-OpticBench-Token": SESSION_TOKEN}
 
     print("=== 1. Harness Microkernel: Plugins, Tools, Reversible Mount/Unmount ===")
     st = client.get("/api/harness/status").json()
@@ -65,10 +66,10 @@ def main() -> None:
     assert calc_res["ok"] and calc_res["theoretical_dof_mm"] > 100.0
 
     # Test Cordis-style reversible unmount -> tool disappears -> remount -> tool returns!
-    r_off = client.post("/api/harness/plugins/optical-formulas-example/toggle", json={"enabled": False})
+    r_off = client.post("/api/harness/plugins/optical-formulas-example/toggle", headers=hdrs, json={"enabled": False})
     assert r_off.status_code == 200 and not r_off.json()["plugin"]["loaded"]
     assert harness.kernel.get_tool("optical_formula_calc") is None, "Tool must be cleaned up on unmount!"
-    r_on = client.post("/api/harness/plugins/optical-formulas-example/toggle", json={"enabled": True})
+    r_on = client.post("/api/harness/plugins/optical-formulas-example/toggle", headers=hdrs, json={"enabled": True})
     assert r_on.status_code == 200 and r_on.json()["plugin"]["loaded"]
     assert harness.kernel.get_tool("optical_formula_calc") is not None, "Tool must be restored on remount!"
     print("[PASS] Reversible plugin mount/unmount verified.")
@@ -82,6 +83,7 @@ def main() -> None:
     # Create temporary skill via API, test trigger match, then delete it cleanly
     r_save = client.post(
         "/api/harness/skills",
+        headers=hdrs,
         json={
             "name": "test-temp-skill",
             "description": "临时测试技能",
@@ -92,13 +94,14 @@ def main() -> None:
     assert r_save.status_code == 200
     matched = harness.skill_manager.match_skills("请帮我运行测试触发词xyz")
     assert any(s.name == "test-temp-skill" for s in matched)
-    r_del = client.delete("/api/harness/skills/test-temp-skill")
+    r_del = client.delete("/api/harness/skills/test-temp-skill", headers=hdrs)
     assert r_del.status_code == 200
     print("[PASS] Skills CRUD & trigger matching verified.")
 
     print("\n=== 3. Append-Only JSONL Session Log via Harness Chat ===")
     chat_res = client.post(
         "/api/ai/chat",
+        headers=hdrs,
         json={
             "message": "/bessel-beam-design 查一下本地有哪些轴锥镜",
             "spec": spec.model_dump(mode="json"),
@@ -109,10 +112,10 @@ def main() -> None:
     cdata = chat_res.json()
     assert "bessel-beam-design" in (cdata.get("active_skills") or [])
     assert cdata.get("tool_trace"), "Offline Harness should still execute real catalog tool"
-    events = client.get("/api/harness/sessions/test-harness-verify").json()["events"]
+    events = client.get("/api/harness/sessions/test-harness-verify", headers=hdrs).json()["events"]
     assert any(e["type"] == "skill_loaded" for e in events)
     assert any(e["type"] == "turn_end" for e in events)
-    client.delete("/api/harness/sessions/test-harness-verify")
+    client.delete("/api/harness/sessions/test-harness-verify", headers=hdrs)
     print("[PASS] Harness Skill activation + JSONL Session tracing verified.")
 
     print("\n=== 4. Web Optical Search & Datasheet Import to CatalogDB ===")

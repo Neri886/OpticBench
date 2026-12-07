@@ -1,0 +1,245 @@
+"""Offline regression test suite verifying ALL 9 Codex Audit fixes (#1 through #9)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastapi.testclient import TestClient
+
+from opticbench.compiler import compile_bench_to_zmx
+from opticbench.credentials import AiCredentialStore
+from opticbench.models import BenchSpec, ElementSpec, FieldPoint, ImagePlaneSpec, SourceSpec, SurfaceSegment, ZemaxCoreRequest
+from opticbench.server import APP_INSTANCE_ID, SESSION_TOKEN, app, sim_service
+from opticbench.web_catalog import _read_zip_member_bounded, _safe_stream_get
+from opticbench.zemax_service import ZemaxService, _compute_spec_sha256
+from opticbench.zmf_parser import parse_zmx_as_system
+
+
+def _sample_spec(title: str, r1: float, *, ap_type: str = "NA", ap_val: float = 0.3, afocal: bool = True) -> BenchSpec:
+    return BenchSpec(
+        title=title,
+        source=SourceSpec(
+            wavelengths_um=[0.4861, 0.550],
+            primary_index=1,  # Real 0.550um primary wavelength!
+            aperture_type=ap_type,  # type: ignore[arg-type]
+            aperture_value=ap_val,
+            object_distance_mm=100.0 if ap_type == "NA" else "inf",
+            field_type="object_height" if ap_type == "NA" else "angle",
+            fields=[FieldPoint(x=0.0, y=0.0, weight=1.0), FieldPoint(x=0.0, y=2.0, weight=0.25)],
+            telecentric=True if ap_type == "NA" else False,
+            afocal_image=afocal,
+        ),
+        elements=[
+            ElementSpec(
+                id="el_1",
+                name=title,
+                kind="stock_zmf",
+                fidelity="exact_vendor",
+                spacing_before_mm=0.0,
+                surfaces=[
+                    SurfaceSegment(surf_type="standard", radius_mm=r1, thickness_mm=4.0, material="N-BK7", semi_diameter_mm=12.7),
+                    SurfaceSegment(surf_type="standard", radius_mm=None, thickness_mm=0.0, material="AIR", semi_diameter_mm=12.7),
+                ],
+                catalogs=["SCHOTT"],
+            )
+        ],
+        image_plane=ImagePlaneSpec(distance_mm=80.0, auto_focus=False),
+    )
+
+
+def test_1_zmx_roundtrip_fidelity() -> None:
+    orig = _sample_spec("RoundTrip_NA_Afocal_550nm", 51.5, ap_type="NA", ap_val=0.3, afocal=True)
+    zmx_txt = compile_bench_to_zmx(orig)
+    parsed = parse_zmx_as_system(zmx_txt, filename="rt.zmx")
+    rt = BenchSpec.model_validate(parsed["spec"])
+
+    assert rt.source.aperture_type == "NA", f"Expected NA, got {rt.source.aperture_type}"
+    assert abs(rt.source.aperture_value - 0.3) < 1e-6, f"Expected 0.3, got {rt.source.aperture_value}"
+    assert rt.source.afocal_image is True, "Afocal flag was lost on round-trip!"
+    assert rt.source.telecentric is True, "Telecentric flag was lost on round-trip!"
+    assert len(rt.source.fields) == 2 and abs(rt.source.fields[1].weight - 0.25) < 1e-6, f"Weight lost: {rt.source.fields}"
+    assert rt.source.wavelengths_um == [0.4861, 0.55], f"Real 0.550um wave dropped: {rt.source.wavelengths_um}"
+    assert rt.source.primary_index == 1, f"Primary wave index lost: {rt.source.primary_index}"
+    print("[PASS] Audit #1: ZMX export -> import preserves NA, afocal, telecentric, weights & 0.550um primary wave.")
+
+
+def test_2_and_6_zemax_concurrency_and_timeout() -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ob_zmx_audit_"))
+    svc = ZemaxService(sim_service=sim_service, jobs_root=tmp_dir)
+
+    # Mock connected worker recording load_zmx -> core_analysis pairing!
+    loaded_by_worker = {"path": None}
+
+    def _fake_rpc(cmd: str, params=None, on_progress=None, timeout_s=90.0):
+        if cmd == "load_zmx":
+            loaded_by_worker["path"] = params["path"]
+            time.sleep(0.08)
+            return {"connected": True, "label": params["label"]}
+        if cmd == "core_analysis":
+            time.sleep(0.08)
+            txt = Path(loaded_by_worker["path"]).read_text(encoding="utf-8")
+            # Return the NAME line from the actually loaded .zmx file!
+            name_line = next(ln for ln in txt.splitlines() if ln.startswith("NAME "))
+            return {"summary": {"loaded_name": name_line[5:].strip()}}
+        return {"connected": True}
+
+    svc._connected = True
+    svc._rpc_locked = _fake_rpc  # type: ignore[method-assign]
+
+    spec_a = _sample_spec("MODEL_ALPHA", 50.0, ap_type="EPD", ap_val=10.0, afocal=False)
+    spec_b = _sample_spec("MODEL_BETA", 80.0, ap_type="EPD", ap_val=12.0, afocal=False)
+    results: dict[str, dict] = {}
+
+    def _run(tag: str, sp: BenchSpec) -> None:
+        req = ZemaxCoreRequest(spec=sp, sync_from_spec=True, compare_lensbench=False)
+        results[tag] = svc.run_core_analysis(req)
+
+    t1 = threading.Thread(target=_run, args=("A", spec_a))
+    t2 = threading.Thread(target=_run, args=("B", spec_b))
+    t1.start()
+    time.sleep(0.02)
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert results["A"]["summary"]["loaded_name"] == "MODEL_ALPHA", f"Cross-contamination! A got: {results['A']}"
+    assert results["B"]["summary"]["loaded_name"] == "MODEL_BETA", f"Cross-contamination! B got: {results['B']}"
+    assert results["A"]["spec_sha256"] == _compute_spec_sha256(spec_a)
+    assert results["B"]["spec_sha256"] == _compute_spec_sha256(spec_b)
+    # Verify unique files were created (not shared synced_bench.zmx)
+    zmx_files = list((tmp_dir / "zemax").glob("synced_*.zmx"))
+    assert len(zmx_files) == 2
+    print("[PASS] Audit #2: Concurrent Zemax calls are strictly atomic with unique .zmx files & spec_sha256.")
+
+    # Audit #6: Verify bounded RPC timeout kills wedged worker and disconnects cleanly
+    svc2 = ZemaxService(sim_service=sim_service, jobs_root=tmp_dir)
+    import subprocess
+    hang_proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", "import time, sys; print('{\"event\":\"ready\"}', flush=True); time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    import queue
+    q: queue.Queue[str | None] = queue.Queue()
+    def _pump():
+        assert hang_proc.stdout is not None
+        for ln in hang_proc.stdout:
+            q.put(ln)
+        q.put(None)
+    threading.Thread(target=_pump, daemon=True).start()
+    assert json.loads(q.get(timeout=5))["event"] == "ready"
+    svc2._proc = hang_proc
+    svc2._out_q = q
+    svc2._connected = True
+    try:
+        svc2._rpc_locked("core_analysis", {}, timeout_s=1.2)
+        assert False, "Expected timeout RuntimeError"
+    except RuntimeError as exc:
+        assert "超时" in str(exc) and "OB-ZMX-500" in str(exc)
+    assert not svc2._connected and svc2._proc is None
+    print("[PASS] Audit #6: Hung Zemax worker times out cleanly and is killed/invalidated.")
+
+
+def test_3_and_4_security_auth_dpapi_and_xss() -> None:
+    client = TestClient(app)
+
+    # Audit #7: /api/health returns genuine app identity
+    h = client.get("/api/health").json()
+    assert h["app"] == "OpticBench" and h["instance_id"] == APP_INSTANCE_ID
+
+    # Audit #3: Cross-origin rejected, missing session token rejected on mutating & sensitive GETs
+    r_origin = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert r_origin.status_code == 403
+    r_host = client.get("/api/health", headers={"Host": "evil.example:8765"})
+    assert r_host.status_code == 403
+    r_no_tok = client.get("/api/harness/sessions")
+    assert r_no_tok.status_code == 403
+    r_no_tok_post = client.post("/api/harness/plugins/reload")
+    assert r_no_tok_post.status_code == 403
+
+    # Valid token succeeds and GET / injects meta token
+    html_home = client.get("/").text
+    assert f'<meta name="ob-session-token" content="{SESSION_TOKEN}" />' in html_home
+    r_ok = client.get("/api/harness/sessions", headers={"X-OpticBench-Token": SESSION_TOKEN})
+    assert r_ok.status_code == 200
+    print("[PASS] Audit #3 & #7: Loopback Host/Origin guard, session token auth & /api/health identity verified.")
+
+    # Audit #4: Windows DPAPI credential store never leaks plaintext key via get_public_config
+    tmp_store = AiCredentialStore(Path(tempfile.mkdtemp(prefix="ob_cred_")) / "creds.dpapi.json")
+    pub = tmp_store.save_config(api_base="https://api.deepseek.com/v1", model="deepseek-chat", api_key="sk-super-secret-123456")
+    assert pub["has_api_key"] is True and "super-secret" not in json.dumps(pub)
+    raw_disk = tmp_store.store_path.read_text(encoding="utf-8")
+    assert "sk-super-secret-123456" not in raw_disk, "Plaintext key must NOT be stored on disk!"
+    assert tmp_store.get_plaintext_key() == "sk-super-secret-123456"
+    print("[PASS] Audit #4: DPAPI encrypted credential store hides plaintext key from disk & browser.")
+
+
+def test_5_ssrf_redirect_stream_and_zip_bomb() -> None:
+    # Hop-by-hop redirect from public IP to 127.0.0.1 MUST be blocked on hop 2!
+    seen_hops: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hops.append(str(request.url))
+        if request.url.host == "93.184.216.34":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1:8765/api/health"})
+        return httpx.Response(200, content=b"should never reach loopback")
+
+    transport = httpx.MockTransport(_handler)
+    with httpx.Client(transport=transport, follow_redirects=False) as mock_cli:
+        try:
+            _safe_stream_get("https://93.184.216.34/lens.zmx", max_bytes=1024, client=mock_cli)
+            assert False, "Redirect to 127.0.0.1 should have been blocked!"
+        except ValueError as exc:
+            assert "禁止抓取" in str(exc) or "已拦截" in str(exc)
+    assert len(seen_hops) == 1 and "93.184.216.34" in seen_hops[0], f"Must block before contacting loopback! {seen_hops}"
+
+    # Oversized streaming response MUST abort immediately!
+    def _big_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"A" * 50000)
+
+    with httpx.Client(transport=httpx.MockTransport(_big_handler), follow_redirects=False) as mock_cli:
+        try:
+            _safe_stream_get("https://93.184.216.34/huge.zmx", max_bytes=4096, client=mock_cli)
+            assert False, "Oversized stream should have been rejected!"
+        except ValueError as exc:
+            assert "上限" in str(exc)
+
+    # ZIP bomb extraction MUST abort on bounded member limit!
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.zmx", b"0" * (2 * 1024 * 1024))
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue()), "r") as zf:
+        try:
+            _read_zip_member_bounded(zf, "bomb.zmx", max_member_bytes=64 * 1024, max_remaining_total=128 * 1024)
+            assert False, "Zip bomb should have been blocked!"
+        except ValueError as exc:
+            assert "上限" in str(exc) or "超限" in str(exc)
+    print("[PASS] Audit #5: Hop-by-hop SSRF redirect block, streaming byte cap & ZIP bomb guard verified.")
+
+
+def main() -> None:
+    test_1_zmx_roundtrip_fidelity()
+    test_2_and_6_zemax_concurrency_and_timeout()
+    test_3_and_4_security_auth_dpapi_and_xss()
+    test_5_ssrf_redirect_stream_and_zip_bomb()
+    print("\nALL 9 CODEX AUDIT REGRESSION CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

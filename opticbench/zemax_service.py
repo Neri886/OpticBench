@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import collections
+import hashlib
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -15,11 +18,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .engine import SimulationService, _extract_scalar_from_analysis
+from .errors import record_error
 from .models import BenchSpec, ZemaxCoreRequest, ZemaxPopRequest
 
 
+def _compute_spec_sha256(spec: BenchSpec) -> str:
+    raw = json.dumps(spec.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 class ZemaxService:
-    """Thread-safe controller for the on-demand Zemax OpticStudio ZOS-API worker."""
+    """Thread-safe controller for the on-demand Zemax OpticStudio ZOS-API worker.
+
+    Guarantees:
+    - Atomic lock across write -> load_zmx -> core_analysis / run_pop with unique per-sync .zmx files
+      and spec_sha256 identity tagging (prevents concurrent cross-contamination).
+    - Background stderr drain + queue-based bounded timeouts on handshake, RPC, and disconnect.
+    """
 
     def __init__(self, sim_service: SimulationService, jobs_root: Path) -> None:
         self.sim_service = sim_service
@@ -27,10 +42,13 @@ class ZemaxService:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._out_q: queue.Queue[str | None] | None = None
+        self._stderr_ring: collections.deque[str] = collections.deque(maxlen=60)
         self._connected: bool = False
         self._last_info: dict[str, Any] = {"connected": False, "mode": "disconnected"}
         self._last_synced_zmx: Path | None = None
         self._last_synced_spec: BenchSpec | None = None
+        self._active_spec_sha: str | None = None
 
         self._pop_jobs: dict[str, dict[str, Any]] = {}
         self._pop_lock = threading.Lock()
@@ -39,14 +57,37 @@ class ZemaxService:
     def _is_proc_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def _spawn_worker_locked(self) -> None:
+    def _kill_proc_now(self, proc: subprocess.Popen[str] | None = None) -> None:
+        target = proc if proc is not None else self._proc
+        if target is not None:
+            try:
+                if target.poll() is None:
+                    target.terminate()
+                    try:
+                        target.wait(timeout=2.0)
+                    except Exception:
+                        target.kill()
+                        target.wait(timeout=2.0)
+            except Exception:
+                pass
+        if proc is None or proc is self._proc:
+            self._proc = None
+            self._out_q = None
+            self._connected = False
+            self._active_spec_sha = None
+            self._last_info = {"connected": False, "mode": "disconnected"}
+
+    def _stderr_tail(self) -> str:
+        return "\n".join(self._stderr_ring).strip()
+
+    def _spawn_worker_locked(self, handshake_timeout_s: float = 25.0) -> None:
         if self._is_proc_alive():
             return
         worker_script = Path(__file__).resolve().parent / "zemax_worker.py"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, "-u", str(worker_script)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -57,49 +98,114 @@ class ZemaxService:
             creationflags=creationflags,
             env=env,
         )
-        # Wait for ready banner
-        assert self._proc.stdout is not None
-        line = self._proc.stdout.readline()
+        out_q: queue.Queue[str | None] = queue.Queue()
+        self._stderr_ring.clear()
+
+        def _pump_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    out_q.put(ln)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        def _drain_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                for ln in proc.stderr:
+                    s = ln.rstrip()
+                    if s:
+                        self._stderr_ring.append(s)
+            except Exception:
+                pass
+
+        threading.Thread(target=_pump_stdout, daemon=True, name="zmx-stdout").start()
+        threading.Thread(target=_drain_stderr, daemon=True, name="zmx-stderr").start()
+
+        self._proc = proc
+        self._out_q = out_q
+
+        # Bounded wait for ready banner
+        try:
+            line = out_q.get(timeout=handshake_timeout_s)
+        except queue.Empty:
+            err_tail = self._stderr_tail()
+            self._kill_proc_now(proc)
+            err = record_error("OB-ZMX-201", f"Zemax 工作进程握手超时 ({handshake_timeout_s:.0f}s): {err_tail or '无响应'}")
+            raise RuntimeError(err["display"])
+
         if not line:
-            err = self._proc.stderr.read() if self._proc.stderr else ""
-            self._proc = None
-            raise RuntimeError(f"Zemax 工作进程启动失败: {err.strip() or '无输出'}")
-        msg = json.loads(line)
+            err_tail = self._stderr_tail()
+            self._kill_proc_now(proc)
+            err = record_error("OB-ZMX-201", f"Zemax 工作进程启动失败: {err_tail or '无输出'}")
+            raise RuntimeError(err["display"])
+
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            self._kill_proc_now(proc)
+            err = record_error("OB-ZMX-201", f"Zemax 工作进程握手输出无效: {line[:120]}", exc=exc)
+            raise RuntimeError(err["display"])
         if msg.get("event") != "ready":
-            raise RuntimeError(f"Zemax 工作进程握手异常: {msg}")
+            self._kill_proc_now(proc)
+            err = record_error("OB-ZMX-201", f"Zemax 工作进程握手异常: {msg}")
+            raise RuntimeError(err["display"])
 
     def _rpc_locked(
         self,
         cmd: str,
         params: dict[str, Any] | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
+        timeout_s: float = 90.0,
     ) -> dict[str, Any]:
-        if not self._is_proc_alive():
+        if not self._is_proc_alive() or self._out_q is None:
             self._spawn_worker_locked()
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        assert self._proc is not None and self._proc.stdin is not None and self._out_q is not None
         req_id = uuid.uuid4().hex[:10]
         payload = json.dumps({"id": req_id, "cmd": cmd, "params": params or {}}, ensure_ascii=False)
-        self._proc.stdin.write(payload + "\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(payload + "\n")
+            self._proc.stdin.flush()
+        except Exception as exc:
+            self._kill_proc_now()
+            err = record_error("OB-ZMX-500", f"向 Zemax 工作进程写入指令失败 ({cmd}): {exc}", exc=exc)
+            raise RuntimeError(err["display"])
 
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                stderr_txt = ""
-                try:
-                    if self._proc.stderr:
-                        stderr_txt = self._proc.stderr.read()
-                except Exception:
-                    pass
-                self._proc = None
-                self._connected = False
-                self._last_info = {"connected": False, "mode": "disconnected"}
-                raise RuntimeError(f"Zemax 工作进程意外退出: {stderr_txt.strip() or 'EOF'}")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                err_tail = self._stderr_tail()
+                self._kill_proc_now()
+                err = record_error(
+                    "OB-ZMX-500",
+                    f"Zemax 指令 {cmd} 执行超时 ({timeout_s:.0f}s)，已自动回收工作进程。{err_tail}",
+                )
+                raise RuntimeError(err["display"])
+            try:
+                line = self._out_q.get(timeout=min(rem, 1.0))
+            except queue.Empty:
+                if not self._is_proc_alive():
+                    err_tail = self._stderr_tail()
+                    self._kill_proc_now()
+                    err = record_error("OB-ZMX-500", f"Zemax 工作进程意外退出: {err_tail or 'EOF'}")
+                    raise RuntimeError(err["display"])
+                continue
+
+            if line is None:
+                err_tail = self._stderr_tail()
+                self._kill_proc_now()
+                err = record_error("OB-ZMX-500", f"Zemax 工作进程意外退出: {err_tail or 'EOF'}")
+                raise RuntimeError(err["display"])
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue
             if msg.get("event") == "progress" and msg.get("id") == req_id:
+                # Reset inactivity deadline whenever worker reports genuine forward progress
+                deadline = time.monotonic() + max(15.0, float(timeout_s))
                 if on_progress is not None:
                     on_progress(int(msg.get("done", 0)), int(msg.get("total", 1)), str(msg.get("message", "")))
                 continue
@@ -116,7 +222,7 @@ class ZemaxService:
         # Non-blocking cached info if worker is busy running a POP job
         if self._lock.acquire(blocking=False):
             try:
-                info = self._rpc_locked("ping")
+                info = self._rpc_locked("ping", timeout_s=8.0)
                 self._connected = bool(info.get("connected"))
                 self._last_info = info
                 return dict(info)
@@ -130,61 +236,87 @@ class ZemaxService:
 
     def connect(self, mode: str = "standalone") -> dict[str, Any]:
         with self._lock:
-            self._spawn_worker_locked()
-            info = self._rpc_locked("connect", {"mode": mode})
+            self._spawn_worker_locked(handshake_timeout_s=25.0)
+            info = self._rpc_locked("connect", {"mode": mode}, timeout_s=60.0)
             self._connected = bool(info.get("connected"))
             self._last_info = info
             return dict(info)
 
     def disconnect(self) -> dict[str, Any]:
-        with self._lock:
-            if self._is_proc_alive():
+        # Bounded lock acquire so disconnect() NEVER hangs forever if a worker RPC is wedged!
+        acquired = self._lock.acquire(timeout=3.0)
+        try:
+            if acquired and self._is_proc_alive():
                 try:
-                    self._rpc_locked("shutdown")
+                    self._rpc_locked("shutdown", timeout_s=4.0)
                 except Exception:
                     pass
-                try:
-                    assert self._proc is not None
-                    self._proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        if self._proc is not None:
-                            self._proc.kill()
-                    except Exception:
-                        pass
-            self._proc = None
-            self._connected = False
-            self._last_info = {"connected": False, "mode": "disconnected"}
+                self._kill_proc_now()
+            else:
+                # Worker is wedged inside another thread's RPC -> terminate process directly to unblock it
+                self._kill_proc_now()
             return dict(self._last_info)
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def _prune_old_synced_files(self, keep: int = 10) -> None:
+        try:
+            files = sorted(
+                self.jobs_root.glob("synced_*.zmx"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in files[keep:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _sync_bench_locked(self, spec: BenchSpec) -> tuple[dict[str, Any], str]:
+        """Atomically write unique .zmx file and load into OpticStudio while caller holds `self._lock`."""
+        if not self._connected:
+            raise RuntimeError("请先点击「连接 Zemax 引擎」再同步当前光路。")
+        spec_sha = _compute_spec_sha256(spec)
+        zmx_text = self.sim_service.export_zmx(spec)
+        out_path = self.jobs_root / f"synced_{spec_sha}_{uuid.uuid4().hex[:6]}.zmx"
+        out_path.write_text(zmx_text, encoding="utf-8")
+        info = self._rpc_locked(
+            "load_zmx",
+            {"path": str(out_path), "label": f"{spec.title} (来自工作台)"},
+            timeout_s=30.0,
+        )
+        self._last_info = info
+        self._last_synced_zmx = out_path
+        self._last_synced_spec = spec
+        self._active_spec_sha = spec_sha
+        self._prune_old_synced_files()
+        return dict(info), spec_sha
 
     def sync_bench(self, spec: BenchSpec) -> dict[str, Any]:
-        """Export current BenchSpec to .zmx and load into the connected Zemax instance."""
-        zmx_text = self.sim_service.export_zmx(spec)
-        out_path = self.jobs_root / "synced_bench.zmx"
-        out_path.write_text(zmx_text, encoding="utf-8")
+        """Export current BenchSpec to a unique .zmx and load into the connected Zemax instance."""
         with self._lock:
-            if not self._connected:
-                raise RuntimeError("请先点击「连接 Zemax 引擎」再同步当前光路。")
-            info = self._rpc_locked("load_zmx", {"path": str(out_path), "label": f"{spec.title} (来自工作台)"})
-            self._last_info = info
-            self._last_synced_zmx = out_path
-            self._last_synced_spec = spec
-            return dict(info)
+            info, spec_sha = self._sync_bench_locked(spec)
+            info["spec_sha256"] = spec_sha
+            return info
 
     def load_uploaded_file(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
         safe_name = Path(filename or "uploaded.zmx").name
         suffix = Path(safe_name).suffix.lower()
         if suffix not in (".zmx", ".zos"):
             raise ValueError("仅支持上传 .zmx 或 .zos 镜头文件")
-        out_path = self.jobs_root / f"upload_{uuid.uuid4().hex[:6]}_{safe_name}"
-        out_path.write_bytes(raw_bytes)
+        out_path = self.jobs_root / f"upload_{uuid.uuid4().hex[:8]}_{safe_name}"
         with self._lock:
             if not self._connected:
                 raise RuntimeError("请先点击「连接 Zemax 引擎」再加载镜头文件。")
-            info = self._rpc_locked("load_zmx", {"path": str(out_path), "label": safe_name})
+            out_path.write_bytes(raw_bytes)
+            info = self._rpc_locked("load_zmx", {"path": str(out_path), "label": safe_name}, timeout_s=30.0)
             self._last_info = info
             self._last_synced_zmx = out_path
             self._last_synced_spec = None
+            self._active_spec_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
             return dict(info)
 
     def open_in_gui(self) -> dict[str, Any]:
@@ -197,13 +329,19 @@ class ZemaxService:
 
     def run_core_analysis(self, req: ZemaxCoreRequest) -> dict[str, Any]:
         t0 = time.perf_counter()
-        # Optional auto-sync from BenchSpec if requested
-        if req.sync_from_spec and req.spec is not None:
-            self.sync_bench(req.spec)
-
+        # Hold ONE atomic lock across sync + core_analysis so concurrent callers can NEVER cross-contaminate!
         with self._lock:
             if not self._connected:
                 raise RuntimeError("请先点击「连接 Zemax 引擎」。")
+            expected_sha: str | None = self._active_spec_sha
+            if req.sync_from_spec and req.spec is not None:
+                _, expected_sha = self._sync_bench_locked(req.spec)
+            elif req.spec is not None and self._active_spec_sha is not None:
+                req_sha = _compute_spec_sha256(req.spec)
+                if req_sha != self._active_spec_sha:
+                    # Keep model identity consistent: auto-resync when spec differs from currently loaded one
+                    _, expected_sha = self._sync_bench_locked(req.spec)
+
             z_res = self._rpc_locked(
                 "core_analysis",
                 {
@@ -217,11 +355,17 @@ class ZemaxService:
                     "mtf_type": req.mtf_type,
                     "psf_sampling": req.psf_sampling,
                 },
+                timeout_s=90.0,
             )
+            z_res["spec_sha256"] = expected_sha
 
         comparison = None
         if req.compare_lensbench and req.spec is not None:
-            comparison = self._build_lensbench_comparison(req.spec, z_res.get("summary") or {})
+            req_sha = _compute_spec_sha256(req.spec)
+            if expected_sha is None or expected_sha == req_sha:
+                comparison = self._build_lensbench_comparison(req.spec, z_res.get("summary") or {})
+            else:
+                comparison = {"ok": False, "error": "当前 Zemax 加载模型与工作台处方不一致，已跳过对照。", "rows": []}
 
         z_res["comparison"] = comparison
         z_res["elapsed_s"] = round(time.perf_counter() - t0, 3)
@@ -341,10 +485,6 @@ class ZemaxService:
         def _worker() -> None:
             t0 = time.perf_counter()
             try:
-                if req.sync_from_spec and req.spec is not None:
-                    self._update_pop_job(job_id, message="正在同步工作台光路到 Zemax...")
-                    self.sync_bench(req.spec)
-
                 def _on_prog(done: int, tot: int, msg: str) -> None:
                     pct = round(done / max(tot, 1) * 100.0, 1)
                     self._update_pop_job(
@@ -356,7 +496,14 @@ class ZemaxService:
                         elapsed_s=round(time.perf_counter() - t0, 2),
                     )
 
+                # Hold ONE atomic lock across sync + run_pop so concurrent requests cannot swap models!
                 with self._lock:
+                    if not self._connected:
+                        raise RuntimeError("请先点击「连接 Zemax 引擎」。")
+                    expected_sha = self._active_spec_sha
+                    if req.sync_from_spec and req.spec is not None:
+                        self._update_pop_job(job_id, message="正在同步工作台光路到 Zemax...")
+                        _, expected_sha = self._sync_bench_locked(req.spec)
                     res = self._rpc_locked(
                         "run_pop",
                         {
@@ -379,7 +526,9 @@ class ZemaxService:
                             "cancel_file": str(cancel_file),
                         },
                         on_progress=_on_prog,
+                        timeout_s=180.0,
                     )
+                    res["spec_sha256"] = expected_sha
                 cancelled = cancel_file.exists()
                 self._update_pop_job(
                     job_id,

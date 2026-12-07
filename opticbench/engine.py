@@ -70,7 +70,7 @@ class LensBenchMcpWorker:
                 "capabilities": {},
                 "clientInfo": {"name": "opticbench", "version": "0.1.0"},
             },
-            timeout=60.0,
+            timeout=20.0,
         )
         self.server_info = resp.get("result", {}).get("serverInfo", {})
         self._notify_locked("notifications/initialized")
@@ -157,7 +157,7 @@ class LensBenchMcpWorker:
         with self._lock:
             self._stop_locked()
 
-    def call_tool_raw(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+    def call_tool_raw(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 25.0) -> dict[str, Any]:
         with self._lock:
             self._ensure_alive_locked()
             resp = self._rpc_locked(
@@ -740,6 +740,8 @@ class SimulationService:
                 "license",
                 "optic.chat",
                 "连不上",
+                "超时",
+                "timeout",
                 "授权",
                 "登录",
                 "未找到 lensbench",
@@ -878,9 +880,42 @@ class SimulationService:
                 else:
                     try:
                         nom = self.analyze_single(base_spec, include_plots=False)
+                        nom_errs = nom.get("errors") or []
                         nom_bfl = _extract_scalar_from_analysis("bfl_mm", nom)
-                    except Exception:
+                        if (
+                            nom_bfl is None
+                            and req.engine == "auto"
+                            and self._is_license_or_unavailable_error([str(e) for e in nom_errs])
+                            and self.zemax_service is not None
+                        ):
+                            self._ensure_zemax_ready_for_sweep()
+                            active_engine = "zemax"
+                            job["engine_used"] = "zemax"
+                            job["notice"] = "检测到 LensBench 引擎超时或离线，已自动切换为 Zemax OpticStudio 引擎执行扫描。"
+                            z_vals, _, _ = self._eval_point_metrics_zemax(
+                                base_spec,
+                                req.model_copy(update={"metrics": ["bfl_mm"]}),
+                            )
+                            nom_bfl = z_vals.get("bfl_mm")
+                    except Exception as nom_exc:
                         nom_bfl = None
+                        if (
+                            req.engine == "auto"
+                            and self._is_license_or_unavailable_error([str(nom_exc)])
+                            and self.zemax_service is not None
+                        ):
+                            try:
+                                self._ensure_zemax_ready_for_sweep()
+                                active_engine = "zemax"
+                                job["engine_used"] = "zemax"
+                                job["notice"] = "检测到 LensBench 引擎超时或离线，已自动切换为 Zemax OpticStudio 引擎执行扫描。"
+                                z_vals, _, _ = self._eval_point_metrics_zemax(
+                                    base_spec,
+                                    req.model_copy(update={"metrics": ["bfl_mm"]}),
+                                )
+                                nom_bfl = z_vals.get("bfl_mm")
+                            except Exception:
+                                nom_bfl = None
                 if nom_bfl is not None:
                     base_spec.image_plane.auto_focus = False
                     if base_spec.image_plane.chamber.mode == "air":

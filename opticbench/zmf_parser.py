@@ -564,10 +564,15 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
     wavm: list[tuple[int, float, float]] = []
     pwav = 1
     enpd: float | None = None
+    aperture_type: str | None = None
+    aperture_value: float | None = None
+    afocal_cmd = False
+    has_ftyp = False
     ftyp = [0, 0, 1, 1, 0, 0, 0, 1]
     xfln: list[float] = [0.0]
     yfln: list[float] = [0.0]
     fwgn: list[float] = [1.0]
+    lossy_warnings: list[str] = []
     raw_surfs: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
 
@@ -601,13 +606,35 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
                 pass
         elif cmd == "ENPD" and len(parts) >= 2:
             enpd = _safe_float(parts[1])
+            if enpd is not None and enpd > 0:
+                aperture_type = "EPD"
+                aperture_value = enpd
+        elif cmd == "OBNA" and len(parts) >= 2:
+            v = _safe_float(parts[1])
+            if v is not None and v > 0:
+                aperture_type = "NA"
+                aperture_value = v
+        elif cmd == "FNUM" and len(parts) >= 2:
+            v = _safe_float(parts[1])
+            if v is not None and v > 0:
+                aperture_type = "FNO"
+                aperture_value = v
+        elif cmd == "FLOA":
+            aperture_type = "FLOAT_BY_STOP"
+            aperture_value = None
+        elif cmd == "AFOC" and len(parts) >= 2:
+            try:
+                afocal_cmd = int(parts[1]) != 0
+            except ValueError:
+                afocal_cmd = True
         elif cmd == "FTYP" and len(parts) >= 5:
+            has_ftyp = True
             ftyp = [int(x) if x.lstrip("-").isdigit() else 0 for x in parts[1:]]
         elif cmd == "XFLN" and len(parts) > 1:
             xfln = [_safe_float(x) or 0.0 for x in parts[1:]]
         elif cmd == "YFLN" and len(parts) > 1:
             yfln = [_safe_float(x) or 0.0 for x in parts[1:]]
-        elif cmd == "FWGN" and len(parts) > 1:
+        elif cmd in ("FWGN", "FWGT") and len(parts) > 1:
             fwgn = [_safe_float(x) or 1.0 for x in parts[1:]]
         elif cmd == "SURF" and len(parts) >= 2:
             if cur is not None:
@@ -680,10 +707,15 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
         "wavm": wavm,
         "pwav": pwav,
         "enpd": enpd,
+        "aperture_type": aperture_type,
+        "aperture_value": aperture_value,
+        "afocal_cmd": afocal_cmd,
+        "has_ftyp": has_ftyp,
         "ftyp": ftyp,
         "xfln": xfln,
         "yfln": yfln,
         "fwgn": fwgn,
+        "lossy_warnings": lossy_warnings,
         "surfs": raw_surfs,
     }
 
@@ -761,29 +793,38 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
     if len(surfs) < 3:
         raise ValueError("该 .zmx 文件表面数少于 3，无法作为完整系统解析")
 
-    # 1. Source extraction (strip Zemax 24-slot 0.55um padding cleanly)
+    ftyp = raw["ftyp"]
+    field_code = ftyp[0] if len(ftyp) > 0 else 0
+    telecentric = bool(ftyp[1]) if len(ftyp) > 1 else False
+    n_fields = max(1, ftyp[2]) if len(ftyp) > 2 else 1
+    n_waves_decl = ftyp[3] if (raw.get("has_ftyp") and len(ftyp) > 3 and ftyp[3] >= 1) else None
+    afocal = bool(raw.get("afocal_cmd")) or (bool(ftyp[6]) if len(ftyp) > 6 else False)
+
+    # 1. Source extraction (respect FTYP active wavelength count so real 0.550um waves are NEVER dropped)
     wavm = sorted(raw["wavm"], key=lambda x: x[0])
-    # Trim trailing 0.55 padding slots common in Zemax 2024 saves
-    while len(wavm) > 1 and abs(wavm[-1][1] - 0.55) < 1e-6:
-        wavm.pop()
+    if n_waves_decl is not None:
+        wavm = wavm[:n_waves_decl]
+    elif len(wavm) >= 12:
+        # Only strip trailing Zemax 24-slot 0.55um padding when FTYP was absent
+        while len(wavm) > 1 and abs(wavm[-1][1] - 0.55) < 1e-6:
+            wavm.pop()
     waves = []
     for _, w, _ in wavm:
-        wr = round(w, 4)
+        wr = round(w, 6)
         if wr not in waves:
             waves.append(wr)
     if not waves:
         waves = [0.532]
     p_idx = min(max(raw["pwav"] - 1, 0), len(waves) - 1)
 
-    ftyp = raw["ftyp"]
-    field_code = ftyp[0] if len(ftyp) > 0 else 0
-    telecentric = bool(ftyp[1]) if len(ftyp) > 1 else False
-    n_fields = max(1, ftyp[2]) if len(ftyp) > 2 else 1
-    afocal = bool(ftyp[6]) if len(ftyp) > 6 else False
-
     obj_disz = surfs[0]["disz"]
     obj_dist: float | str = "inf" if (obj_disz is None or abs(obj_disz) > 1e9) else round(obj_disz * unit_scale, 4)
-    field_type = "object_height" if (field_code == 1 and obj_dist != "inf") else "angle"
+    if field_code == 1 and obj_dist != "inf":
+        field_type = "object_height"
+    elif field_code == 2:
+        field_type = "paraxial_image_height"
+    else:
+        field_type = "angle"
 
     fields: list[FieldPoint] = []
     for i in range(min(n_fields, max(len(raw["xfln"]), len(raw["yfln"])))):
@@ -794,11 +835,27 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
     if not fields:
         fields = [FieldPoint(x=0.0, y=0.0, weight=1.0)]
 
-    ap_val = round((raw["enpd"] or 10.0) * unit_scale, 4)
+    parsed_ap_type = raw.get("aperture_type") or "EPD"
+    raw_ap_val = raw.get("aperture_value")
+    if parsed_ap_type == "EPD":
+        ap_val = round(((raw_ap_val if raw_ap_val is not None else raw.get("enpd")) or 10.0) * unit_scale, 4)
+    elif parsed_ap_type in ("NA", "FNO"):
+        ap_val = round(float(raw_ap_val or (0.2 if parsed_ap_type == "NA" else 4.0)), 6)
+    else:
+        # FLOAT_BY_STOP: infer stop diameter if present
+        stop_d = next((s["diam"] for s in surfs if s.get("is_stop") and s.get("diam")), None)
+        ap_val = round((stop_d * 2.0 * unit_scale) if stop_d else 10.0, 4)
+
+    # Object-space NA requires finite object distance; if OBJ is infinity, preserve warning cleanly
+    if parsed_ap_type == "NA" and obj_dist == "inf":
+        raw["lossy_warnings"].append("ZMX 声明了物方 NA 但物距为无穷远，已回退为 EPD=10mm")
+        parsed_ap_type = "EPD"
+        ap_val = 10.0
+
     source = SourceSpec(
         wavelengths_um=waves,
         primary_index=p_idx,
-        aperture_type="EPD",
+        aperture_type=parsed_ap_type,  # type: ignore[arg-type]
         aperture_value=ap_val,
         object_distance_mm=obj_dist,  # type: ignore[arg-type]
         field_type=field_type,  # type: ignore[arg-type]
@@ -1005,7 +1062,7 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
         "element_count": len(elements),
         "chamber_mode": chamber.mode,
         "detected_chamber_note": detected_chamber_note,
-        "warnings": warnings,
+        "warnings": list(raw.get("lossy_warnings") or []) + warnings,
         "summary": [
             {
                 "id": e.id,
