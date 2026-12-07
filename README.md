@@ -1,12 +1,16 @@
-# OpticBench — 实验室可视化光路搭台与自动化光学分析工具
+# OpticBench — 实验室可视化光路搭台、双引擎仿真与开放式 AI 光学工作台
 
-面向光学实验室的桌面/本地 Web 积木式光路搭建、样品环境建模（空气 / 培养皿+溶液 / 直接液浸）、高精度色差光谱分析与参数敏感度扫描工具。底层采用常驻预热的 **LensBench (`lb.exe mcp`)** 光学引擎，支持一键导出 `.zmx` 交由 Zemax OpticStudio 复核，并内置可扩展评价指标体系与 AI 光学助手。
+面向光学实验室的 Windows 桌面 / 本地 Web 一体化平台：支持**积木式光路搭建、88 款轴锥镜与 20,000+ 现货镜头库、联网光学模型下载入库、样品培养皿环境建模、LensBench + Zemax OpticStudio (ZOS-API / POP Z-Scan) 双仿真引擎、双引擎 1D/2D 自动化参数扫描、可扩展专项指标包，以及基于 DeepSeek-Harness 微内核架构的开放式 AI 光学 Agent（支持热插拔 Plugins 与 `SKILL.md`）**。
+
+> 完整操作指南、AI 提示词示例、插件/Skill 开发方式与错误码速查请直接阅读 👉 [**USAGE.md（详细使用说明书）**](USAGE.md)
 
 ## 环境要求
 
 - Windows 10/11（桌面模式依赖系统自带 Edge WebView2）
 - Python 3.10+（推荐 3.12）
-- 本机已安装并登录 **LensBench**（默认路径 `E:\LensBench\bridge\lb.exe`，可通过环境变量 `LENSBENCH_EXE` 覆盖）
+- 仿真引擎（可独立使用）：
+  - **Zemax OpticStudio**（用于深度仿真、POP 物理光学传播与 Zemax 扫描，需本机已安装 OpticStudio 及 `pythonnet`）
+  - **LensBench**（可选，默认 `E:\LensBench\bridge\lb.exe`，可用环境变量 `LENSBENCH_EXE` 覆盖）
 
 安装 Python 依赖：
 
@@ -18,9 +22,9 @@ pip install -r requirements.txt
 
 ### 方式一：原生桌面应用（推荐）
 
-直接双击根目录下的 [`OpticBench.vbs`](OpticBench.vbs) 即可无黑框启动独立桌面窗口（100% 本地离线资源，不依赖外网 CDN）。
+直接双击根目录下的 [`OpticBench.vbs`](OpticBench.vbs) 即可无黑框启动并置顶显示独立桌面窗口（100% 本地离线静态资源）。
 
-如需在桌面生成快捷方式，可运行：
+如需生成桌面快捷方式：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1
@@ -32,33 +36,27 @@ powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1
 python run_opticbench.py
 ```
 
-启动后在浏览器访问 `http://127.0.0.1:8765`。
+启动后访问 `http://127.0.0.1:8765`。
 
-## 镜头库初始化
+## 核心能力一览
 
-仓库默认不包含商业厂商的 Zemax `.ZMF` 镜头库数据库（`data/catalog.sqlite` 已在 `.gitignore` 中忽略）。首次启动后可通过以下任一方式导入：
-
-- 在前端「镜头库更新」入口直接上传厂商官网下载的 `.ZMF` 或 `.zip` 压缩包（支持增量热更新）；
-- 或点击「一键同步本机 Zemax Stockcat」，自动导入 `Documents\Zemax\Stockcat`（可通过环境变量 `ZEMAX_STOCKCAT_DIR` 指定目录）。
-
-## 核心功能
-
-1. **积木式光路搭台**：光源（单/多波长、多视场、EPD/NA/F#、无穷远/有限物距、远心/无焦）→ 现货库模糊检索 + 理想等效物镜 + 轴锥镜 + 上传 `.zmx`（自动拆分多元件系统与样品室）→ 一键翻转、偏心/倾斜自动坐标断点管理。
-2. **实验室成像环境（样品池 / 培养皿 + 溶液）**：支持 `空气` / `皿壁+溶液` / `直接液浸` 三模式，支持 **空气 vs 样品环境一键对比**。
-3. **交互式原位光学视图（全中文工具栏）**：
-   - **2D 光路截面图**：支持 `1:1` 真实物理比例与纵轴自适应切换；
-   - **Zemax 风格 Hexapolar 点列图**：多视场切换、多波长符号区分、1:1 等比例方框；
-   - **相干波动衍射光斑（Huygens PSF）**：可解析轴锥镜贝塞尔同心干涉环与像差 PSF。
-4. **可扩展评价指标体系**：
-   - 通用成像指标包（含真实光瞳波前 OPD 与严格物理适用性门控）；
-   - 折叠式专项评价包（内置贝塞尔无衍射光束几何 + 多平面波动层评价包）；
-   - 支持与 AI 助手共创声明式自定义指标配方，并一键导出/导入 `.obpack.json` + `.py` 专项插件包。
-5. **1 nm 高精度色差分析模块**：支持 14 项色差光谱指标（轴向焦移与衍射焦深带、EFFL、BFL、垂轴色差、固定像面 RMS/GEO、波前 OPD/Strehl、球色差及轴锥镜贝塞尔色漂移），支持双 Y 轴叠加、球色差/垂轴色差诊断图与 CSV 导出。
-6. **1D / 2D 自动化参数敏感度扫描**：支持进度显示、随时取消与 CSV 导出。
+1. **积木式光路搭台与样品环境建模**：支持单/多波长光源、多视场、20,000+ 厂商现货库（含独立 **轴锥镜** 分类与内置消色差胶合轴锥镜）、理想物镜/基础件、上传 `.zmx` 自动拆系统、以及 **空气 / 培养皿+溶液 / 直接液浸** 三模式一键对比。
+2. **双引擎深度仿真（LensBench + Zemax OpticStudio ZOS-API）**：
+   - 纯 Python 原生 `.zmx` 编译器（完全不依赖 LensBench 登录状态）；
+   - Zemax 原生核心复核（Hexapolar 点列图 + Airy 圆、2D 波前 OPD、真 Strehl Huygens PSF、FFT/Huygens MTF、色焦移）与 **Zemax vs LensBench 并排对比表**；
+   - Zemax 异步 **POP 物理光学传播与轴向多平面 Z-Scan**（$I(x,z)$ 热图、$\text{FWHM}(z)$ 演化曲线、2D/1D 交互剖面与 CSV 导出）。
+3. **1 nm 高精度色差分析 & 双引擎 1D/2D 自动化参数扫描**：支持任意元件偏心/倾斜/间距与样品皿参数扫描，内置 **自动回退引擎（LensBench → Zemax）** 与统一错误码追踪（`OB-SWEEP-*`）。
+4. **DeepSeek-Harness 微内核 AI 光学 Agent**：
+   - 20 项全站工具（搭台、双引擎仿真、POP、色差、扫描、专项包热创建、联网找镜头与下载入库、解析速算、技能管理）；
+   - 6 档模型思考强度调节、连接实测诊断、多行自适应输入框、可复制 Markdown 干净中文输出与 Append-Only JSONL 会话日志；
+   - **开放扩展生态**：支持热插拔外部 Python / HTTP 插件（见 [`plugins/README.md`](plugins/README.md)）与可复用 Markdown Skills（`skills/*/SKILL.md`）。
 
 ## 运行测试
 
 ```powershell
 python tests\test_golden.py
 python tests\test_v2_gates.py
+python tests\test_zemax_engine.py
+python tests\test_ai_agent.py
+python tests\test_harness_and_sweep.py
 ```

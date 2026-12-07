@@ -495,6 +495,12 @@ async function pollHealth() {
       dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       txt.textContent = "LensBench 后台预热中...";
     }
+    const zDot = document.getElementById("zemaxTabDot");
+    if (zDot) {
+      zDot.className = d.zemax_connected
+        ? "w-2 h-2 rounded-full bg-emerald-400"
+        : "w-2 h-2 rounded-full bg-slate-500";
+    }
     const cat = d.catalog || {};
     document.getElementById("catalogCountText").textContent = `现货库 ${(cat.supported || 0).toLocaleString()} 件`;
     // Populate vendor filter once
@@ -829,11 +835,21 @@ function closeAddElementModal() {
 }
 
 function switchAddTab(tab) {
-  ["stock", "basic", "upload"].forEach(t => {
-    document.getElementById(`tab${t[0].toUpperCase() + t.slice(1)}`).classList.toggle("hidden", t !== tab);
+  ["stock", "basic", "upload", "web"].forEach(t => {
+    const pane = document.getElementById(`tab${t[0].toUpperCase() + t.slice(1)}`);
     const btn = document.getElementById(`tabBtn${t[0].toUpperCase() + t.slice(1)}`);
-    btn.className = `btn text-xs ${t === tab ? "btn-primary" : "btn-ghost"}`;
+    if (pane) pane.classList.toggle("hidden", t !== tab);
+    if (btn) btn.className = `btn text-xs ${t === tab ? "btn-primary" : "btn-ghost"}`;
   });
+}
+
+function onCatCategoryChange() {
+  const cat = document.getElementById("catCategory").value;
+  if (cat === "axicon" || cat === "mirror" || cat === "window") {
+    document.getElementById("catEfl").value = "";
+    document.getElementById("catDia").value = "";
+    searchCatalog();
+  }
 }
 
 async function searchCatalog() {
@@ -1964,51 +1980,148 @@ function readAxisFromUi(n) {
   return { target: tRaw, element_id: null, param, start, stop, steps };
 }
 
+function showSweepBanner(kind, msg) {
+  const box = document.getElementById("sweepStatusBanner");
+  if (!box) return;
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  if (kind === "error") {
+    box.className = "rounded-lg p-2.5 text-xs bg-red-950/75 border border-red-700/70 text-red-200";
+  } else if (kind === "warn") {
+    box.className = "rounded-lg p-2.5 text-xs bg-amber-950/60 border border-amber-700/60 text-amber-200";
+  } else {
+    box.className = "rounded-lg p-2.5 text-xs bg-sky-950/60 border border-sky-700/60 text-sky-200";
+  }
+  box.textContent = msg;
+}
+
+function formatApiErrorDetail(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(d => {
+      const loc = Array.isArray(d.loc) ? d.loc.join(".") : "";
+      return loc ? `${loc}: ${d.msg || JSON.stringify(d)}` : (d.msg || JSON.stringify(d));
+    }).join("；");
+  }
+  return typeof detail === "object" ? JSON.stringify(detail) : String(detail);
+}
+
 async function startSweep() {
   showError(null);
+  showSweepBanner(null, null);
   const metrics = Array.from(document.querySelectorAll(".sweep-metric-cb:checked")).map(c => c.value);
-  if (!metrics.length) { showError("请至少勾选一个观测指标"); return; }
+  if (!metrics.length) {
+    showSweepBanner("error", "请至少勾选一个观测指标后再启动扫描。");
+    return;
+  }
+  const ax1 = readAxisFromUi(1);
+  if (!ax1.target || !ax1.param || Number.isNaN(ax1.start) || Number.isNaN(ax1.stop) || Number.isNaN(ax1.steps) || ax1.steps < 2) {
+    showSweepBanner("error", "扫描因素 1 参数不合法（请检查起点、终点与点数 ≥ 2）。");
+    return;
+  }
+  const ax2 = document.getElementById("ax2Enable").checked ? readAxisFromUi(2) : null;
+  if (ax2 && (Number.isNaN(ax2.start) || Number.isNaN(ax2.stop) || Number.isNaN(ax2.steps) || ax2.steps < 2)) {
+    showSweepBanner("error", "扫描因素 2 参数不合法（请检查起点、终点与点数 ≥ 2）。");
+    return;
+  }
+  const engine = document.getElementById("sweepEngine")?.value || "auto";
   const req = {
     spec: state.spec,
-    axis1: readAxisFromUi(1),
-    axis2: document.getElementById("ax2Enable").checked ? readAxisFromUi(2) : null,
+    axis1: ax1,
+    axis2: ax2,
     metrics,
     mtf_freq_lpmm: Number(document.getElementById("sweepMtfFreq").value) || 30,
+    engine,
   };
-  const r = await fetch("/api/sweeps", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(req),
-  });
-  const job = await r.json();
-  if (!r.ok) { showError(job.detail || "提交扫描失败"); return; }
-  state.lastSweepJob = job;
+  const btnStart = document.getElementById("btnStartSweep");
+  btnStart.disabled = true;
   document.getElementById("sweepProgressWrap").classList.remove("hidden");
-  document.getElementById("btnCancelSweep").classList.remove("hidden");
-  document.getElementById("btnStartSweep").disabled = true;
-  pollSweepJob(job.job_id);
+  document.getElementById("sweepProgressBar").style.width = "2%";
+  document.getElementById("sweepProgressPct").textContent = "提交中...";
+  document.getElementById("sweepProgressLabel").textContent = `正在提交扫描任务（引擎: ${engine}）...`;
+  try {
+    const r = await fetch("/api/sweeps", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    const job = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const msg = formatApiErrorDetail(job.detail, `提交扫描失败 (HTTP ${r.status})`);
+      showSweepBanner("error", msg);
+      showError(msg);
+      document.getElementById("sweepProgressWrap").classList.add("hidden");
+      btnStart.disabled = false;
+      return;
+    }
+    state.lastSweepJob = job;
+    document.getElementById("btnCancelSweep").classList.remove("hidden");
+    pollSweepJob(job.job_id);
+  } catch (err) {
+    const msg = `扫描请求异常：${err?.message || err}`;
+    showSweepBanner("error", msg);
+    showError(msg);
+    document.getElementById("sweepProgressWrap").classList.add("hidden");
+    btnStart.disabled = false;
+  }
 }
 
 async function pollSweepJob(jobId) {
   if (state.sweepPollTimer) clearTimeout(state.sweepPollTimer);
-  const r = await fetch(`/api/sweeps/${jobId}`);
-  const job = await r.json();
-  state.lastSweepJob = job;
-  const pct = job.total_points ? Math.round((job.completed_points / job.total_points) * 100) : 0;
-  document.getElementById("sweepProgressBar").style.width = `${pct}%`;
-  document.getElementById("sweepProgressPct").textContent = `${pct}% (${job.completed_points}/${job.total_points})`;
-  document.getElementById("sweepProgressLabel").textContent = `任务 ${job.job_id} 状态: ${job.status}`;
+  try {
+    const r = await fetch(`/api/sweeps/${jobId}`);
+    const job = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      throw new Error(formatApiErrorDetail(job.detail, `轮询状态失败 (HTTP ${r.status})`));
+    }
+    state.lastSweepJob = job;
+    const pct = job.total_points ? Math.round((job.completed_points / job.total_points) * 100) : 0;
+    document.getElementById("sweepProgressBar").style.width = `${pct}%`;
+    document.getElementById("sweepProgressPct").textContent = `${pct}% (${job.completed_points}/${job.total_points})`;
+    const engTag = job.engine_used ? ` [${job.engine_used}]` : "";
+    document.getElementById("sweepProgressLabel").textContent = `任务 ${job.job_id}${engTag} 状态: ${job.status}`;
+    if (job.notice) {
+      showSweepBanner("info", `ℹ ${job.notice}`);
+    }
 
-  if (job.status === "queued" || job.status === "running") {
-    state.sweepPollTimer = setTimeout(() => pollSweepJob(jobId), 400);
-    return;
-  }
-  document.getElementById("btnCancelSweep").classList.add("hidden");
-  document.getElementById("btnStartSweep").disabled = false;
-  if (job.status === "failed") { showError(`扫描失败: ${job.error}`); return; }
-  if (job.status === "done" && job.result) {
-    document.getElementById("btnExportCsv").classList.remove("hidden");
-    renderSweepResult(job.result);
+    if (job.status === "queued" || job.status === "running") {
+      state.sweepPollTimer = setTimeout(() => pollSweepJob(jobId), 400);
+      return;
+    }
+    document.getElementById("btnCancelSweep").classList.add("hidden");
+    document.getElementById("btnStartSweep").disabled = false;
+    if (job.status === "failed") {
+      const msg = `扫描失败：${job.error || "未知错误"}`;
+      showSweepBanner("error", msg);
+      showError(msg);
+      return;
+    }
+    if (job.status === "cancelled") {
+      showSweepBanner("warn", "扫描已取消。");
+      return;
+    }
+    if (job.status === "done" && job.result) {
+      document.getElementById("btnExportCsv").classList.remove("hidden");
+      const failedPts = job.result.failed_points || 0;
+      const errs = job.result.point_errors || [];
+      if (failedPts > 0) {
+        showSweepBanner("warn", `扫描完成（引擎: ${job.result.engine_used || job.engine_used}），但有 ${failedPts}/${job.total_points} 个点无有效数据。${errs.length ? "原因: " + errs[0] : ""}`);
+      } else if (!job.notice) {
+        showSweepBanner("info", `✓ 扫描完成（引擎: ${job.result.engine_used || job.engine_used}，共 ${job.result.ok_points || job.total_points} 个有效点）。`);
+      }
+      renderSweepResult(job.result);
+    }
+  } catch (err) {
+    document.getElementById("btnCancelSweep").classList.add("hidden");
+    document.getElementById("btnStartSweep").disabled = false;
+    const msg = `扫描轮询异常：${err?.message || err}`;
+    showSweepBanner("error", msg);
+    showError(msg);
   }
 }
 
@@ -2107,55 +2220,600 @@ function exportSweepCsv() {
 
 // ---------- AI Assistant Drawer ----------
 function toggleAiDrawer() {
-  document.getElementById("aiDrawer").classList.toggle("hidden");
+  const drawer = document.getElementById("aiDrawer");
+  drawer.classList.toggle("hidden");
+  // Resize Plotly plots after layout width changes
+  setTimeout(() => {
+    ["layoutPlotly", "spotPlotly", "chromPlot", "sweepPlot", "zCorePlotMain", "zPopAxialHeatmap", "zPopAxialCurves", "zPopSlice2d", "zPopSlice1d"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el && el.data) Plotly.Plots.resize(el);
+    });
+  }, 60);
 }
+
 function toggleAiConfig() {
   document.getElementById("aiConfigBox").classList.toggle("hidden");
 }
-function loadAiConfig() {
-  document.getElementById("aiApiBase").value = localStorage.getItem("ob_ai_base") || "";
-  document.getElementById("aiApiKey").value = localStorage.getItem("ob_ai_key") || "";
-  document.getElementById("aiModel").value = localStorage.getItem("ob_ai_model") || "";
+
+function toggleAiKeyVisibility() {
+  const inp = document.getElementById("aiApiKey");
+  inp.type = inp.type === "password" ? "text" : "password";
 }
-function saveAiConfig() {
-  localStorage.setItem("ob_ai_base", document.getElementById("aiApiBase").value.trim());
-  localStorage.setItem("ob_ai_key", document.getElementById("aiApiKey").value.trim());
-  localStorage.setItem("ob_ai_model", document.getElementById("aiModel").value.trim());
-  toggleAiConfig();
+
+function autoResizeAiInput(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = Math.min(Math.max(el.scrollHeight, 38), 160) + "px";
+}
+
+function handleAiInputKeydown(event) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendAiChat();
+  }
+}
+
+function updateAiConnBadge(ok, label) {
+  const b = document.getElementById("aiConnBadge");
+  if (!b) return;
+  if (ok === true) {
+    b.className = "badge bg-emerald-900/70 text-emerald-300 border border-emerald-700/60";
+    b.textContent = label || "API 已连";
+  } else if (ok === false) {
+    b.className = "badge bg-red-900/70 text-red-300 border border-red-700/60";
+    b.textContent = label || "连接失败";
+  } else {
+    b.className = "badge bg-slate-800 text-slate-400";
+    b.textContent = label || "离线规则";
+  }
+}
+
+function setAiConfigStatus(kind, text) {
+  const box = document.getElementById("aiConfigStatus");
+  if (!box) return;
+  if (!text) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  if (kind === "ok") {
+    box.className = "rounded-md p-2 text-[11px] leading-relaxed break-words select-text bg-emerald-950/70 border border-emerald-700/60 text-emerald-200";
+  } else if (kind === "err") {
+    box.className = "rounded-md p-2 text-[11px] leading-relaxed break-words select-text bg-red-950/70 border border-red-700/70 text-red-200";
+  } else {
+    box.className = "rounded-md p-2 text-[11px] leading-relaxed break-words select-text bg-slate-900 border border-slate-700 text-slate-300";
+  }
+  box.textContent = text;
+}
+
+let aiPrevSpecBackup = null;
+let aiChatHistory = [];
+
+function clearAiChatHistory() {
+  aiChatHistory = [];
+  window._aiSessionId = null;
+  const box = document.getElementById("aiMessages");
+  if (box) {
+    box.innerHTML = `<div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed select-text">已开启新对话（保留当前光路与已安装的专项包）。直接告诉我需要搭建、仿真、分析或定制指标包的需求即可。</div>`;
+  }
+}
+
+function loadAiConfig() {
+  const base = localStorage.getItem("ob_ai_base") || "";
+  const key = localStorage.getItem("ob_ai_key") || "";
+  const model = localStorage.getItem("ob_ai_model") || "";
+  const effort = localStorage.getItem("ob_ai_reasoning_effort") || "auto";
+  const autoApply = localStorage.getItem("ob_ai_auto_apply");
+  document.getElementById("aiApiBase").value = base;
+  document.getElementById("aiApiKey").value = key;
+  document.getElementById("aiModel").value = model;
+  const effSel = document.getElementById("aiReasoningEffort");
+  if (effSel) effSel.value = effort;
+  const autoCb = document.getElementById("aiAutoApplyBuild");
+  if (autoCb) autoCb.checked = autoApply === null ? true : autoApply === "1";
+  if (base && (key || base.includes("127.0.0.1") || base.includes("localhost"))) {
+    updateAiConnBadge(true, model || "已配置");
+  } else {
+    updateAiConnBadge(null, "离线规则");
+  }
+}
+
+function saveAiAutoApply() {
+  const cb = document.getElementById("aiAutoApplyBuild");
+  if (cb) localStorage.setItem("ob_ai_auto_apply", cb.checked ? "1" : "0");
+}
+
+function renderAiMarkdownSafe(mdText) {
+  const lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
+  const fmtInline = s => escapeHtml(s)
+    .replace(/\*\*(.+?)\*\*/g, '<strong class="text-slate-100 font-semibold">$1</strong>')
+    .replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-900 text-sky-300 font-mono text-[11px]">$1</code>');
+
+  const out = [];
+  let inList = false;
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line.trim()) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      continue;
+    }
+    const hMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (hMatch) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<div class="font-semibold text-violet-300 text-[12px] pt-1">${fmtInline(hMatch[1])}</div>`);
+      continue;
+    }
+    const liMatch = line.match(/^\s*(?:[-*•]|\d+\.)\s+(.+)$/);
+    if (liMatch) {
+      if (!inList) { out.push('<ul class="list-disc pl-4 space-y-0.5 text-slate-200">'); inList = true; }
+      out.push(`<li>${fmtInline(liMatch[1])}</li>`);
+      continue;
+    }
+    if (inList) { out.push("</ul>"); inList = false; }
+    out.push(`<p class="text-slate-200">${fmtInline(line)}</p>`);
+  }
+  if (inList) out.push("</ul>");
+  return out.join("");
+}
+
+function applyAiBenchBuild(newSpec, runCheckAfter = false) {
+  if (!newSpec) return;
+  if (state.spec) aiPrevSpecBackup = structuredClone(state.spec);
+  state.spec = structuredClone(newSpec);
+  renderBench();
+  refreshAllSweepAxes();
+  syncChromRangeFromSource();
+  if (zemaxState.activeTab === "zemax") {
+    switchMainTab("bench");
+  }
+  if (runCheckAfter) {
+    runAnalyze();
+  }
+}
+
+function undoAiBenchBuild(btnEl) {
+  if (!aiPrevSpecBackup) return;
+  state.spec = structuredClone(aiPrevSpecBackup);
+  aiPrevSpecBackup = null;
+  renderBench();
+  refreshAllSweepAxes();
+  syncChromRangeFromSource();
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "✓ 已恢复原光路";
+  }
+}
+
+function saveAiReasoningEffort() {
+  const effSel = document.getElementById("aiReasoningEffort");
+  if (effSel) localStorage.setItem("ob_ai_reasoning_effort", effSel.value || "auto");
+}
+
+function getAiReasoningEffort() {
+  const effSel = document.getElementById("aiReasoningEffort");
+  return (effSel && effSel.value) || localStorage.getItem("ob_ai_reasoning_effort") || "auto";
+}
+
+async function testAiConfig(saveOnSuccess = false) {
+  const base = document.getElementById("aiApiBase").value.trim();
+  const key = document.getElementById("aiApiKey").value.trim();
+  const model = document.getElementById("aiModel").value.trim();
+  const btnTest = document.getElementById("btnAiTest");
+  const btnSave = document.getElementById("btnAiSave");
+
+  // If user cleared all fields and clicked save -> clear back to offline rule mode
+  if (saveOnSuccess && !base && !key && !model) {
+    clearAiConfig();
+    return;
+  }
+
+  btnTest.disabled = true;
+  btnSave.disabled = true;
+  setAiConfigStatus("info", "⏳ 正在发送测试请求验证 API Base / Key / Model 连通性...");
+  try {
+    const r = await fetch("/api/ai/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_base: base, api_key: key, model, reasoning_effort: getAiReasoningEffort() }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      const errMsg = d.error || d.detail || "连接失败，请检查配置";
+      setAiConfigStatus("err", `✕ ${errMsg}`);
+      updateAiConnBadge(false, "连接异常");
+      return false;
+    }
+    setAiConfigStatus("ok", `✓ ${d.message || "连接成功"}${saveOnSuccess ? "（配置已保存）" : ""}`);
+    updateAiConnBadge(true, d.model || model || "API 已连");
+    if (saveOnSuccess) {
+      localStorage.setItem("ob_ai_base", base);
+      localStorage.setItem("ob_ai_key", key);
+      localStorage.setItem("ob_ai_model", model);
+    }
+    return true;
+  } catch (e) {
+    setAiConfigStatus("err", `✕ 无法请求本地后端检测接口：${e.message}`);
+    updateAiConnBadge(false, "连接异常");
+    return false;
+  } finally {
+    btnTest.disabled = false;
+    btnSave.disabled = false;
+  }
+}
+
+async function saveAiConfig() {
+  await testAiConfig(true);
+}
+
+function clearAiConfig() {
+  localStorage.removeItem("ob_ai_base");
+  localStorage.removeItem("ob_ai_key");
+  localStorage.removeItem("ob_ai_model");
+  document.getElementById("aiApiBase").value = "";
+  document.getElementById("aiApiKey").value = "";
+  document.getElementById("aiModel").value = "";
+  setAiConfigStatus("info", "已清空 API 配置，当前使用内置离线光学规则助手。");
+  updateAiConnBadge(null, "离线规则");
+}
+
+async function copyTextSafe(text, btnEl) {
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (e) {
+    ok = false;
+  }
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch (e) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+  }
+  if (btnEl) {
+    const orig = btnEl.textContent;
+    btnEl.textContent = ok ? "✓ 已复制" : "复制失败";
+    setTimeout(() => { btnEl.textContent = orig; }, 1400);
+  }
+}
+
+async function applyAiUiSync(uiSync, replyDiv) {
+  if (!uiSync || typeof uiSync !== "object") return { syncedZemax: false, syncedBench: false };
+  let syncedZemax = false;
+  let syncedBench = false;
+
+  if (uiSync.bench_spec) {
+    applyAiBenchBuild(uiSync.bench_spec, false);
+    syncedBench = true;
+  }
+  if (uiSync.lensbench_analysis) {
+    try { renderAnalysisResult(uiSync.lensbench_analysis); } catch (e) {}
+  }
+  if (uiSync.chamber_compare) {
+    try {
+      const d = uiSync.chamber_compare;
+      if (d.chamber && d.chamber.full) renderAnalysisResult(d.chamber.full);
+      const box = document.getElementById("compareBox");
+      if (box) box.classList.remove("hidden");
+      const rows = [
+        ["有效焦距 EFFL (mm)", "effl_mm"],
+        ["后截距 / 焦点深度 BFL (mm)", "bfl_mm"],
+        ["总长 TOTR (mm)", "totr_mm"],
+        ["轴上 RMS 弥散斑 (µm)", "rms_spot_um"],
+        ["Strehl 比", "strehl"],
+        ["色焦移 (µm)", "focal_shift_um"],
+      ];
+      const tbl = document.getElementById("compareTable");
+      if (tbl) {
+        tbl.innerHTML = `<table class="w-full text-left border-collapse">
+          <thead><tr class="border-b border-slate-700 text-slate-400">
+            <th class="py-1.5">指标</th><th class="py-1.5">纯空气基线</th><th class="py-1.5">当前样品环境</th><th class="py-1.5">偏差 (Δ)</th>
+          </tr></thead><tbody>
+          ${rows.map(([label, key]) => {
+            const va = d.air?.summary?.[key], vc = d.chamber?.summary?.[key], vd = d.delta_chamber_minus_air?.[key];
+            const sign = vd > 0 ? "+" : "";
+            return `<tr class="border-b border-slate-800">
+              <td class="py-1.5 text-slate-300">${label}</td>
+              <td class="py-1.5">${fmtNum(va, 4)}</td>
+              <td class="py-1.5 text-emerald-300 font-medium">${fmtNum(vc, 4)}</td>
+              <td class="py-1.5 font-mono ${vd ? "text-amber-300" : "text-slate-500"}">${vd != null ? sign + fmtNum(vd, 4) : "—"}</td>
+            </tr>`;
+          }).join("")}</tbody></table>`;
+      }
+    } catch (e) {}
+  }
+  if (uiSync.chromatic_result) {
+    try { renderChromaticResult(uiSync.chromatic_result); } catch (e) {}
+  }
+  if (uiSync.sweep_result) {
+    try { renderSweepResult(uiSync.sweep_result); } catch (e) {}
+  }
+  if (uiSync.metric_packs_updated || uiSync.metric_results) {
+    try {
+      await loadMetricPacks();
+      if (Array.isArray(uiSync.metric_results) && uiSync.metric_results.length) {
+        const merged = new Map((state.metricResults || []).map(x => [x.metric_id, x]));
+        uiSync.metric_results.forEach(item => merged.set(item.metric_id, item));
+        state.metricResults = Array.from(merged.values());
+      }
+      renderMetricPacksPanel();
+      if (uiSync.metric_packs_updated) {
+        const det = document.getElementById("specializedPacksDetails");
+        if (det) det.open = true;
+      }
+    } catch (e) {}
+  }
+  if (uiSync.zemax_status) {
+    try { updateZemaxStatusUI(uiSync.zemax_status); } catch (e) {}
+  }
+  if (uiSync.zemax_core_result) {
+    try {
+      const zres = uiSync.zemax_core_result;
+      zemaxState.coreResult = zres;
+      renderZemaxCoreSummary(zres);
+      renderZemaxComparison(zres);
+      document.getElementById("zCorePlotWrap").classList.remove("hidden");
+      const firstTab = zres.spot ? "spot" : zres.wavefront ? "wavefront" : zres.huygens_psf ? "huygens_psf" : zres.mtf ? "mtf" : "chromatic";
+      switchZemaxCorePlotTab(firstTab);
+      syncedZemax = true;
+    } catch (e) {}
+  }
+  if (uiSync.zemax_pop_result) {
+    try {
+      zemaxState.popResult = uiSync.zemax_pop_result;
+      renderZemaxPopResults(uiSync.zemax_pop_result);
+      syncedZemax = true;
+    } catch (e) {}
+  }
+
+  // Quick navigation pills when AI updated Zemax / specialized pack
+  const navBar = document.createElement("div");
+  navBar.className = "flex flex-wrap gap-1.5 pt-1";
+  if (syncedZemax) {
+    const btnZ = document.createElement("button");
+    btnZ.className = "btn bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] py-1 px-2";
+    btnZ.textContent = "↗ 切到 Zemax 深度仿真面板查看结果";
+    btnZ.onclick = () => switchMainTab("zemax");
+    navBar.appendChild(btnZ);
+  }
+  if (uiSync.metric_packs_updated) {
+    const badge = document.createElement("span");
+    badge.className = "badge bg-violet-950 text-violet-200 border border-violet-700/60 py-1 px-2";
+    badge.textContent = `✓ 已热加载专项包：${uiSync.metric_packs_updated.pack_name}`;
+    navBar.appendChild(badge);
+  }
+  if (uiSync.catalog_updated) {
+    try { await loadHealth(); } catch (e) {}
+    const badge = document.createElement("span");
+    badge.className = "badge bg-emerald-950 text-emerald-200 border border-emerald-700/60 py-1 px-2";
+    badge.textContent = "✓ 联网模型已永久加入本地元件库";
+    navBar.appendChild(badge);
+  }
+  if (uiSync.harness_updated) {
+    const badge = document.createElement("span");
+    badge.className = "badge bg-sky-950 text-sky-200 border border-sky-700/60 py-1 px-2";
+    badge.textContent = "✓ Harness 技能已保存并热生效";
+    navBar.appendChild(badge);
+  }
+  if (navBar.childNodes.length && replyDiv) {
+    replyDiv.appendChild(navBar);
+  }
+  return { syncedZemax, syncedBench };
 }
 
 async function sendAiChat() {
   const inp = document.getElementById("aiInput");
+  const btnSend = document.getElementById("btnAiSend");
   const msg = inp.value.trim();
   if (!msg) return;
   inp.value = "";
+  autoResizeAiInput(inp);
+
   const box = document.getElementById("aiMessages");
-  box.innerHTML += `<div class="bg-sky-900/50 rounded-lg p-2.5 text-slate-100 ml-6">${msg}</div>`;
+  const userDiv = document.createElement("div");
+  userDiv.className = "bg-sky-900/50 rounded-lg p-2.5 text-slate-100 ml-6 whitespace-pre-wrap break-words select-text";
+  userDiv.textContent = msg;
+  box.appendChild(userDiv);
+
+  const pendingDiv = document.createElement("div");
+  pendingDiv.className = "bg-slate-800/60 rounded-lg p-2.5 text-slate-400 italic";
+  pendingDiv.textContent = "⏳ AI 正在思考并调用光学工具执行...";
+  box.appendChild(pendingDiv);
   box.scrollTop = box.scrollHeight;
+  btnSend.disabled = true;
 
-  const r = await fetch("/api/ai/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      message: msg,
-      spec: state.spec,
-      api_base: localStorage.getItem("ob_ai_base") || null,
-      api_key: localStorage.getItem("ob_ai_key") || null,
-      model: localStorage.getItem("ob_ai_model") || null,
-      last_analysis: state.lastAnalysis ? {
-        spec_sha256: state.lastAnalysis.spec_sha256,
-        evidence_ids: state.lastAnalysis.evidence_ids,
-        paraxial: state.lastAnalysis.paraxial?.data,
-        spot: state.lastAnalysis.spot?.data,
-      } : null,
-    }),
-  });
-  const d = await r.json();
+  const autoApply = !!(document.getElementById("aiAutoApplyBuild")?.checked);
+  let r, d;
+  try {
+    r = await fetch("/api/ai/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: msg,
+        spec: state.spec,
+        api_base: localStorage.getItem("ob_ai_base") || null,
+        api_key: localStorage.getItem("ob_ai_key") || null,
+        model: localStorage.getItem("ob_ai_model") || null,
+        reasoning_effort: getAiReasoningEffort(),
+        allow_auto_apply: autoApply,
+        session_id: window._aiSessionId || null,
+        history: aiChatHistory.slice(-8),
+        last_analysis: state.lastAnalysis ? {
+          spec_sha256: state.lastAnalysis.spec_sha256,
+          evidence_ids: state.lastAnalysis.evidence_ids,
+          paraxial: state.lastAnalysis.paraxial?.data,
+          spot: state.lastAnalysis.spot?.data,
+        } : null,
+      }),
+    });
+    d = await r.json();
+  } catch (e) {
+    r = { ok: false };
+    d = { detail: `网络或后端请求失败: ${e.message}` };
+  } finally {
+    btnSend.disabled = false;
+    pendingDiv.remove();
+  }
+
+  const replyText = r.ok ? d.reply : `请求失败: ${d.detail}`;
+  if (r.ok) {
+    if (d.session_id) window._aiSessionId = d.session_id;
+    aiChatHistory.push({ role: "user", content: msg });
+    aiChatHistory.push({ role: "assistant", content: replyText });
+    if (aiChatHistory.length > 16) aiChatHistory = aiChatHistory.slice(-16);
+  }
+
   const replyDiv = document.createElement("div");
-  replyDiv.className = "bg-slate-800/80 rounded-lg p-2.5 text-slate-200 space-y-2 whitespace-pre-wrap";
-  replyDiv.textContent = r.ok ? d.reply : `请求失败: ${d.detail}`;
+  replyDiv.className = "bg-slate-800/80 rounded-lg p-2.5 text-slate-200 space-y-2 select-text";
 
-  if (r.ok && d.proposal && d.proposal.proposal_type === "custom_metric") {
+  const headRow = document.createElement("div");
+  headRow.className = "flex items-center justify-between text-[10px] text-slate-400 pb-1 border-b border-slate-700/60";
+  const tagSpan = document.createElement("span");
+  const effTag = r.ok && d.reasoning_effort && d.reasoning_effort !== "auto" ? ` · 思考:${d.reasoning_effort}` : "";
+  const modeTag = d.mode === "llm_agent" ? " · Agent" : "";
+  tagSpan.textContent = r.ok ? (d.mode && d.mode.startsWith("llm") ? `✦ ${d.model || "LLM"}${modeTag}${effTag}` : "✦ 内置规则助手") : "⚠ 请求异常";
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "text-slate-400 hover:text-sky-300 px-1.5 py-0.5 rounded hover:bg-slate-700/60 transition";
+  copyBtn.textContent = "复制";
+  copyBtn.onclick = () => copyTextSafe(replyText, copyBtn);
+  headRow.appendChild(tagSpan);
+  headRow.appendChild(copyBtn);
+  replyDiv.appendChild(headRow);
+
+  if (r.ok && d.reasoning_note) {
+    const noteDiv = document.createElement("div");
+    noteDiv.className = "text-[10px] text-amber-300/90 bg-amber-950/40 border border-amber-800/50 rounded px-2 py-1";
+    noteDiv.textContent = `ℹ ${d.reasoning_note}`;
+    replyDiv.appendChild(noteDiv);
+  }
+
+  // Active Skill Badges
+  if (r.ok && Array.isArray(d.active_skills) && d.active_skills.length) {
+    const skBar = document.createElement("div");
+    skBar.className = "flex flex-wrap gap-1";
+    d.active_skills.forEach(sn => {
+      const sp = document.createElement("span");
+      sp.className = "badge bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 text-[10px]";
+      sp.textContent = `📘 Skill: ${sn}`;
+      skBar.appendChild(sp);
+    });
+    replyDiv.appendChild(skBar);
+  }
+
+  // Collapsible Tool Execution Trace
+  if (r.ok && Array.isArray(d.tool_trace) && d.tool_trace.length) {
+    const tDet = document.createElement("details");
+    tDet.className = "rounded bg-slate-950/80 border border-sky-800/50 px-2 py-1.5";
+    const tSum = document.createElement("summary");
+    tSum.className = "cursor-pointer text-[11px] text-sky-300 font-medium select-none";
+    const labels = d.tool_trace.map(t => `${t.ok ? "✓" : "✕"}${t.label}`).join(" → ");
+    tSum.textContent = `🔧 已自动调用 ${d.tool_trace.length} 项工具：${labels}`;
+    const tList = document.createElement("div");
+    tList.className = "mt-1.5 pt-1.5 border-t border-slate-800 space-y-1 text-[10px]";
+    d.tool_trace.forEach(t => {
+      const row = document.createElement("div");
+      row.className = "flex items-center justify-between gap-2 text-slate-300";
+      row.innerHTML = `<span><span class="${t.ok ? "text-emerald-400" : "text-red-400"}">${t.ok ? "✓" : "✕"}</span> <strong>${escapeHtml(t.label)}</strong> · ${escapeHtml(t.brief || "")}</span><span class="text-slate-500 font-mono shrink-0">${t.elapsed_ms}ms</span>`;
+      tList.appendChild(row);
+    });
+    tDet.appendChild(tSum);
+    tDet.appendChild(tList);
+    replyDiv.appendChild(tDet);
+  }
+
+  if (r.ok && d.reasoning) {
+    const det = document.createElement("details");
+    det.className = "rounded bg-slate-900/70 border border-slate-700/70 px-2 py-1.5";
+    const sum = document.createElement("summary");
+    sum.className = "cursor-pointer text-[11px] text-violet-300/90 font-medium select-none";
+    sum.textContent = "💭 思考过程（点击展开）";
+    const rBody = document.createElement("div");
+    rBody.className = "mt-1.5 pt-1.5 border-t border-slate-800 text-[11px] text-slate-400 whitespace-pre-wrap break-words leading-relaxed select-text";
+    rBody.textContent = d.reasoning;
+    det.appendChild(sum);
+    det.appendChild(rBody);
+    replyDiv.appendChild(det);
+  }
+
+  const bodyDiv = document.createElement("div");
+  bodyDiv.className = "space-y-1.5 break-words leading-relaxed select-text";
+  bodyDiv.innerHTML = renderAiMarkdownSafe(replyText);
+  replyDiv.appendChild(bodyDiv);
+
+  // Sync tool outputs directly to the active workbench / Zemax / metric pack panels
+  let syncInfo = { syncedZemax: false, syncedBench: false };
+  if (r.ok && d.ui_sync && Object.keys(d.ui_sync).length) {
+    syncInfo = await applyAiUiSync(d.ui_sync, replyDiv);
+  }
+
+  if (r.ok && d.proposal && d.proposal.proposal_type === "bench_build") {
+    const p = d.proposal;
+    const didAuto = syncInfo.syncedBench || autoApply;
+    if (didAuto && !syncInfo.syncedBench) {
+      applyAiBenchBuild(p.spec, false);
+    }
+    const card = document.createElement("div");
+    card.className = "mt-2 p-2.5 rounded-lg bg-slate-900 border border-emerald-700/60 space-y-2";
+    const stepsHtml = (p.steps || [])
+      .map(
+        (st, i) =>
+          `<div class="flex items-start justify-between gap-2 text-[11px] bg-slate-950/70 rounded px-2 py-1">
+            <div><span class="text-emerald-300 font-semibold">${i + 1}. ${escapeHtml(st.role)}</span> · <span class="text-slate-200">${escapeHtml(st.matched)}</span></div>
+            <span class="text-slate-400 shrink-0 font-mono">距 ${st.spacing_mm}mm</span>
+          </div>`
+      )
+      .join("");
+    card.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <div class="font-semibold text-emerald-300 text-xs">${didAuto ? "✓ 已自动搭建到工作台" : "⚡ 光路搭建方案已就绪"}</div>
+        <span class="badge bg-emerald-950 text-emerald-300">${p.mode === "append" ? "追加元件" : "整套搭台"}</span>
+      </div>
+      <div class="space-y-1">${stepsHtml}</div>
+    `;
+    const btnRow = document.createElement("div");
+    btnRow.className = "flex gap-1.5 pt-0.5";
+    if (didAuto) {
+      const btnRun = document.createElement("button");
+      btnRun.className = "btn btn-primary text-xs flex-1";
+      btnRun.textContent = "▶ 立即体检预览";
+      btnRun.onclick = () => runAnalyze();
+      const btnUndo = document.createElement("button");
+      btnUndo.className = "btn btn-ghost text-xs";
+      btnUndo.textContent = "↩ 撤回";
+      btnUndo.onclick = () => undoAiBenchBuild(btnUndo);
+      btnRow.appendChild(btnRun);
+      btnRow.appendChild(btnUndo);
+    } else {
+      const btnApply = document.createElement("button");
+      btnApply.className = "btn btn-emerald text-xs flex-1";
+      btnApply.textContent = "⚡ 一键搭到工作台并体检";
+      btnApply.onclick = () => {
+        applyAiBenchBuild(p.spec, true);
+        btnApply.textContent = "✓ 已应用并开始体检";
+      };
+      btnRow.appendChild(btnApply);
+    }
+    card.appendChild(btnRow);
+    replyDiv.appendChild(card);
+  } else if (r.ok && d.proposal && d.proposal.proposal_type === "invalid") {
+    const errCard = document.createElement("div");
+    errCard.className = "mt-1 p-2 rounded bg-amber-950/50 border border-amber-700/60 text-[11px] text-amber-200";
+    errCard.textContent = `⚠ ${d.proposal.error || "自动执行提案校验未通过"}`;
+    replyDiv.appendChild(errCard);
+  } else if (r.ok && d.proposal && d.proposal.proposal_type === "custom_metric") {
     const rec = d.proposal.recipe;
     const card = document.createElement("div");
     card.className = "mt-2 p-2 rounded bg-slate-900 border border-violet-700/60 space-y-1.5";
@@ -2198,12 +2856,24 @@ async function sendAiChat() {
     btn.onclick = () => applyAiSweepProposal(d.proposal.sweep);
     replyDiv.appendChild(btn);
   } else if (r.ok && d.proposal && d.proposal.proposal_type === "catalog_suggest") {
+    const picks = (d.proposal.groups || []).map(g => (g.candidates || [])[0]).filter(Boolean);
+    if (picks.length > 1) {
+      const allBtn = document.createElement("button");
+      allBtn.className = "btn btn-emerald text-xs w-full mt-1";
+      allBtn.textContent = `⚡ 一键全部加入光路（共 ${picks.length} 件）`;
+      allBtn.onclick = () => {
+        picks.forEach(item => addStockItemToBench(item));
+        allBtn.disabled = true;
+        allBtn.textContent = `✓ 已全部加入工作台`;
+      };
+      replyDiv.appendChild(allBtn);
+    }
     (d.proposal.groups || []).forEach(g => {
       const first = (g.candidates || [])[0];
       if (!first) return;
       const btn = document.createElement("button");
-      btn.className = "btn btn-primary text-xs w-full mt-1";
-      btn.textContent = `＋ 加入 ${g.role}: ${first.vendor} ${first.part_no} (f=${first.efl_mm}mm)`;
+      btn.className = "btn btn-ghost text-xs w-full mt-1";
+      btn.textContent = `＋ 单独加入 ${g.role}: ${first.vendor} ${first.part_no}${first.efl_mm ? ` (f=${first.efl_mm}mm)` : ""}`;
       btn.onclick = () => addStockItemToBench(first);
       replyDiv.appendChild(btn);
     });
@@ -2224,6 +2894,1173 @@ function applyAiSweepProposal(sw) {
     cb.checked = (sw.metrics || []).includes(cb.value);
   });
   startSweep();
+}
+
+// ============================================================================
+// Zemax OpticStudio (ZOS-API) Dual-Tab Deep Simulation Panel
+// ============================================================================
+const zemaxState = {
+  activeTab: "bench",
+  status: { connected: false, mode: "disconnected" },
+  coreResult: null,
+  corePlotTab: "spot",
+  popResult: null,
+  popJobId: null,
+  popPollTimer: null,
+  popSliceIndex: 0,
+};
+
+const ZEMAX_SPOT_SYMBOLS = ["cross-thin-open", "square-open", "triangle-up-open", "diamond-open", "x-thin-open", "circle-open"];
+
+function switchMainTab(tab) {
+  zemaxState.activeTab = tab;
+  const isZ = tab === "zemax";
+  document.getElementById("viewBench").classList.toggle("hidden", isZ);
+  document.getElementById("viewZemax").classList.toggle("hidden", !isZ);
+  document.getElementById("benchTopActions").classList.toggle("hidden", isZ);
+
+  const btnB = document.getElementById("mainTabBtnBench");
+  const btnZ = document.getElementById("mainTabBtnZemax");
+  btnB.className = isZ
+    ? "px-3 py-1 rounded-md font-medium text-slate-300 hover:text-white transition"
+    : "px-3 py-1 rounded-md font-medium bg-sky-600 text-white transition";
+  btnZ.className = isZ
+    ? "px-3 py-1 rounded-md font-medium bg-indigo-600 text-white flex items-center gap-1.5 transition"
+    : "px-3 py-1 rounded-md font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition";
+
+  if (isZ) {
+    refreshZemaxStatus();
+    setTimeout(() => {
+      ["zCorePlotMain", "zPopAxialHeatmap", "zPopAxialCurves", "zPopSlice2d", "zPopSlice1d"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && el.data) Plotly.Plots.resize(el);
+      });
+    }, 60);
+  }
+}
+
+function setZemaxError(msg) {
+  const box = document.getElementById("zemaxErrBox");
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+  } else {
+    box.classList.remove("hidden");
+    box.textContent = msg;
+  }
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function setZemaxWarnings(list) {
+  const box = document.getElementById("zemaxWarnBox");
+  if (!list || !list.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+  } else {
+    box.classList.remove("hidden");
+    box.innerHTML = list.map(w => `<div>⚠ ${escapeHtml(String(w))}</div>`).join("");
+  }
+}
+
+function updateZemaxStatusUI(info) {
+  zemaxState.status = info || { connected: false, mode: "disconnected" };
+  const connected = !!zemaxState.status.connected;
+  const connDot = document.getElementById("zemaxConnDot");
+  const tabDot = document.getElementById("zemaxTabDot");
+  const sub = document.getElementById("zemaxConnSub");
+  const btnConn = document.getElementById("btnZemaxConnect");
+  const btnDisc = document.getElementById("btnZemaxDisconnect");
+  const badge = document.getElementById("zemaxModelBadge");
+
+  if (connected) {
+    connDot.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
+    if (tabDot) tabDot.className = "w-2 h-2 rounded-full bg-emerald-400";
+    const modeLabel = zemaxState.status.mode === "extension" ? "交互扩展模式" : "Standalone 后台独立实例";
+    sub.textContent = `已连接 OpticStudio (版本 ${zemaxState.status.version || "ZOS-API"} · ${modeLabel} · ${zemaxState.status.zemax_dir || ""})`;
+    btnConn.classList.add("hidden");
+    btnDisc.classList.remove("hidden");
+  } else {
+    connDot.className = "w-2.5 h-2.5 rounded-full bg-slate-500";
+    if (tabDot) tabDot.className = "w-2 h-2 rounded-full bg-slate-500";
+    sub.textContent = "未连接 · 按需启动，不占用日常打开速度与 OpticStudio 许可";
+    btnConn.classList.remove("hidden");
+    btnDisc.classList.add("hidden");
+  }
+
+  const sys = zemaxState.status.system;
+  if (connected && sys) {
+    const label = zemaxState.status.loaded_label || "默认空系统";
+    const wavesStr = (sys.wavelengths || []).map(w => `${Math.round(w.wavelength_um * 1000)}nm`).join("/");
+    badge.textContent = `当前模型：${label} · ${sys.num_surfaces} 面 · 孔径 ${sys.aperture_value ?? "-"} · 波长 ${wavesStr || "-"}`;
+    populateZemaxSystemSelectors(sys);
+  } else {
+    badge.textContent = "尚未加载光路模型";
+  }
+}
+
+function populateZemaxSystemSelectors(sys) {
+  const waves = sys.wavelengths || [];
+  const fields = sys.fields || [];
+  const fillSel = (id, items, fmt) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = "";
+    items.forEach(it => {
+      const opt = document.createElement("option");
+      opt.value = String(it.index);
+      opt.textContent = fmt(it);
+      sel.appendChild(opt);
+    });
+    if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  };
+  fillSel("zCoreWave", waves, w => `λ${w.index}: ${(w.wavelength_um * 1000).toFixed(1)} nm${w.is_primary ? " *" : ""}`);
+  fillSel("zPopWave", waves, w => `${(w.wavelength_um * 1000).toFixed(0)}nm`);
+  fillSel("zCoreField", fields, f => `F${f.index}: (${f.x}, ${f.y})`);
+  fillSel("zPopField", fields, f => `F${f.index}`);
+
+  const endInp = document.getElementById("zPopEnd");
+  if (endInp && sys.num_surfaces >= 2) {
+    endInp.placeholder = String(sys.num_surfaces - 1);
+    if (!endInp.value || parseInt(endInp.value, 10) >= sys.num_surfaces) {
+      endInp.value = String(sys.num_surfaces - 1);
+    }
+  }
+  const waistInp = document.getElementById("zPopWaist");
+  const initWInp = document.getElementById("zPopInitWidth");
+  if (waistInp && sys.aperture_value && parseFloat(waistInp.dataset.autoSet || "0") !== sys.aperture_value) {
+    const r = Math.max(0.2, Number((sys.aperture_value / 2).toFixed(2)));
+    waistInp.value = String(r);
+    waistInp.dataset.autoSet = String(sys.aperture_value);
+    if (initWInp) initWInp.value = String(Math.max(4.0, Number((r * 6).toFixed(1))));
+  }
+}
+
+async function refreshZemaxStatus() {
+  try {
+    const r = await fetch("/api/zemax/status");
+    const d = await r.json();
+    updateZemaxStatusUI(d);
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function connectZemax() {
+  setZemaxError("");
+  setZemaxWarnings([]);
+  const mode = document.getElementById("zemaxConnMode").value;
+  const btn = document.getElementById("btnZemaxConnect");
+  const dot = document.getElementById("zemaxConnDot");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在拉起 OpticStudio...";
+  dot.className = "w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse";
+  try {
+    const r = await fetch("/api/zemax/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "连接失败");
+    updateZemaxStatusUI(d);
+    // Auto-sync current bench spec if available
+    if (state.spec && state.spec.elements && state.spec.elements.length > 0 && mode === "standalone") {
+      await syncBenchToZemax();
+    }
+  } catch (e) {
+    setZemaxError(`连接 Zemax 失败：${e.message}`);
+    updateZemaxStatusUI({ connected: false, mode: "disconnected" });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 连接 Zemax 引擎";
+  }
+}
+
+async function disconnectZemax() {
+  setZemaxError("");
+  try {
+    const r = await fetch("/api/zemax/disconnect", { method: "POST" });
+    const d = await r.json();
+    updateZemaxStatusUI(d);
+  } catch (e) {
+    setZemaxError(`断开失败：${e.message}`);
+  }
+}
+
+async function syncBenchToZemax() {
+  setZemaxError("");
+  if (!zemaxState.status.connected) {
+    setZemaxError("请先点击「连接 Zemax 引擎」再同步当前光路。");
+    return;
+  }
+  const btn = document.getElementById("btnZemaxSync");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在导出并同步...";
+  try {
+    const r = await fetch("/api/zemax/sync-bench", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.spec),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "同步失败");
+    updateZemaxStatusUI(d);
+  } catch (e) {
+    setZemaxError(`同步光路失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⇄ 从工作台同步当前光路";
+  }
+}
+
+async function uploadZemaxFile(input) {
+  setZemaxError("");
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (!zemaxState.status.connected) {
+    setZemaxError("请先点击「连接 Zemax 引擎」再加载本地 .zmx / .zos 文件。");
+    input.value = "";
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const r = await fetch("/api/zemax/load-file", { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "加载文件失败");
+    updateZemaxStatusUI(d);
+  } catch (e) {
+    setZemaxError(`加载文件失败：${e.message}`);
+  } finally {
+    input.value = "";
+  }
+}
+
+async function openInOpticStudio() {
+  setZemaxError("");
+  try {
+    const r = await fetch("/api/zemax/open-gui", { method: "POST" });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "打开失败");
+  } catch (e) {
+    setZemaxError(`无法拉起 OpticStudio：${e.message}`);
+  }
+}
+
+// --- Section Z1: Core Native Analysis & LensBench Comparison ---
+async function runZemaxCoreAnalysis() {
+  setZemaxError("");
+  setZemaxWarnings([]);
+  if (!zemaxState.status.connected) {
+    setZemaxError("请先点击「连接 Zemax 引擎」。");
+    return;
+  }
+  const btn = document.getElementById("btnZemaxRunCore");
+  btn.disabled = true;
+  btn.textContent = "⏳ Zemax 计算中...";
+  try {
+    const compareLb = document.getElementById("zCompareLb").checked;
+    const payload = {
+      spec: compareLb ? state.spec : null,
+      sync_from_spec: false,
+      compare_lensbench: compareLb,
+      field_index: parseInt(document.getElementById("zCoreField").value || "1", 10),
+      wave_index: parseInt(document.getElementById("zCoreWave").value || "1", 10),
+      include_spot: document.getElementById("zIncSpot").checked,
+      include_wavefront: document.getElementById("zIncWf").checked,
+      include_huygens: document.getElementById("zIncPsf").checked,
+      include_mtf: document.getElementById("zIncMtf").checked,
+      include_chromatic: document.getElementById("zIncChrom").checked,
+      mtf_type: document.getElementById("zCoreMtfType").value,
+      psf_sampling: parseInt(document.getElementById("zCorePsfSamp").value || "64", 10),
+    };
+    const r = await fetch("/api/zemax/core-analysis", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "复核计算失败");
+    zemaxState.coreResult = d;
+    setZemaxWarnings(d.warnings || []);
+    renderZemaxCoreSummary(d);
+    renderZemaxComparison(d);
+    document.getElementById("zCorePlotWrap").classList.remove("hidden");
+    // Pick first available plot tab
+    const firstTab = d.spot ? "spot" : d.wavefront ? "wavefront" : d.huygens_psf ? "huygens_psf" : d.mtf ? "mtf" : "chromatic";
+    switchZemaxCorePlotTab(firstTab);
+  } catch (e) {
+    setZemaxError(`Zemax 核心复核失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "▶ 运行 Zemax 核心复核";
+  }
+}
+
+function renderZemaxCoreSummary(d) {
+  const s = d.summary || {};
+  const wrap = document.getElementById("zCoreCards");
+  wrap.classList.remove("hidden");
+  const fmt = (v, u = "", dec = 3) => (v == null || Number.isNaN(v) ? "—" : `${Number(v).toFixed(dec)}${u ? " " + u : ""}`);
+  const items = [
+    ["有效焦距 EFFL", fmt(s.effl_mm, "mm", 3)],
+    ["末面距 BFL", fmt(s.bfl_mm, "mm", 3)],
+    ["RMS 光斑", fmt(s.rms_spot_um, "µm", 2)],
+    ["波前 OPD RMS", fmt(s.opd_rms_waves, "λ", 4)],
+    ["Strehl 比", fmt(s.strehl, "", 4)],
+    ["MTF @ 50 (T/S)", s.mtf_50_t != null ? `${s.mtf_50_t.toFixed(3)} / ${(s.mtf_50_s ?? 0).toFixed(3)}` : "—"],
+    ["色焦移 PV", fmt(s.chromatic_shift_pv_um, "µm", 2)],
+  ];
+  wrap.innerHTML = items
+    .map(
+      ([k, v]) => `
+      <div class="card-sub p-2.5">
+        <div class="text-[11px] text-slate-400">${k}</div>
+        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${v}</div>
+      </div>`
+    )
+    .join("");
+}
+
+function renderZemaxComparison(d) {
+  const wrap = document.getElementById("zCompareWrap");
+  const tbody = document.getElementById("zCompareTbody");
+  const elapsed = document.getElementById("zCoreElapsed");
+  elapsed.textContent = d.elapsed_s != null ? `耗时 ${d.elapsed_s} s` : "";
+  const cmp = d.comparison;
+  if (!cmp) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  if (!cmp.ok || !Array.isArray(cmp.rows) || !cmp.rows.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="py-2 px-2 text-amber-300 text-xs">⚠ ${escapeHtml(cmp.error || "LensBench 对照暂不可用（以上 Zemax 原生结果正常）")}</td></tr>`;
+    return;
+  }
+  const fmtV = (v, u) => (v == null ? "—" : `${Number(v).toFixed(4)}${u ? " " + u : ""}`);
+  tbody.innerHTML = cmp.rows
+    .map(row => {
+      let badgeCls = "text-slate-400";
+      let relTxt = "—";
+      if (row.rel_pct != null) {
+        relTxt = `${row.rel_pct.toFixed(2)}%`;
+        badgeCls = row.rel_pct <= 2.0 ? "text-emerald-400 font-medium" : row.rel_pct <= 10.0 ? "text-amber-300" : "text-orange-400 font-medium";
+      }
+      const diffTxt = row.diff == null ? "—" : `${row.diff >= 0 ? "+" : ""}${Number(row.diff).toFixed(4)}${row.unit ? " " + row.unit : ""}`;
+      return `
+        <tr>
+          <td class="py-1.5 px-2 text-slate-200">${escapeHtml(row.label)}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-indigo-200">${fmtV(row.zemax, row.unit)}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-sky-200">${fmtV(row.lensbench, row.unit)}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-slate-300">${diffTxt}</td>
+          <td class="py-1.5 px-2 text-right font-mono ${badgeCls}">${relTxt}</td>
+        </tr>`;
+    })
+    .join("");
+}
+
+function switchZemaxCorePlotTab(tab) {
+  zemaxState.corePlotTab = tab;
+  const map = {
+    spot: "zPlotTabSpot",
+    wavefront: "zPlotTabWf",
+    huygens_psf: "zPlotTabPsf",
+    mtf: "zPlotTabMtf",
+    chromatic: "zPlotTabChrom",
+  };
+  Object.entries(map).forEach(([k, id]) => {
+    const el = document.getElementById(id);
+    if (el) el.className = k === tab ? "btn btn-primary text-xs" : "btn btn-ghost text-xs";
+  });
+  renderZemaxCorePlot(tab);
+}
+
+function renderZemaxCorePlot(tab) {
+  const d = zemaxState.coreResult;
+  const divId = "zCorePlotMain";
+  const footer = document.getElementById("zCorePlotFooter");
+  if (!d) return;
+
+  const darkBase = {
+    paper_bgcolor: "#020617",
+    plot_bgcolor: "#020617",
+    font: { color: "#cbd5e1", size: 12 },
+    margin: { l: 58, r: 24, t: 38, b: 46 },
+  };
+
+  if (tab === "spot") {
+    const sp = d.spot;
+    if (!sp || !sp.series || !sp.series.length) {
+      Plotly.purge(divId);
+      footer.textContent = "无点列图数据（请确认已勾选「点列图」并运行复核）。";
+      return;
+    }
+    let maxR = 1.0;
+    const traces = sp.series.map((s, idx) => {
+      (s.x_um || []).forEach(v => { maxR = Math.max(maxR, Math.abs(v)); });
+      (s.y_um || []).forEach(v => { maxR = Math.max(maxR, Math.abs(v)); });
+      return {
+        type: "scatter",
+        mode: "markers",
+        name: `${s.wave_nm} nm (RMS=${s.rms_um ?? "—"} µm)`,
+        x: s.x_um,
+        y: s.y_um,
+        marker: {
+          color: waveToColor(s.wave_um),
+          symbol: ZEMAX_SPOT_SYMBOLS[idx % ZEMAX_SPOT_SYMBOLS.length],
+          size: 7,
+          line: { width: 1.2, color: waveToColor(s.wave_um) },
+        },
+      };
+    });
+    const shapes = [];
+    if (sp.airy_um && sp.airy_um > 0 && sp.airy_um < maxR * 3) {
+      maxR = Math.max(maxR, sp.airy_um);
+      shapes.push({
+        type: "circle",
+        x0: -sp.airy_um, y0: -sp.airy_um, x1: sp.airy_um, y1: sp.airy_um,
+        line: { color: "#e2e8f0", width: 1.2, dash: "dot" },
+      });
+    }
+    const lim = maxR * 1.18;
+    Plotly.newPlot(divId, traces, {
+      ...darkBase,
+      title: { text: `Zemax 原生 Hexapolar 点列图 · 视场 F${sp.field_index} (${sp.field_x}, ${sp.field_y})`, font: { size: 13 } },
+      xaxis: { title: "X (µm)", range: [-lim, lim], zeroline: true, zerolinecolor: "#334155", gridcolor: "#1e293b" },
+      yaxis: { title: "Y (µm)", range: [-lim, lim], scaleanchor: "x", scaleratio: 1, zeroline: true, zerolinecolor: "#334155", gridcolor: "#1e293b" },
+      shapes,
+      legend: { orientation: "h", y: 1.09, x: 0 },
+    }, PLOTLY_CONFIG);
+    const zTab = (sp.zemax_spot_table || []).map(r => `${r.wave_nm}nm: RMS=${r.rms_um ?? "—"}µm, GEO=${r.geo_um ?? "—"}µm`).join(" ｜ ");
+    footer.textContent = `Zemax StandardSpot 读数：${zTab || "—"} ${sp.airy_um ? `｜ Airy 半径 = ${sp.airy_um} µm（虚线圆）` : ""}`;
+    return;
+  }
+
+  if (tab === "wavefront") {
+    const wf = d.wavefront;
+    if (!wf) {
+      Plotly.purge(divId);
+      footer.textContent = "无波前图数据。";
+      return;
+    }
+    Plotly.newPlot(divId, [{
+      type: "heatmap",
+      x: wf.x,
+      y: wf.y,
+      z: wf.z_waves,
+      colorscale: "RdBu",
+      reversescale: true,
+      colorbar: { title: "OPD (λ)", titleside: "right" },
+      hovertemplate: "Px=%{x:.3f}, Py=%{y:.3f}<br>OPD=%{z:.4f} λ<extra></extra>",
+    }], {
+      ...darkBase,
+      title: { text: `Zemax 原生出瞳波前图 (OPD RMS=${wf.opd_rms_waves ?? "—"} λ, PV=${wf.opd_pv_waves ?? "—"} λ)`, font: { size: 13 } },
+      xaxis: { title: "归一化光瞳 Px", gridcolor: "#1e293b" },
+      yaxis: { title: "归一化光瞳 Py", scaleanchor: "x", scaleratio: 1, gridcolor: "#1e293b" },
+    }, PLOTLY_CONFIG);
+    footer.textContent = `光瞳网格 ${wf.nx}×${wf.ny}，波前 RMS = ${wf.opd_rms_waves ?? "—"} λ，峰谷值 PV = ${wf.opd_pv_waves ?? "—"} λ。`;
+    return;
+  }
+
+  if (tab === "huygens_psf") {
+    const hp = d.huygens_psf;
+    if (!hp) {
+      Plotly.purge(divId);
+      footer.textContent = "无 Huygens PSF 数据。";
+      return;
+    }
+    const p = hp.profile || {};
+    Plotly.newPlot(divId, [{
+      type: "heatmap",
+      x: hp.x_um,
+      y: hp.y_um,
+      z: hp.z,
+      colorscale: "Inferno",
+      colorbar: { title: "相对强度" },
+      hovertemplate: "X=%{x:.2f} µm, Y=%{y:.2f} µm<br>I=%{z:.5f}<extra></extra>",
+    }], {
+      ...darkBase,
+      title: { text: `Zemax 原生 Huygens PSF (视窗 ${hp.box_um} µm, FWHM=${p.fwhm_x_um ?? "—"} µm)`, font: { size: 13 } },
+      xaxis: { title: "X (µm)", gridcolor: "#1e293b" },
+      yaxis: { title: "Y (µm)", scaleanchor: "x", scaleratio: 1, gridcolor: "#1e293b" },
+    }, PLOTLY_CONFIG);
+    footer.textContent = `步长 dx=${hp.dx_um} µm ｜ 峰值(Strehl)=${p.peak ?? "—"} ｜ FWHM_x=${p.fwhm_x_um ?? "—"} µm, FWHM_y=${p.fwhm_y_um ?? "—"} µm ｜ 旁瓣比=${p.sidelobe_ratio ?? "—"} ｜ 环数=${p.ring_count ?? 0}`;
+    return;
+  }
+
+  if (tab === "mtf") {
+    const mtf = d.mtf;
+    if (!mtf || !mtf.series || !mtf.series.length) {
+      Plotly.purge(divId);
+      footer.textContent = "无 MTF 数据。";
+      return;
+    }
+    const palette = ["#38bdf8", "#34d399", "#f472b6", "#fbbf24", "#a78bfa", "#fb7185"];
+    const traces = [];
+    mtf.series.forEach((s, idx) => {
+      const col = palette[idx % palette.length];
+      (s.curves || []).forEach((yArr, ci) => {
+        const lbl = (s.labels && s.labels[ci]) || (ci === 0 ? "子午 T" : "弧矢 S");
+        traces.push({
+          type: "scatter",
+          mode: "lines",
+          name: `${s.description} - ${lbl}`,
+          x: s.freq_lpmm,
+          y: yArr,
+          line: { color: col, width: 2, dash: ci % 2 === 1 ? "dash" : "solid" },
+        });
+      });
+    });
+    Plotly.newPlot(divId, traces, {
+      ...darkBase,
+      title: { text: `Zemax 原生 ${(mtf.type || "fft").toUpperCase()} MTF（实线=子午 T，虚线=弧矢 S）`, font: { size: 13 } },
+      xaxis: { title: "空间频率 (lp/mm)", gridcolor: "#1e293b" },
+      yaxis: { title: "调制传递函数 MTF", range: [0, 1.02], gridcolor: "#1e293b" },
+      legend: { orientation: "h", y: -0.22 },
+      margin: { l: 58, r: 24, t: 38, b: 82 },
+    }, PLOTLY_CONFIG);
+    footer.textContent = `共返回 ${mtf.series.length} 条视场序列。`;
+    return;
+  }
+
+  if (tab === "chromatic") {
+    const ch = d.chromatic;
+    if (!ch || !ch.wave_nm || !ch.wave_nm.length) {
+      Plotly.purge(divId);
+      footer.textContent = "无色焦移曲线（需系统配置 ≥ 2 个波长）。";
+      return;
+    }
+    const traces = [{
+      type: "scatter",
+      mode: "lines+markers",
+      name: "Zemax 轴向色焦移",
+      x: ch.wave_nm,
+      y: ch.shift_um,
+      line: { color: "#818cf8", width: 2.5 },
+      marker: { size: 4 },
+    }];
+    const shapes = [];
+    if (ch.dl_range_um) {
+      shapes.push({
+        type: "rect",
+        xref: "paper", x0: 0, x1: 1,
+        yref: "y", y0: -ch.dl_range_um / 2, y1: ch.dl_range_um / 2,
+        fillcolor: "rgba(52, 211, 153, 0.14)",
+        line: { width: 1, color: "rgba(52, 211, 153, 0.5)", dash: "dot" },
+      });
+    }
+    Plotly.newPlot(divId, traces, {
+      ...darkBase,
+      title: { text: `Zemax 色焦移图 (PV=${ch.pv_um ?? "—"} µm${ch.dl_range_um ? `, 衍射极限带=${ch.dl_range_um} µm` : ""})`, font: { size: 13 } },
+      xaxis: { title: "波长 (nm)", gridcolor: "#1e293b" },
+      yaxis: { title: "焦点位移 (µm)", zeroline: true, zerolinecolor: "#475569", gridcolor: "#1e293b" },
+      shapes,
+    }, PLOTLY_CONFIG);
+    footer.textContent = ch.description || `最大色焦移 PV = ${ch.pv_um ?? "—"} µm。`;
+  }
+}
+
+// --- Section Z2: Physical Optics Propagation (POP) ---
+function toggleZPopScanInputs() {
+  const on = document.getElementById("zPopZScan").checked;
+  document.getElementById("zPopZScanFields").classList.toggle("hidden", !on);
+}
+
+function applyZemaxPopPreset(kind) {
+  if (kind === "bessel") {
+    document.getElementById("zPopSampling").value = "256";
+    document.getElementById("zPopDataType").value = "irradiance";
+    document.getElementById("zPopBeamType").value = "gaussian";
+    document.getElementById("zPopOutBox").value = "40";
+    document.getElementById("zPopAutoResample").checked = true;
+    document.getElementById("zPopAsp").checked = true;
+    document.getElementById("zPopZScan").checked = true;
+    document.getElementById("zPopDzStart").value = "-0.5";
+    document.getElementById("zPopDzEnd").value = "0.5";
+    document.getElementById("zPopNumPlanes").value = "11";
+  } else {
+    document.getElementById("zPopSampling").value = "128";
+    document.getElementById("zPopDataType").value = "irradiance";
+    document.getElementById("zPopBeamType").value = "gaussian";
+    document.getElementById("zPopOutBox").value = "";
+    document.getElementById("zPopAutoResample").checked = true;
+    document.getElementById("zPopAsp").checked = false;
+    document.getElementById("zPopZScan").checked = true;
+    document.getElementById("zPopDzStart").value = "-0.2";
+    document.getElementById("zPopDzEnd").value = "0.2";
+    document.getElementById("zPopNumPlanes").value = "9";
+  }
+  toggleZPopScanInputs();
+}
+
+async function runZemaxPop() {
+  setZemaxError("");
+  setZemaxWarnings([]);
+  if (!zemaxState.status.connected) {
+    setZemaxError("请先点击「连接 Zemax 引擎」。");
+    return;
+  }
+  const outBoxRaw = document.getElementById("zPopOutBox").value.trim();
+  const endRaw = document.getElementById("zPopEnd").value.trim();
+  const payload = {
+    start_surface: parseInt(document.getElementById("zPopStart").value || "1", 10),
+    end_surface: endRaw ? parseInt(endRaw, 10) : null,
+    wave_index: parseInt(document.getElementById("zPopWave").value || "1", 10),
+    field_index: parseInt(document.getElementById("zPopField").value || "1", 10),
+    sampling: parseInt(document.getElementById("zPopSampling").value || "256", 10),
+    beam_type: document.getElementById("zPopBeamType").value,
+    waist_mm: parseFloat(document.getElementById("zPopWaist").value || "1.0"),
+    init_width_mm: parseFloat(document.getElementById("zPopInitWidth").value || "6.0"),
+    data_type: document.getElementById("zPopDataType").value,
+    output_box_um: outBoxRaw ? parseFloat(outBoxRaw) : null,
+    auto_resample_intermediate: document.getElementById("zPopAutoResample").checked,
+    use_angular_spectrum: document.getElementById("zPopAsp").checked,
+    z_scan: document.getElementById("zPopZScan").checked,
+    dz_start_mm: parseFloat(document.getElementById("zPopDzStart").value || "-0.5"),
+    dz_end_mm: parseFloat(document.getElementById("zPopDzEnd").value || "0.5"),
+    num_planes: parseInt(document.getElementById("zPopNumPlanes").value || "11", 10),
+  };
+
+  document.getElementById("btnZemaxRunPop").disabled = true;
+  document.getElementById("btnZemaxCancelPop").classList.remove("hidden");
+  document.getElementById("zPopProgWrap").classList.remove("hidden");
+  document.getElementById("zPopProgBar").style.width = "5%";
+  document.getElementById("zPopProgMsg").textContent = "已提交 Zemax POP 计算任务...";
+  document.getElementById("zPopProgPct").textContent = "0%";
+
+  try {
+    const r = await fetch("/api/zemax/pop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const job = await r.json();
+    if (!r.ok) throw new Error(job.detail || "POP 启动失败");
+    zemaxState.popJobId = job.job_id;
+    if (zemaxState.popPollTimer) clearInterval(zemaxState.popPollTimer);
+    zemaxState.popPollTimer = setInterval(pollZemaxPopJob, 650);
+  } catch (e) {
+    setZemaxError(`POP 启动失败：${e.message}`);
+    document.getElementById("btnZemaxRunPop").disabled = false;
+    document.getElementById("btnZemaxCancelPop").classList.add("hidden");
+  }
+}
+
+async function pollZemaxPopJob() {
+  if (!zemaxState.popJobId) return;
+  try {
+    const r = await fetch(`/api/zemax/pop/${zemaxState.popJobId}`);
+    const job = await r.json();
+    if (!r.ok) throw new Error(job.detail || "查询失败");
+
+    document.getElementById("zPopProgBar").style.width = `${Math.max(4, job.progress_pct || 0)}%`;
+    document.getElementById("zPopProgMsg").textContent = `${job.message || "POP 运行中..."} (${job.elapsed_s ?? 0} s)`;
+    document.getElementById("zPopProgPct").textContent = `${Math.round(job.progress_pct || 0)}%`;
+
+    if (job.status === "done" || job.status === "cancelled" || job.status === "error") {
+      clearInterval(zemaxState.popPollTimer);
+      zemaxState.popPollTimer = null;
+      document.getElementById("btnZemaxRunPop").disabled = false;
+      document.getElementById("btnZemaxCancelPop").classList.add("hidden");
+      if (job.status === "error") {
+        setZemaxError(`POP 计算错误：${job.error || job.message}`);
+        return;
+      }
+      if (job.result) {
+        zemaxState.popResult = job.result;
+        setZemaxWarnings(job.result.warnings || []);
+        renderZemaxPopResults(job.result);
+      }
+    }
+  } catch (e) {
+    clearInterval(zemaxState.popPollTimer);
+    zemaxState.popPollTimer = null;
+    document.getElementById("btnZemaxRunPop").disabled = false;
+    document.getElementById("btnZemaxCancelPop").classList.add("hidden");
+    setZemaxError(`POP 状态轮询异常：${e.message}`);
+  }
+}
+
+async function cancelZemaxPop() {
+  if (!zemaxState.popJobId) return;
+  try {
+    await fetch(`/api/zemax/pop/${zemaxState.popJobId}/cancel`, { method: "POST" });
+  } catch (e) {
+    // ignore
+  }
+}
+
+function renderZemaxPopResults(res) {
+  const wrap = document.getElementById("zPopResultWrap");
+  wrap.classList.remove("hidden");
+  document.getElementById("btnZemaxPopCsv").classList.remove("hidden");
+
+  const s = res.summary || {};
+  const cards = [
+    ["成功平面", `${s.planes_ok ?? 0} / ${s.planes_total ?? 0}`],
+    ["最小主瓣 FWHM", s.min_fwhm_um != null ? `${s.min_fwhm_um.toFixed(2)} µm` : "—"],
+    ["最高峰值辐照度", s.max_peak != null ? s.max_peak.toExponential(2) : "—"],
+    ["平均第一旁瓣比", s.mean_sidelobe_ratio != null ? `${(s.mean_sidelobe_ratio * 100).toFixed(1)}%` : "—"],
+    ["检测到最大同心环", `${s.max_ring_count ?? 0} 环`],
+  ];
+  document.getElementById("zPopSummaryCards").innerHTML = cards
+    .map(
+      ([k, v]) => `
+      <div class="card-sub p-2.5">
+        <div class="text-[11px] text-slate-400">${k}</div>
+        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${v}</div>
+      </div>`
+    )
+    .join("");
+
+  const validPlanes = (res.planes || []).filter(p => p.ok);
+  const axialWrap = document.getElementById("zPopAxialWrap");
+  if (res.axial_section && validPlanes.length >= 2) {
+    axialWrap.classList.remove("hidden");
+    const ax = res.axial_section;
+    Plotly.newPlot("zPopAxialHeatmap", [{
+      type: "heatmap",
+      x: ax.z_mm,
+      y: ax.x_um,
+      z: ax.intensity,
+      colorscale: "Inferno",
+      colorbar: { title: "I" },
+      hovertemplate: "dz=%{x:.3f} mm<br>X=%{y:.2f} µm<br>I=%{z:.4g}<extra></extra>",
+    }], {
+      paper_bgcolor: "#020617",
+      plot_bgcolor: "#020617",
+      font: { color: "#cbd5e1", size: 11 },
+      margin: { l: 54, r: 20, t: 18, b: 44 },
+      xaxis: { title: "轴向离焦 dz (mm)", gridcolor: "#1e293b" },
+      yaxis: { title: "径向位置 X (µm)", gridcolor: "#1e293b" },
+    }, PLOTLY_CONFIG);
+
+    const zs = validPlanes.map(p => p.z_offset_mm);
+    const fwhms = validPlanes.map(p => p.fwhm_x_um);
+    const peaks = validPlanes.map(p => p.peak);
+    const sls = validPlanes.map(p => p.sidelobe_ratio != null ? p.sidelobe_ratio * 100 : null);
+    Plotly.newPlot("zPopAxialCurves", [
+      { type: "scatter", mode: "lines+markers", name: "FWHM (µm)", x: zs, y: fwhms, line: { color: "#38bdf8", width: 2.2 }, yaxis: "y" },
+      { type: "scatter", mode: "lines+markers", name: "第一旁瓣比 (%)", x: zs, y: sls, line: { color: "#f472b6", width: 1.8, dash: "dot" }, yaxis: "y" },
+      { type: "scatter", mode: "lines+markers", name: "峰值辐照度", x: zs, y: peaks, line: { color: "#fbbf24", width: 2.2 }, yaxis: "y2" },
+    ], {
+      paper_bgcolor: "#020617",
+      plot_bgcolor: "#020617",
+      font: { color: "#cbd5e1", size: 11 },
+      margin: { l: 54, r: 58, t: 24, b: 44 },
+      xaxis: { title: "轴向离焦 dz (mm)", gridcolor: "#1e293b" },
+      yaxis: { title: "FWHM (µm) / 旁瓣比 (%)", gridcolor: "#1e293b" },
+      yaxis2: { title: "峰值辐照度", overlaying: "y", side: "right", showgrid: false },
+      legend: { orientation: "h", y: 1.12 },
+    }, PLOTLY_CONFIG);
+  } else {
+    axialWrap.classList.add("hidden");
+  }
+
+  // Configure slice slider
+  const slider = document.getElementById("zPopSliceSlider");
+  const planes = res.planes || [];
+  slider.min = "0";
+  slider.max = String(Math.max(0, planes.length - 1));
+  const midIdx = Math.floor(planes.length / 2);
+  slider.value = String(midIdx);
+  renderZemaxPopSlice(midIdx);
+}
+
+function stepZemaxPopSlice(delta) {
+  const res = zemaxState.popResult;
+  if (!res || !res.planes || !res.planes.length) return;
+  const next = Math.max(0, Math.min(res.planes.length - 1, zemaxState.popSliceIndex + delta));
+  document.getElementById("zPopSliceSlider").value = String(next);
+  renderZemaxPopSlice(next);
+}
+
+function renderZemaxPopSlice(idx) {
+  const res = zemaxState.popResult;
+  if (!res || !res.planes || !res.planes[idx]) return;
+  zemaxState.popSliceIndex = idx;
+  const p = res.planes[idx];
+  document.getElementById("zPopSliceLabel").textContent = `平面 ${idx + 1}/${res.planes.length} · dz = ${p.z_offset_mm >= 0 ? "+" : ""}${p.z_offset_mm.toFixed(3)} mm`;
+  const meta = document.getElementById("zPopSliceMeta");
+  if (!p.ok) {
+    meta.textContent = `该平面计算未返回网格：${(p.messages || []).join("; ")}`;
+    Plotly.purge("zPopSlice2d");
+    Plotly.purge("zPopSlice1d");
+    return;
+  }
+  meta.textContent = `视窗 ${p.box_um} µm (dx=${p.dx_um} µm) ｜ FWHM=${p.fwhm_x_um ?? "—"} µm ｜ 峰值=${p.peak?.toExponential(2)} ｜ 旁瓣比=${p.sidelobe_ratio != null ? (p.sidelobe_ratio * 100).toFixed(1) + "%" : "—"} ｜ 环数=${p.ring_count ?? 0}`;
+
+  const isPhase = res.config?.data_type === "phase";
+  Plotly.newPlot("zPopSlice2d", [{
+    type: "heatmap",
+    x: p.grid_x_um,
+    y: p.grid_y_um,
+    z: p.grid_z,
+    colorscale: isPhase ? "RdBu" : "Inferno",
+    colorbar: { title: isPhase ? "相位 (rad)" : "辐照度" },
+    hovertemplate: "X=%{x:.2f} µm, Y=%{y:.2f} µm<br>值=%{z:.4g}<extra></extra>",
+  }], {
+    paper_bgcolor: "#020617",
+    plot_bgcolor: "#020617",
+    font: { color: "#cbd5e1", size: 11 },
+    margin: { l: 52, r: 20, t: 24, b: 44 },
+    title: { text: `2D POP ${isPhase ? "相位" : "辐照度"}分布 (dz=${p.z_offset_mm >= 0 ? "+" : ""}${p.z_offset_mm.toFixed(3)} mm)`, font: { size: 12 } },
+    xaxis: { title: "X (µm)", gridcolor: "#1e293b" },
+    yaxis: { title: "Y (µm)", scaleanchor: "x", scaleratio: 1, gridcolor: "#1e293b" },
+  }, PLOTLY_CONFIG);
+
+  Plotly.newPlot("zPopSlice1d", [
+    { type: "scatter", mode: "lines", name: "X 中心截线", x: p.x_axis_um, y: p.profile_x, line: { color: "#38bdf8", width: 2 } },
+    { type: "scatter", mode: "lines", name: "Y 中心截线", x: p.x_axis_um, y: p.profile_y, line: { color: "#f472b6", width: 1.6, dash: "dash" } },
+  ], {
+    paper_bgcolor: "#020617",
+    plot_bgcolor: "#020617",
+    font: { color: "#cbd5e1", size: 11 },
+    margin: { l: 56, r: 20, t: 24, b: 44 },
+    title: { text: "中心一维截线剖面（精确 FWHM & 旁瓣环读数）", font: { size: 12 } },
+    xaxis: { title: "径向坐标 (µm)", gridcolor: "#1e293b" },
+    yaxis: { title: isPhase ? "相位 (rad)" : "辐照度", gridcolor: "#1e293b" },
+    legend: { orientation: "h", y: 1.12 },
+  }, PLOTLY_CONFIG);
+}
+
+function exportZemaxPopCsv() {
+  const res = zemaxState.popResult;
+  if (!res || !res.planes || !res.planes.length) return;
+  const header = ["plane_index", "z_offset_mm", "thickness_mm", "ok", "box_um", "dx_um", "peak", "fwhm_x_um", "fwhm_y_um", "sidelobe_ratio", "ring_count", "beam_width_x_um", "total_power_est"];
+  const rows = [header.join(",")];
+  res.planes.forEach(p => {
+    rows.push(header.map(k => (p[k] == null ? "" : p[k])).join(","));
+  });
+  const blob = new Blob(["\ufeff" + rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `opticbench_zemax_pop_${Date.now()}.csv`;
+  a.click();
+}
+
+// =========================================================================
+// ONLINE WEB OPTICAL SEARCH & MODEL DOWNLOAD/IMPORT
+// =========================================================================
+function setWebLensStatus(kind, text) {
+  const box = document.getElementById("webLensStatus");
+  if (!box) return;
+  if (!text) { box.classList.add("hidden"); box.textContent = ""; return; }
+  box.classList.remove("hidden");
+  box.className = kind === "error"
+    ? "rounded-md p-2 text-[11px] bg-red-950/70 border border-red-700/60 text-red-200"
+    : kind === "ok"
+      ? "rounded-md p-2 text-[11px] bg-emerald-950/70 border border-emerald-700/60 text-emerald-200"
+      : "rounded-md p-2 text-[11px] bg-sky-950/60 border border-sky-700/60 text-sky-200";
+  box.textContent = text;
+}
+
+async function runWebCatalogSearch() {
+  const q = (document.getElementById("webLensQuery")?.value || "").trim();
+  if (!q) { setWebLensStatus("error", "请输入要联网检索的镜头型号或关键词。"); return; }
+  const btn = document.getElementById("btnWebSearch");
+  const list = document.getElementById("webLensResults");
+  btn.disabled = true;
+  setWebLensStatus("info", `正在联网检索「${q}」...`);
+  list.innerHTML = "";
+  try {
+    const r = await fetch("/api/catalog/web/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: q, max_results: 8, optics_bias: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      setWebLensStatus("error", `搜索未返回有效结果：${(d.errors || [d.error || d.detail]).join("；")}`);
+      return;
+    }
+    setWebLensStatus("ok", `✓ 搜索完成（来源: ${d.provider}，共 ${d.count} 条）。可点击「⬇ 尝试下载入库」直接解析该链接或厂商页内的 .zmx 模型。`);
+    (d.results || []).forEach(item => {
+      const card = document.createElement("div");
+      card.className = "card-sub p-2.5 flex items-start justify-between gap-2";
+      const info = document.createElement("div");
+      info.className = "min-w-0 flex-1 space-y-0.5";
+      const badge = item.is_direct_model
+        ? `<span class="badge bg-emerald-900/70 text-emerald-200 mr-1">直链模型</span>`
+        : `<span class="badge bg-slate-800 text-slate-300 mr-1">${escapeHtml(item.source || "web")}</span>`;
+      info.innerHTML = `
+        <div class="font-medium text-slate-100 truncate">${badge}${escapeHtml(item.title || item.url)}</div>
+        <div class="text-[10px] text-sky-400 truncate">${escapeHtml(item.url)}</div>
+        ${item.snippet ? `<div class="text-[11px] text-slate-400 line-clamp-2">${escapeHtml(item.snippet)}</div>` : ""}
+      `;
+      const act = document.createElement("button");
+      act.className = "btn btn-emerald text-[11px] py-1 px-2 shrink-0";
+      act.textContent = "⬇ 下载入库";
+      act.onclick = () => importWebLensUrl(item.url);
+      card.appendChild(info);
+      card.appendChild(act);
+      list.appendChild(card);
+    });
+  } catch (e) {
+    setWebLensStatus("error", `联网搜索异常：${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function importWebLensUrl(urlOverride) {
+  const url = (urlOverride || document.getElementById("webLensDirectUrl")?.value || "").trim();
+  if (!url) { setWebLensStatus("error", "请输入或选择一个公开的 http/https 链接。"); return; }
+  const btn = document.getElementById("btnWebImport");
+  if (btn) btn.disabled = true;
+  setWebLensStatus("info", `正在下载并解析光学模型：${url} ...`);
+  try {
+    const r = await fetch("/api/catalog/web/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      setWebLensStatus("error", d.error || formatApiErrorDetail(d.detail, "在线下载解析失败"));
+      return;
+    }
+    setWebLensStatus("ok", `✓ ${d.message || "下载并入库成功！"}`);
+    try { await loadHealth(); } catch (e) {}
+    if (d.item && d.item.surfaces) {
+      const list = document.getElementById("webLensResults");
+      const box = document.createElement("div");
+      box.className = "card-sub p-2.5 border-emerald-600/70 flex items-center justify-between gap-2";
+      box.innerHTML = `<div class="text-emerald-200">✓ 新入库：<strong>${escapeHtml(d.item.vendor)} ${escapeHtml(d.item.part_no)}</strong>（Ø${d.item.diameter_mm ?? "—"}mm，f=${d.item.efl_mm ?? "—"}mm）</div>`;
+      const addBtn = document.createElement("button");
+      addBtn.className = "btn btn-primary text-xs py-1 px-2.5 shrink-0";
+      addBtn.textContent = "＋ 立即加入当前光路";
+      addBtn.onclick = () => { addStockItemToBench(d.item); closeAddElementModal(); };
+      box.appendChild(addBtn);
+      list.prepend(box);
+    }
+  } catch (e) {
+    setWebLensStatus("error", `下载导入异常：${e.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// =========================================================================
+// HARNESS EXTENSIONS MODAL (PLUGINS / SKILLS / SESSIONS)
+// =========================================================================
+function openHarnessModal(tab = "plugins") {
+  document.getElementById("harnessModal").classList.remove("hidden");
+  switchHarnessTab(tab);
+}
+
+function closeHarnessModal() {
+  document.getElementById("harnessModal").classList.add("hidden");
+}
+
+function switchHarnessTab(tab) {
+  ["plugins", "skills", "sessions"].forEach(t => {
+    const cap = t[0].toUpperCase() + t.slice(1);
+    document.getElementById(`hTab${cap}`).classList.toggle("hidden", t !== tab);
+    const btn = document.getElementById(`hTabBtn${cap}`);
+    btn.className = `btn text-xs py-1 ${t === tab ? "btn-primary" : "btn-ghost"}`;
+  });
+  if (tab === "plugins") loadHarnessPlugins();
+  if (tab === "skills") loadHarnessSkills();
+  if (tab === "sessions") loadHarnessSessions();
+}
+
+async function loadHarnessPlugins() {
+  const list = document.getElementById("harnessPluginList");
+  list.innerHTML = `<div class="text-slate-400">正在读取已挂载插件...</div>`;
+  try {
+    const r = await fetch("/api/harness/plugins");
+    const d = await r.json();
+    if (d.plugins_dir) document.getElementById("harnessPluginsDir").textContent = d.plugins_dir;
+    list.innerHTML = "";
+    (d.plugins || []).forEach(p => {
+      const card = document.createElement("div");
+      card.className = "card-sub p-3 space-y-1.5";
+      const kindBadge = p.kind === "core"
+        ? `<span class="badge bg-sky-900/70 text-sky-200">内置核心</span>`
+        : p.kind === "external_http"
+          ? `<span class="badge bg-amber-900/70 text-amber-200">HTTP 插件</span>`
+          : `<span class="badge bg-emerald-900/70 text-emerald-200">外部 Python</span>`;
+      const toolsHtml = (p.tool_names || []).map(t => `<code class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 text-[10px]">${escapeHtml(t)}</code>`).join(" ");
+      card.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            ${kindBadge}
+            <strong class="text-slate-100">${escapeHtml(p.name)}</strong>
+            <span class="text-[10px] text-slate-500 font-mono">${escapeHtml(p.id)} v${escapeHtml(p.version)}</span>
+          </div>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer text-[11px] ${p.loaded ? "text-emerald-300" : "text-slate-400"}">
+            <input type="checkbox" ${p.loaded ? "checked" : ""} onchange="toggleHarnessPlugin('${escapeHtml(p.id)}', this.checked)" />
+            <span>${p.loaded ? "已挂载" : "已卸载"}</span>
+          </label>
+        </div>
+        <div class="text-slate-400">${escapeHtml(p.description || "")}</div>
+        ${p.error ? `<div class="text-red-300 text-[11px]">⚠ 加载错误：${escapeHtml(p.error)}</div>` : ""}
+        <div class="flex flex-wrap gap-1 pt-0.5">${toolsHtml || '<span class="text-slate-500 text-[10px]">无注册工具</span>'}</div>
+      `;
+      list.appendChild(card);
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="text-red-300">读取插件失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function toggleHarnessPlugin(pluginId, enabled) {
+  await fetch(`/api/harness/plugins/${encodeURIComponent(pluginId)}/toggle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  await loadHarnessPlugins();
+}
+
+async function reloadHarnessPlugins() {
+  await fetch("/api/harness/plugins/reload", { method: "POST" });
+  await loadHarnessPlugins();
+}
+
+function toggleNewSkillForm(force) {
+  const f = document.getElementById("newSkillForm");
+  const show = force !== undefined ? force : f.classList.contains("hidden");
+  f.classList.toggle("hidden", !show);
+  if (show) document.getElementById("skFormStatus").textContent = "";
+}
+
+async function loadHarnessSkills() {
+  const list = document.getElementById("harnessSkillList");
+  list.innerHTML = `<div class="text-slate-400">正在扫描 skills/*/SKILL.md ...</div>`;
+  try {
+    const r = await fetch("/api/harness/skills");
+    const d = await r.json();
+    if (d.skills_dir) document.getElementById("harnessSkillsDir").textContent = d.skills_dir;
+    list.innerHTML = "";
+    (d.skills || []).forEach(s => {
+      const card = document.createElement("div");
+      card.className = "card-sub p-3 space-y-1.5";
+      const trigs = (s.triggers || []).map(t => `<span class="badge bg-violet-950/70 text-violet-200">${escapeHtml(t)}</span>`).join(" ");
+      card.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <code class="text-emerald-300 font-semibold">/${escapeHtml(s.name)}</code>
+            <span class="text-slate-300">${escapeHtml(s.description)}</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button onclick="editHarnessSkill('${escapeHtml(s.name)}')" class="btn btn-ghost text-[11px] py-0.5 px-2">编辑</button>
+            ${s.source === "file" ? `<button onclick="deleteHarnessSkill('${escapeHtml(s.name)}')" class="btn btn-danger text-[11px] py-0.5 px-2">删除</button>` : ""}
+            <label class="inline-flex items-center gap-1 cursor-pointer text-[11px] ${s.enabled ? "text-emerald-300" : "text-slate-500"}">
+              <input type="checkbox" ${s.enabled ? "checked" : ""} onchange="toggleHarnessSkill('${escapeHtml(s.name)}', this.checked)" />
+              <span>${s.enabled ? "启用" : "停用"}</span>
+            </label>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-1">${trigs}</div>
+      `;
+      list.appendChild(card);
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="text-red-300">读取技能失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function editHarnessSkill(name) {
+  const r = await fetch(`/api/harness/skills/${encodeURIComponent(name)}`);
+  if (!r.ok) return;
+  const s = await r.json();
+  document.getElementById("skName").value = s.name || "";
+  document.getElementById("skDesc").value = s.description || "";
+  document.getElementById("skTriggers").value = (s.triggers || []).join(", ");
+  document.getElementById("skBody").value = s.body || "";
+  toggleNewSkillForm(true);
+}
+
+async function saveHarnessSkill() {
+  const name = document.getElementById("skName").value.trim();
+  const description = document.getElementById("skDesc").value.trim();
+  const triggers = document.getElementById("skTriggers").value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  const body = document.getElementById("skBody").value.trim();
+  const st = document.getElementById("skFormStatus");
+  st.textContent = "保存中...";
+  const r = await fetch("/api/harness/skills", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, description, triggers, body }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    st.textContent = formatApiErrorDetail(d.detail, "保存失败");
+    return;
+  }
+  st.textContent = "✓ 已保存并热生效";
+  toggleNewSkillForm(false);
+  await loadHarnessSkills();
+}
+
+async function toggleHarnessSkill(name, enabled) {
+  await fetch(`/api/harness/skills/${encodeURIComponent(name)}/toggle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  await loadHarnessSkills();
+}
+
+async function deleteHarnessSkill(name) {
+  if (!confirm(`确认删除本地 Skill「${name}」？`)) return;
+  await fetch(`/api/harness/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+  await loadHarnessSkills();
+}
+
+async function reloadHarnessSkills() {
+  await fetch("/api/harness/skills/reload", { method: "POST" });
+  await loadHarnessSkills();
+}
+
+async function loadHarnessSessions() {
+  const list = document.getElementById("harnessSessionList");
+  list.innerHTML = `<div class="text-slate-400">加载会话日志中...</div>`;
+  try {
+    const r = await fetch("/api/harness/sessions");
+    const d = await r.json();
+    list.innerHTML = "";
+    const sessions = d.sessions || [];
+    if (!sessions.length) {
+      list.innerHTML = `<div class="text-slate-500">暂无会话记录，发送一条 AI 对话即可自动生成 JSONL 追踪日志。</div>`;
+      return;
+    }
+    sessions.forEach(s => {
+      const btn = document.createElement("button");
+      btn.className = "w-full text-left card-sub p-2 hover:border-sky-600/70 transition space-y-0.5";
+      btn.innerHTML = `
+        <div class="flex justify-between text-[11px]">
+          <span class="font-mono text-sky-300">${escapeHtml(s.session_id)}</span>
+          <span class="text-slate-500">${s.turns} 轮 · ${s.tool_calls} 工具</span>
+        </div>
+        <div class="text-slate-300 truncate">${escapeHtml(s.preview)}</div>
+        <div class="text-[10px] text-slate-500">${escapeHtml(s.updated_at || "")}</div>
+      `;
+      btn.onclick = () => inspectHarnessSession(s.session_id);
+      list.appendChild(btn);
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="text-red-300">读取会话失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function inspectHarnessSession(sid) {
+  const pre = document.getElementById("harnessSessionDetail");
+  pre.textContent = "加载轨迹中...";
+  const r = await fetch(`/api/harness/sessions/${encodeURIComponent(sid)}`);
+  const d = await r.json();
+  pre.textContent = (d.events || []).map(ev => `[${ev.iso}] ${ev.type}: ${JSON.stringify(ev.data)}`).join("\n");
 }
 
 init();

@@ -13,26 +13,38 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from .ai_assistant import run_ai_chat
+from .ai_tools import AgentServices
 from .catalog import CATEGORY_LABELS_ZH, CatalogDB, PRIORITY_ZMF_FILES
 from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService
 from .compiler import compile_bench
 from .engine import LensBenchMcpWorker, SimulationService
+from .errors import ERROR_CATALOG, read_recent_errors, record_error
+from .harness import OpticBenchHarness
 from .metrics import CustomMetricRecipe, MetricContext, get_default_registry
 from .metrics.custom_store import CustomMetricStore
 from .models import (
     AiChatRequest,
+    AiTestRequest,
     AnalyzeRequest,
     BenchSpec,
     ChromaticRequest,
     ConvertPackRequest,
     EvaluateMetricsRequest,
+    HarnessToggleRequest,
     PlotDataRequest,
     PlotOptions,
     RenderPlotRequest,
+    SkillSaveRequest,
     SweepRequest,
+    WebCatalogImportRequest,
+    WebCatalogSearchRequest,
+    ZemaxConnectRequest,
+    ZemaxCoreRequest,
+    ZemaxPopRequest,
 )
 from .plotting import compute_layout_data, compute_spot_data
+from .web_catalog import download_and_import_lens, web_search_optics
+from .zemax_service import ZemaxService
 from .zmf_parser import parse_zmx_as_system
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -53,6 +65,17 @@ metric_registry = get_default_registry(DATA_DIR)
 worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
 sim_service = SimulationService(worker=worker, jobs_root=JOBS_DIR, registry=metric_registry)
 chromatic_service = ChromaticService(worker=worker, jobs_root=JOBS_DIR)
+zemax_service = ZemaxService(sim_service=sim_service, jobs_root=JOBS_DIR)
+sim_service.set_zemax_service(zemax_service)
+agent_services = AgentServices(
+    catalog=catalog_db,
+    registry=metric_registry,
+    sim_service=sim_service,
+    chromatic_service=chromatic_service,
+    zemax_service=zemax_service,
+    jobs_root=JOBS_DIR,
+)
+harness = OpticBenchHarness(services=agent_services, root_dir=ROOT_DIR, data_dir=DATA_DIR)
 
 
 @app.on_event("startup")
@@ -76,6 +99,7 @@ def _safe_warmup() -> None:
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    zemax_service.disconnect()
     worker.close()
 
 
@@ -84,6 +108,7 @@ def api_health() -> dict[str, Any]:
     return {
         "ok": True,
         "engine_ready": worker._proc is not None and worker._proc.poll() is None,
+        "zemax_connected": zemax_service._connected,
         "server_info": worker.server_info,
         "catalog": catalog_db.stats(),
     }
@@ -396,7 +421,8 @@ def api_submit_sweep(req: SweepRequest) -> dict[str, Any]:
     try:
         return sim_service.submit_sweep(req)
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        err = record_error("OB-SWEEP-101", str(exc), exc=exc)
+        raise HTTPException(status_code=422, detail=err["display"])
 
 
 @app.get("/api/sweeps/{job_id}")
@@ -415,10 +441,147 @@ def api_cancel_sweep(job_id: str) -> dict[str, Any]:
     return job
 
 
+@app.get("/api/ai/tools")
+def api_ai_tools() -> dict[str, Any]:
+    return {"tools": harness.kernel.list_tools_meta(), "harness": harness.status()}
+
+
+@app.post("/api/ai/test")
+def api_ai_test(req: AiTestRequest) -> dict[str, Any]:
+    return harness.test_connection(req.api_base or "", req.api_key or "", req.model or "", req.reasoning_effort)
+
+
 @app.post("/api/ai/chat")
 def api_ai_chat(req: AiChatRequest) -> dict[str, Any]:
     try:
-        return run_ai_chat(req, catalog_db, metric_registry)
+        return harness.run_chat(req)
+    except Exception as exc:
+        err = record_error("OB-AI-500", f"{type(exc).__name__}: {exc}", exc=exc)
+        raise HTTPException(status_code=400, detail=err["display"])
+
+
+@app.get("/api/errors/recent")
+def api_recent_errors(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
+    return {"catalog": ERROR_CATALOG, "errors": read_recent_errors(limit=limit)}
+
+
+# ---------- Open Harness (Plugins / Skills / Sessions) API ----------
+@app.get("/api/harness/status")
+def api_harness_status() -> dict[str, Any]:
+    return harness.status()
+
+
+@app.get("/api/harness/plugins")
+def api_harness_plugins() -> dict[str, Any]:
+    return {
+        "plugins": harness.kernel.list_plugins(),
+        "tools": harness.kernel.list_tools_meta(),
+        "plugins_dir": str(harness.plugin_loader.plugins_dir),
+    }
+
+
+@app.post("/api/harness/plugins/reload")
+def api_harness_plugins_reload() -> dict[str, Any]:
+    plugins = harness.reload_plugins()
+    return {
+        "ok": True,
+        "plugins": plugins,
+        "tools": harness.kernel.list_tools_meta(),
+    }
+
+
+@app.post("/api/harness/plugins/{plugin_id}/toggle")
+def api_harness_plugin_toggle(plugin_id: str, req: HarnessToggleRequest) -> dict[str, Any]:
+    try:
+        meta = harness.toggle_plugin(plugin_id, req.enabled)
+        return {"ok": True, "plugin": meta, "tools": harness.kernel.list_tools_meta()}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/harness/skills")
+def api_harness_skills() -> dict[str, Any]:
+    return {
+        "skills": harness.skill_manager.list_skills(),
+        "skills_dir": str(harness.skill_manager.skills_dir),
+    }
+
+
+@app.post("/api/harness/skills/reload")
+def api_harness_skills_reload() -> dict[str, Any]:
+    return {"ok": True, "skills": harness.skill_manager.reload()}
+
+
+@app.get("/api/harness/skills/{name}")
+def api_harness_skill_detail(name: str) -> dict[str, Any]:
+    sk = harness.skill_manager.get_skill(name)
+    if sk is None:
+        raise HTTPException(status_code=404, detail=f"未找到 Skill: {name}")
+    return sk.to_detail()
+
+
+@app.post("/api/harness/skills")
+def api_harness_skill_save(req: SkillSaveRequest) -> dict[str, Any]:
+    try:
+        detail = harness.skill_manager.create_or_update_skill(
+            name=req.name,
+            description=req.description,
+            body=req.body,
+            triggers=req.triggers,
+            tools=req.tools,
+        )
+        return {"ok": True, "skill": detail}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/harness/skills/{name}/toggle")
+def api_harness_skill_toggle(name: str, req: HarnessToggleRequest) -> dict[str, Any]:
+    try:
+        return {"ok": True, "skill": harness.skill_manager.toggle_skill(name, req.enabled)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/harness/skills/{name}")
+def api_harness_skill_delete(name: str) -> dict[str, Any]:
+    ok = harness.skill_manager.delete_skill(name)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"未找到可删除的本地 Skill: {name}")
+    return {"ok": True}
+
+
+@app.get("/api/harness/sessions")
+def api_harness_sessions(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+    return {"sessions": harness.session_store.list_sessions(limit=limit)}
+
+
+@app.get("/api/harness/sessions/{session_id}")
+def api_harness_session_detail(session_id: str) -> dict[str, Any]:
+    return {"session_id": session_id, "events": harness.session_store.read_session(session_id)}
+
+
+@app.delete("/api/harness/sessions/{session_id}")
+def api_harness_session_delete(session_id: str) -> dict[str, Any]:
+    return {"ok": harness.session_store.delete_session(session_id)}
+
+
+# ---------- Online Web Optical Search & Model Import API ----------
+@app.post("/api/catalog/web/search")
+def api_catalog_web_search(req: WebCatalogSearchRequest) -> dict[str, Any]:
+    return web_search_optics(req.query, max_results=req.max_results, optics_bias=req.optics_bias)
+
+
+@app.post("/api/catalog/web/import")
+def api_catalog_web_import(req: WebCatalogImportRequest) -> dict[str, Any]:
+    try:
+        return download_and_import_lens(
+            catalog_db,
+            req.url,
+            vendor=req.vendor,
+            part_no=req.part_no,
+            staging_dir=DATA_DIR / "web_downloads",
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -580,6 +743,82 @@ def api_presets() -> dict[str, Any]:
 
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+# --- Zemax OpticStudio ZOS-API Engine Panel Routes ---
+@app.get("/api/zemax/status")
+def api_zemax_status() -> dict[str, Any]:
+    return zemax_service.status()
+
+
+@app.post("/api/zemax/connect")
+def api_zemax_connect(req: ZemaxConnectRequest) -> dict[str, Any]:
+    try:
+        return zemax_service.connect(mode=req.mode)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/disconnect")
+def api_zemax_disconnect() -> dict[str, Any]:
+    return zemax_service.disconnect()
+
+
+@app.post("/api/zemax/sync-bench")
+def api_zemax_sync_bench(spec: BenchSpec) -> dict[str, Any]:
+    try:
+        return zemax_service.sync_bench(spec)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/load-file")
+async def api_zemax_load_file(file: UploadFile = File(...)) -> dict[str, Any]:
+    try:
+        raw = await file.read()
+        return zemax_service.load_uploaded_file(file.filename or "lens.zmx", raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/open-gui")
+def api_zemax_open_gui() -> dict[str, Any]:
+    try:
+        return zemax_service.open_in_gui()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/core-analysis")
+def api_zemax_core_analysis(req: ZemaxCoreRequest) -> dict[str, Any]:
+    try:
+        return zemax_service.run_core_analysis(req)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/pop")
+def api_zemax_start_pop(req: ZemaxPopRequest) -> dict[str, Any]:
+    try:
+        return zemax_service.start_pop_job(req)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/zemax/pop/{job_id}")
+def api_zemax_get_pop(job_id: str) -> dict[str, Any]:
+    try:
+        return zemax_service.get_pop_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/pop/{job_id}/cancel")
+def api_zemax_cancel_pop(job_id: str) -> dict[str, Any]:
+    try:
+        return zemax_service.cancel_pop_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/")

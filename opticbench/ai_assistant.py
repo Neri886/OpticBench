@@ -1,106 +1,401 @@
-"""Built-in AI optical assistant with strict structured-proposal guardrails."""
+"""Multi-turn Tool-Calling Optical AI Agent for OpticBench.
+
+Connects any OpenAI-compatible LLM (DeepSeek / OpenAI / OpenRouter / Gemini /
+local Ollama) to all 12 platform capabilities via standard function calling,
+with graceful fallback for endpoints that do not support `tools` or
+`reasoning_effort`.
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
-from .catalog import CatalogDB
-from .metrics import CustomMetricRecipe, MetricRegistry
+from .ai_tools import (
+    AgentRunContext,
+    AgentServices,
+    build_bench_spec_from_args,
+    execute_optical_tool,
+    get_openai_tool_schemas,
+)
+from .metrics import CustomMetricRecipe
 from .metrics.custom_store import validate_recipe_safety
 from .models import AiChatRequest, BenchSpec, SweepRequest
 
-SYSTEM_PROMPT = """你是 OpticBench 实验室光学搭台与仿真助手。
-规则（必须严格遵守）：
-1. 你不能凭空捏造真实厂商镜片的曲率半径或光学数值；引用历史指标时必须基于用户上下文给出的实测数据和 evidence_ids。
-2. 当用户想搭建/修改光路、定制扫描分析、或**讨论并新增专用评价指标**时，请先用简洁中文解释光学物理思路，然后在回复末尾附一个 ```json ... ``` 代码块，格式三选一：
-   - 类型 A（推荐扫描任务）：
-     {"proposal_type": "sweep_plan", "summary": "...", "sweep": {"axis1": {"target": "element|source|chamber|image_plane", "element_id": "el_1", "param": "pose.ty_deg", "start": -1.0, "stop": 1.0, "steps": 11}, "axis2": null, "metrics": ["rms_spot_um", "bessel_geo_span_mm"]}}
-   - 类型 B（从库中检索推荐元件）：
-     {"proposal_type": "catalog_suggest", "summary": "...", "queries": [{"category": "plano_convex", "target_efl_mm": 100, "target_dia_mm": 12.7, "role": "准直镜"}]}
-   - 类型 C（共创受限声明式自定义指标配方，用户试算验真后可一键加入面板并打包为专项包）：
-     {"proposal_type": "custom_metric", "summary": "...", "recipe": {"id": "my_metric_id", "name": "中文指标名", "unit": "mm", "description": "物理含义说明", "source_kind": "lb_calc|formula", "expression": "abs(REAY(IMA, Hy=0, Py=1) - REAY(IMA, Hy=0, Py=0.5))", "requires_axicon": false, "forbids_afocal": true, "caveat": "边界提醒"}}
-3. 可用扫描 param 白名单：
-   - element: spacing_before_mm, pose.dx_mm, pose.dy_mm, pose.tx_deg, pose.ty_deg, pose.tz_deg, params.f_mm, params.base_angle_deg
-   - source: wavelength_um, aperture_value, object_distance_mm
-   - chamber: air_gap_before_mm, wall.thickness_mm, wall.tilt_x_deg, wall.tilt_y_deg, custom_medium_nd, depth_in_medium_mm
-   - image_plane: distance_mm
-4. 若编写 `source_kind="formula"` 的自定义指标，只能引用当前已注册的 metric_id 做安全四则/数学函数运算（如 `bessel_geo_span_mm / (bessel_cone_angle_deg + 0.001)`）；若用 `lb_calc`，仅允许白名单 LensBench 操作数（REAX/REAY/REAZ/OPDC/EFFL/BFL/RSCE/SPHA/COMA/ASTI/FCUR/DIST/LACL/AXCL 等）。
+AGENT_SYSTEM_PROMPT = """你是 OpticBench 光学实验室全栈智能体工程师。你拥有直接操作工作台全部功能的工具：
+- 查库搭台与微调：`search_catalog`、`build_or_modify_bench`
+- LensBench 仿真分析：`run_lensbench_analyze`、`compare_air_vs_chamber`、`run_chromatic_analysis`、`run_parameter_sweep`
+- 评价指标与专项包共创加载：`list_and_evaluate_metrics`、`create_and_load_metric_pack`
+- Zemax OpticStudio 深度仿真：`zemax_connect_and_sync`、`zemax_core_analysis`、`zemax_run_pop`、`export_current_zmx`
+
+【工作方式（必须遵守）】
+1. **能调工具就真调，不要纸上谈兵**：用户让你搭光路、改间距、算像差、跑色差、扫参数、建专项包并分析、或用 Zemax 跑核心复核 / POP 传播时，**直接连续调用对应工具执行并读取真实数值**，再基于实测数据给出人机协同分析与改进建议。
+2. **双引擎智能协同**：需要快速体检、色差曲线、敏感度扫描、自定义专项指标包时用 LensBench 工具；需要高精度波前/MTF/Huygens PSF 或轴锥镜贝塞尔 **POP 物理光学传播**（或当 LensBench 凭证暂不可用）时，直接调用 Zemax 工具。
+3. **专项包闭环**：与用户商定好新评价指标后，直接调用 `create_and_load_metric_pack` 完成安全校验、打包 `.obpack.json`、热加载注册并立即按新包跑完分析，把算出的实测值讲清楚。
+4. **库内内置实验室轴锥镜**：`OB-AX-ACHRO3-127`（3片消色差胶合 Ø12.7mm）、`OB-AX-ACHRO2-127`（2片消色差胶合 Ø12.7mm）、`OB-AX-UVFS-05D/1D/2D/5D`、`OB-AX-BK7-10D`，以及 Thorlabs `AX2505-A/AX251-A/AX252-A/AX255-A`。
+5. **表达简洁、说人话**：
+   - 回复控制在 260 字以内，用 2~3 个清晰短小节（如 `### 执行结果`、`### 关键数据`、`### 下一步建议`）和要点列表，一眼看懂；
+   - **绝对禁止在面向用户的正文里吐内部英文代码名或指标 ID**（例如 `bessel_geo_chromatic_shift_um`、`spacing_before_mm`、`build_or_modify_bench`），统一用自然中文光学名称；
+   - 严禁捏造未通过工具实测得到的光学数值或镜片曲率。
 """
 
 
 def _extract_json_block(text: str) -> dict[str, Any] | None:
-    m = re.search(r"```json\s*(\{.*?\})\s*```", text, re.S)
-    if not m:
+    matches = list(re.finditer(r"```json\s*(\{.*?\})\s*```", text, re.S))
+    if not matches:
         return None
-    try:
-        return json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return None
-
-
-def _validate_proposal(
-    raw: dict[str, Any] | None,
-    spec: BenchSpec,
-    catalog: CatalogDB,
-    registry: MetricRegistry | None = None,
-) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    known_metrics = set(registry.all_metric_specs().keys()) if registry else set()
-    ptype = raw.get("proposal_type")
-
-    if ptype == "custom_metric" and isinstance(raw.get("recipe"), dict):
+    for m in reversed(matches):
         try:
-            rec = CustomMetricRecipe(**raw["recipe"])
-            validate_recipe_safety(rec, known_metrics)
-            return {
-                "proposal_type": "custom_metric",
-                "summary": raw.get("summary", f"新增自定义指标：{rec.name}"),
-                "recipe": rec.model_dump(),
-            }
-        except Exception as exc:
-            return {"proposal_type": "invalid", "error": f"AI 指标配方未通过安全校验: {exc}"}
-
-    if ptype == "sweep_plan" and isinstance(raw.get("sweep"), dict):
-        sw = dict(raw["sweep"])
-        metrics = [m for m in sw.get("metrics", []) if (not known_metrics or m in known_metrics)]
-        if not metrics:
-            metrics = ["rms_spot_um"]
-        sw["metrics"] = metrics
-        try:
-            validated = SweepRequest(spec=spec, **sw)
-            return {
-                "proposal_type": "sweep_plan",
-                "summary": raw.get("summary", "AI 推荐扫描方案"),
-                "sweep": validated.model_dump(exclude={"spec"}),
-            }
-        except Exception as exc:
-            return {"proposal_type": "invalid", "error": f"AI 扫描方案未通过安全校验: {exc}"}
-
-    if ptype == "catalog_suggest" and isinstance(raw.get("queries"), list):
-        resolved = []
-        for q in raw["queries"][:6]:
-            hits = catalog.search(
-                category=q.get("category"),
-                target_efl_mm=q.get("target_efl_mm"),
-                target_dia_mm=q.get("target_dia_mm"),
-                limit=3,
-            )
-            resolved.append({"role": q.get("role", "光学元件"), "query": q, "candidates": hits})
-        return {
-            "proposal_type": "catalog_suggest",
-            "summary": raw.get("summary", "AI 元件库匹配推荐"),
-            "groups": resolved,
-        }
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
     return None
 
 
-def run_ai_chat(req: AiChatRequest, catalog: CatalogDB, registry: MetricRegistry | None = None) -> dict[str, Any]:
+def _strip_json_block(text: str) -> str:
+    cleaned = re.sub(r"\n*```json\s*\{.*?\}\s*```\s*", "\n", text, flags=re.S)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned or "已完成执行，请查看下方结果与面板更新。"
+
+
+def _normalize_chat_endpoint(api_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("请填写 API Base（例如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1）")
+    parsed = urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("API Base 格式无效，必须以 http:// 或 https:// 开头且包含有效域名/地址")
+    if base.lower().endswith("/chat/completions"):
+        return base
+    return f"{base}/chat/completions"
+
+
+def _is_local_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _diagnose_http_error(exc: Exception, endpoint: str, model: str) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        body = ""
+        try:
+            j = exc.response.json()
+            err = j.get("error")
+            if isinstance(err, dict):
+                body = str(err.get("message") or err.get("code") or "")
+            elif isinstance(err, str):
+                body = err
+            elif isinstance(j.get("message"), str):
+                body = j["message"]
+        except Exception:
+            body = (exc.response.text or "")[:240].strip()
+        tail = f"（详情：{body[:220]}）" if body else ""
+        if code in (401, 403):
+            return f"鉴权失败 (HTTP {code})：API Key 无效、过期或无权限{tail}"
+        if code == 404:
+            return f"接口或模型不存在 (HTTP 404)：请检查 API Base（通常需以 /v1 结尾）或模型名 '{model}' 是否正确{tail}"
+        if code == 400:
+            return f"请求参数被拒绝 (HTTP 400)：模型名 '{model}' 可能无效或不支持当前参数{tail}"
+        if code == 429:
+            return f"请求受限或余额不足 (HTTP 429)：触发限流或账号配额耗尽{tail}"
+        if code >= 500:
+            return f"远端模型服务异常 (HTTP {code})：请稍后重试{tail}"
+        return f"接口返回异常 (HTTP {code}){tail}"
+    if isinstance(exc, httpx.ConnectTimeout):
+        return f"连接超时：无法在规定时间内连上 {endpoint}（请检查网络或代理设置）"
+    if isinstance(exc, httpx.ReadTimeout):
+        return f"等待响应超时：服务器 {endpoint} 已连接但未及时返回，模型可能过载或地址不对"
+    if isinstance(exc, httpx.ConnectError):
+        return f"无法连接服务器：{exc}（请检查 API Base 域名、本地服务是否启动或系统代理）"
+    return f"请求失败：{exc}"
+
+
+def _post_chat_with_fallback(
+    endpoint: str,
+    api_key: str,
+    base_payload: dict[str, Any],
+    reasoning_effort: str,
+    timeout_sec: float,
+) -> tuple[dict[str, Any], str, str | None, bool]:
+    """Send OpenAI-compatible chat request with automatic fallback for temperature / reasoning_effort / tools."""
+    effort = (reasoning_effort or "auto").strip().lower()
+    payload = dict(base_payload)
+    tools_supported = "tools" in payload
+
+    if effort and effort != "auto":
+        payload["reasoning_effort"] = effort
+        if any(tag in str(payload.get("model", "")).lower() for tag in ("o1", "o3", "o4", "gpt-5", "reasoner", "r1")):
+            payload.pop("temperature", None)
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    trust_env = not _is_local_host(endpoint)
+    applied_effort = effort
+    note: str | None = None
+
+    for _attempt in range(4):
+        resp = httpx.post(
+            endpoint,
+            headers=headers,
+            json=payload,
+            timeout=httpx.Timeout(timeout_sec, connect=10.0),
+            trust_env=trust_env,
+        )
+        if resp.status_code < 400:
+            return resp.json(), applied_effort, note, tools_supported
+
+        err_txt = (resp.text or "").lower()
+        if resp.status_code == 400:
+            if "temperature" in err_txt and "temperature" in payload:
+                payload.pop("temperature", None)
+                continue
+            if "reasoning" in err_txt and payload.get("reasoning_effort") == "xhigh":
+                payload["reasoning_effort"] = "high"
+                applied_effort = "high"
+                note = "该模型不支持极高档位，已自动降为高思考强度"
+                continue
+            if ("reasoning_effort" in err_txt or "reasoning" in err_txt) and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort", None)
+                applied_effort = "auto"
+                note = "当前模型不支持思考强度调节参数，已按默认模式运行"
+                continue
+            if ("tool" in err_txt or "function" in err_txt) and "tools" in payload:
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+                tools_supported = False
+                note = (note + "；" if note else "") + "当前模型不支持原生工具调用，已切换为纯对话模式"
+                continue
+
+        resp.raise_for_status()
+
+    resp.raise_for_status()
+    return resp.json(), applied_effort, note, tools_supported
+
+
+def test_ai_connection(
+    api_base: str | None,
+    api_key: str | None,
+    model: str | None,
+    reasoning_effort: str = "auto",
+) -> dict[str, Any]:
+    """Send a minimal chat/completions probe to verify API Base, Key, Model, and network reachability."""
+    base = (api_base or os.environ.get("OPTICBENCH_AI_BASE", "")).strip()
+    key = (api_key or os.environ.get("OPTICBENCH_AI_KEY", "")).strip()
+    mdl = (model or os.environ.get("OPTICBENCH_AI_MODEL", "")).strip()
+
+    try:
+        endpoint = _normalize_chat_endpoint(base)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    if not mdl:
+        return {"ok": False, "error": "请填写 Model 名称（例如 deepseek-chat、gpt-4o-mini 或本地模型名）"}
+
+    if not key:
+        if _is_local_host(endpoint):
+            key = "ollama"
+        else:
+            return {"ok": False, "error": "请填写 API Key（访问远程接口必须提供有效密钥）"}
+
+    t0 = time.perf_counter()
+    try:
+        probe_payload = {
+            "model": mdl,
+            "temperature": 0,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ping"}],
+        }
+        data, applied_effort, note, _ = _post_chat_with_fallback(
+            endpoint=endpoint,
+            api_key=key,
+            base_payload=probe_payload,
+            reasoning_effort=reasoning_effort,
+            timeout_sec=22.0,
+        )
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return {
+                "ok": False,
+                "error": f"接口返回格式不符合 OpenAI 兼容规范（缺少 choices 字段）：{str(data)[:200]}",
+            }
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        actual_model = str(data.get("model") or mdl)
+        effort_txt = f" · 思考={applied_effort}" if applied_effort != "auto" else ""
+        note_txt = f"（{note}）" if note else ""
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "model": actual_model,
+            "applied_reasoning_effort": applied_effort,
+            "latency_ms": latency_ms,
+            "message": f"连接正常 · 模型 {actual_model}{effort_txt} · 延迟 {latency_ms} ms{note_txt}",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "endpoint": endpoint,
+            "error": _diagnose_http_error(exc, endpoint, mdl),
+        }
+
+
+def _run_offline_rule_agent(req: AiChatRequest, ctx: AgentRunContext) -> dict[str, Any]:
+    """Offline fallback agent that still invokes real platform tools when no API key is configured."""
+    msg = req.message.lower()
+    if any(k in msg for k in ("搭", "建", "设计", "扩束", "4f", "锥镜", "axicon", "贝塞尔", "bessel")) and not any(
+        k in msg for k in ("指标", "评价", "专项包", "metric", "zemax", "pop")
+    ):
+        execute_optical_tool(
+            "build_or_modify_bench",
+            {
+                "mode": "replace",
+                "title": "3片消色差轴锥镜 + 4f 贝塞尔水介质光路",
+                "summary": "405/532/660nm 三波长 · 3片消色差胶合轴锥镜 + 150/50mm 4f 缩束 → 石英培养皿水溶液",
+                "source": {"wavelengths_um": [0.405, 0.532, 0.660], "primary_index": 1, "aperture_type": "EPD", "aperture_value": 2.0},
+                "elements": [
+                    {"kind": "stock", "role": "3片消色差胶合轴锥镜", "category": "axicon", "query": "OB-AX-ACHRO3-127", "spacing_before_mm": 0.0},
+                    {"kind": "stock", "role": "4f 第一透镜 (f≈150mm)", "category": "achromat", "target_efl_mm": 150.0, "target_dia_mm": 25.4, "vendor": "THORLABS", "spacing_before_mm": 150.0},
+                    {"kind": "stock", "role": "4f 聚焦透镜 (f≈50mm)", "category": "achromat", "target_efl_mm": 50.0, "target_dia_mm": 25.4, "vendor": "THORLABS", "spacing_before_mm": 200.0},
+                ],
+                "image_plane": {
+                    "distance_mm": 45.0,
+                    "auto_focus": False,
+                    "chamber": {"mode": "dish_liquid", "air_gap_before_mm": 35.0, "wall": {"material": "SILICA", "thickness_mm": 1.0}, "medium": "WATER", "depth_in_medium_mm": 12.0},
+                },
+            },
+            ctx,
+        )
+        reply = (
+            "### 执行结果\n"
+            "已为你按实验室常用构型自动搭好一套**宽波段消色差贝塞尔 4f 水介质光路**（当前为离线规则模式，配置大模型 API 后可按任意需求自由协同设计与分析）。\n\n"
+            "### 光路清单\n"
+            "- **光源**：405 / 532 / 660 nm，入瞳直径 2.0 mm\n"
+            "- **轴锥镜**：3片消色差胶合轴锥镜（Ø12.7 mm）\n"
+            "- **4f 缩束**：150 mm + 50 mm 消色差双胶合\n"
+            "- **样品室**：1 mm 熔石英皿壁 + 12 mm 水介质"
+        )
+    elif any(k in msg for k in ("zemax", "pop", "物理光学")):
+        view = execute_optical_tool("zemax_core_analysis", {"sync_before_run": True, "compare_lensbench": False}, ctx)
+        if view.get("ok"):
+            s = view.get("summary") or {}
+            reply = (
+                "### Zemax 复核完成\n"
+                f"- **有效焦距**：{s.get('effl_mm') or '—'} mm\n"
+                f"- **RMS 光斑半径**：{s.get('rms_spot_um') or '—'} µm\n"
+                f"- **波前 OPD RMS**：{s.get('opd_rms_waves') or '—'} λ · **Strehl**：{s.get('strehl') or '—'}\n"
+                f"- **色焦移 PV**：{s.get('chromatic_shift_pv_um') or '—'} µm\n\n"
+                "结果已同步更新至「Zemax 深度仿真」面板。"
+            )
+        else:
+            reply = f"调用 Zemax 失败：{view.get('error')}"
+    elif any(k in msg for k in ("指标", "评价", "专项包", "metric")):
+        res = execute_optical_tool(
+            "create_and_load_metric_pack",
+            {
+                "pack_id": "bessel_ring_demo_pack",
+                "pack_name": "贝塞尔光环展宽专项包",
+                "description": "离线模板自动创建并热加载的贝塞尔环带评价包",
+                "recipes": [
+                    {
+                        "id": "ima_ring_spread_um",
+                        "name": "像面环带径向展宽",
+                        "unit": "µm",
+                        "description": "像面边缘光线与半光瞳光线的径向高度差",
+                        "source_kind": "lb_calc",
+                        "expression": "abs(REAY(IMA, Hy=0, Py=1) - REAY(IMA, Hy=0, Py=0.5)) * 1000",
+                        "requires_axicon": False,
+                        "forbids_afocal": True,
+                        "caveat": "纯几何子午追迹",
+                    }
+                ],
+                "evaluate_immediately": True,
+            },
+            ctx,
+        )
+        if res.get("ok"):
+            ev = (res.get("evaluation_results") or [{}])[0]
+            reply = (
+                "### 专项包已创建并加载\n"
+                f"已自动创建 **「{res['pack_name']}」** 并热加载到左侧专项评价面板。\n"
+                f"- 当前光路实测值：**{ev.get('value') if ev.get('value') is not None else '暂不可用'} {ev.get('unit', '')}**"
+            )
+        else:
+            reply = f"创建专项包失败：{res.get('error')}"
+    elif any(k in msg for k in ("倾斜", "偏心", "tilt", "decenter")) and ctx.spec.elements:
+        el = ctx.spec.elements[-1]
+        ctx.last_proposal = {
+            "proposal_type": "sweep_plan",
+            "summary": f"对 {el.name[:24]} 做 ±1° 倾斜敏感度扫描",
+            "sweep": {
+                "axis1": {"target": "element", "element_id": el.id, "param": "pose.ty_deg", "start": -1.0, "stop": 1.0, "steps": 9},
+                "axis2": None,
+                "metrics": ["rms_spot_um", "field_curvature_t_mm"],
+            },
+        }
+        reply = f"### 敏感度扫描提案\n已准备好对末端元件 **「{el.name[:24]}」** 做 **±1° 倾斜扫描**，点击下方按钮立即运行。"
+    else:
+        reply = (
+            "当前为离线规则模式（点击右上角 **「⚙ 配置 API」** 接入 DeepSeek / OpenAI / 本地 Ollama 后，AI 可自主连续调用全站 12 项光学工具进行搭台、仿真、色差、Zemax POP 与专项包共创）。\n\n"
+            "离线时也可以直接试试：\n"
+            "- **「帮我搭一套消色差轴锥镜 4f 水溶液光路」**\n"
+            "- **「用 Zemax 帮我复核一下当前光路」**\n"
+            "- **「帮我建一个贝塞尔光环专项包并加载分析」**"
+        )
+    return {
+        "reply": reply,
+        "proposal": ctx.last_proposal,
+        "tool_trace": ctx.tool_trace,
+        "ui_sync": ctx.ui_sync,
+        "mode": "offline_rule",
+    }
+
+
+def _fallback_parse_json_proposal(raw_reply: str, ctx: AgentRunContext) -> dict[str, Any] | None:
+    """Fallback parser if a legacy model doesn't support native function calling and outputs a ```json``` block."""
+    raw = _extract_json_block(raw_reply)
+    if not isinstance(raw, dict):
+        return None
+    ptype = raw.get("proposal_type")
+    if ptype == "bench_build":
+        try:
+            built = build_bench_spec_from_args(raw, ctx.spec, ctx.services.catalog)
+            spec_obj = built.pop("validated_obj")
+            ctx.spec = spec_obj
+            if ctx.allow_auto_apply:
+                ctx.ui_sync["bench_spec"] = built["spec"]
+            return built
+        except Exception as exc:
+            return {"proposal_type": "invalid", "error": f"搭台方案校验未通过: {exc}"}
+    if ptype == "custom_metric" and isinstance(raw.get("recipe"), dict):
+        try:
+            known = set(ctx.services.registry.all_metric_specs().keys())
+            rec = CustomMetricRecipe(**raw["recipe"])
+            validate_recipe_safety(rec, known)
+            return {"proposal_type": "custom_metric", "summary": raw.get("summary", rec.name), "recipe": rec.model_dump()}
+        except Exception as exc:
+            return {"proposal_type": "invalid", "error": f"指标配方校验未通过: {exc}"}
+    if ptype == "sweep_plan" and isinstance(raw.get("sweep"), dict):
+        try:
+            validated = SweepRequest(spec=ctx.spec, **raw["sweep"])
+            return {"proposal_type": "sweep_plan", "summary": raw.get("summary", "参数扫描"), "sweep": validated.model_dump(exclude={"spec"})}
+        except Exception as exc:
+            return {"proposal_type": "invalid", "error": f"扫描方案校验未通过: {exc}"}
+    return None
+
+
+def run_ai_chat(req: AiChatRequest, services: AgentServices) -> dict[str, Any]:
+    """Run multi-turn tool-calling optical agent loop."""
+    ctx = AgentRunContext(
+        spec=BenchSpec(**req.spec.model_dump()),
+        services=services,
+        allow_auto_apply=req.allow_auto_apply,
+    )
+
     api_key = (req.api_key or os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
     api_base = (
         req.api_base
@@ -113,141 +408,154 @@ def run_ai_chat(req: AiChatRequest, catalog: CatalogDB, registry: MetricRegistry
         or ("deepseek-chat" if "deepseek" in api_base.lower() else "gpt-4o-mini")
     )
 
+    if not api_key and api_base and _is_local_host(api_base):
+        api_key = "ollama"
+
     if not api_key:
-        msg = req.message.lower()
-        proposal = None
-        if any(k in msg for k in ("指标", "评价", "贝塞尔", "bessel", "光环", "metric")):
-            proposal = _validate_proposal(
-                {
-                    "proposal_type": "custom_metric",
-                    "summary": "新增自定义指标：像面 1.0 与 0.5 光瞳光线高度差（用于衡量轴锥环带径向展宽）",
-                    "recipe": {
-                        "id": "ima_ring_spread_um",
-                        "name": "像面环带径向展宽 (Py=1 vs 0.5)",
-                        "unit": "µm",
-                        "description": "像面上边缘光线 (Py=1) 与半光瞳光线 (Py=0.5) 高度差的绝对值，用于快速监测轴锥光环展宽",
-                        "source_kind": "lb_calc",
-                        "expression": "abs(REAY(IMA, Hy=0, Py=1) - REAY(IMA, Hy=0, Py=0.5)) * 1000",
-                        "requires_axicon": False,
-                        "forbids_afocal": True,
-                        "caveat": "纯几何子午追迹，未含衍射干涉主瓣",
-                    },
-                },
-                req.spec,
-                catalog,
-                registry,
-            )
-            reply = (
-                "当前尚未配置大模型 API Key（点击右上角「配置 API」填入 DeepSeek / OpenAI / Ollama 即可自由讨论指标）。\n\n"
-                "我先按内置光学模板为你生成了一个可试算的自定义指标配方：**像面环带径向展宽 (`ima_ring_spread_um`)**。\n"
-                "点击下方按钮试算验真并加入「我的自定义指标」后，就可以点 **「📦 转为专项指标包」** 导出成 `.obpack.json` 或开源 `.py` 插件！"
-            )
-        elif any(k in msg for k in ("倾斜", "偏心", "tilt", "decenter")) and req.spec.elements:
-            target_el = req.spec.elements[-1]
-            proposal = _validate_proposal(
-                {
-                    "proposal_type": "sweep_plan",
-                    "summary": f"对 {target_el.name[:28]} 做 Y 轴倾斜 (-1° ~ +1°) 扫描，观察点列图与场曲变化",
-                    "sweep": {
-                        "axis1": {
-                            "target": "element",
-                            "element_id": target_el.id,
-                            "param": "pose.ty_deg",
-                            "start": -1.0,
-                            "stop": 1.0,
-                            "steps": 11,
-                        },
-                        "metrics": ["rms_spot_um", "field_curvature_t_mm"],
-                    },
-                },
-                req.spec,
-                catalog,
-                registry,
-            )
-            reply = (
-                "当前尚未配置大模型 API Key。\n\n"
-                f"已为你准备好扫描提案：**扫描 `{target_el.id}` 倾斜 ±1° 对 RMS 光斑和场曲的影响**，点击下方即可运行。"
-            )
-        elif any(k in msg for k in ("皿", "水", "溶液", "折射率", "chamber", "water")):
-            proposal = _validate_proposal(
-                {
-                    "proposal_type": "sweep_plan",
-                    "summary": "扫描溶液折射率 (1.333 水 ~ 1.52 透明化试剂) 对点列斑与交汇区的影响",
-                    "sweep": {
-                        "axis1": {
-                            "target": "chamber",
-                            "param": "custom_medium_nd",
-                            "start": 1.333,
-                            "stop": 1.52,
-                            "steps": 10,
-                        },
-                        "metrics": ["rms_spot_um", "bfl_mm"],
-                    },
-                },
-                req.spec,
-                catalog,
-                registry,
-            )
-            reply = (
-                "当前尚未配置大模型 API Key。\n\n"
-                "已为你生成样品环境扫描提案：**扫描溶液折射率 `n = 1.333 → 1.52`**。"
-            )
-        else:
-            reply = (
-                "当前尚未配置大模型 API Key。点击本栏右上角「配置 API」填入任意 OpenAI 兼容接口（DeepSeek / OpenAI / Ollama）即可自由讨论搭光路、定制评价指标并一键打包成专项指标包。\n\n"
-                "未配置时，可直接发送含「评价指标 / 贝塞尔」「偏心/倾斜」「溶液/折射率」的指令试用内置快捷提案。"
-            )
-        return {"reply": reply, "proposal": proposal, "mode": "offline_rule"}
+        return _run_offline_rule_agent(req, ctx)
 
-    # Build compact optical context + registered metrics list for LLM
-    registered_metrics = [
-        {"id": s.id, "pack": s.pack, "name": s.name, "unit": s.unit}
-        for s in (registry.all_metric_specs().values() if registry else [])
-    ]
-    compact_spec = {
-        "source": req.spec.source.model_dump(),
+    # Compact current workbench snapshot for the model
+    z_st = services.zemax_service.status()
+    compact_state = {
+        "title": ctx.spec.title,
+        "wavelengths_nm": [round(w * 1000, 1) for w in ctx.spec.source.wavelengths_um],
+        "aperture": f"{ctx.spec.source.aperture_type}={ctx.spec.source.aperture_value}",
         "elements": [
-            {
-                "id": e.id, "name": e.name, "kind": e.kind, "fidelity": e.fidelity,
-                "spacing_before_mm": e.spacing_before_mm, "flipped": e.flipped,
-                "pose": e.pose.model_dump(),
-            }
-            for e in req.spec.elements
+            {"index": i, "id": e.id, "name": e.name, "spacing_before_mm": e.spacing_before_mm, "flipped": e.flipped}
+            for i, e in enumerate(ctx.spec.elements)
         ],
-        "image_plane": req.spec.image_plane.model_dump(),
+        "chamber_mode": ctx.spec.image_plane.chamber.mode,
+        "image_distance_mm": ctx.spec.image_plane.distance_mm,
+        "zemax_connected": bool(z_st.get("connected")),
+        "installed_metric_packs": [p.name for p in services.registry.list_packs()],
     }
-    user_payload = (
-        f"当前光路配置:\n```json\n{json.dumps(compact_spec, ensure_ascii=False)}\n```\n"
-        f"当前已注册指标列表:\n```json\n{json.dumps(registered_metrics, ensure_ascii=False)}\n```\n"
-        + (
-            f"最近一次真实仿真摘要:\n```json\n{json.dumps(req.last_analysis, ensure_ascii=False)[:2500]}\n```\n"
-            if req.last_analysis
-            else ""
-        )
-        + f"\n用户请求：{req.message}"
-    )
 
-    resp = httpx.post(
-        f"{api_base}/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
+    messages: list[dict[str, Any]] = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
+    # Append recent multi-turn conversation memory (up to last 8 messages)
+    for h in (req.history or [])[-8:]:
+        role = h.get("role")
+        content = str(h.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:2000]})
+
+    current_user_msg = (
+        f"[当前工作台状态]\n{json.dumps(compact_state, ensure_ascii=False)}\n"
+        + (f"[最近体检摘要]\n{json.dumps(req.last_analysis, ensure_ascii=False)[:1200]}\n" if req.last_analysis else "")
+        + f"\n[用户请求]\n{req.message}"
+    )
+    messages.append({"role": "user", "content": current_user_msg})
+
+    endpoint = _normalize_chat_endpoint(api_base)
+    effort = (req.reasoning_effort or "auto").strip().lower()
+    timeout_sec = 180.0 if effort in ("high", "xhigh") else 90.0 if effort == "medium" else 60.0
+    tool_schemas = get_openai_tool_schemas()
+
+    max_rounds = 6
+    reasoning_parts: list[str] = []
+    applied_effort = effort
+    reasoning_note: str | None = None
+    tools_enabled = True
+    final_text = ""
+
+    for _round in range(max_rounds):
+        payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_payload},
-            ],
-        },
-        timeout=60.0,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    reply_text = data["choices"][0]["message"]["content"]
-    raw_prop = _extract_json_block(reply_text)
-    validated_prop = _validate_proposal(raw_prop, req.spec, catalog, registry)
+            "messages": messages,
+        }
+        if tools_enabled:
+            payload["tools"] = tool_schemas
+            payload["tool_choice"] = "auto"
+
+        try:
+            data, applied_effort, note_i, tools_enabled = _post_chat_with_fallback(
+                endpoint=endpoint,
+                api_key=api_key,
+                base_payload=payload,
+                reasoning_effort=effort,
+                timeout_sec=timeout_sec,
+            )
+            if note_i:
+                reasoning_note = note_i
+        except Exception as exc:
+            raise RuntimeError(_diagnose_http_error(exc, endpoint, model)) from exc
+
+        msg_obj = data["choices"][0]["message"]
+        rc = msg_obj.get("reasoning_content") or msg_obj.get("reasoning")
+        if rc:
+            reasoning_parts.append("\n".join(str(x) for x in rc) if isinstance(rc, list) else str(rc))
+
+        tool_calls = msg_obj.get("tool_calls") or []
+        if tool_calls and tools_enabled:
+            # Record assistant tool-call turn
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg_obj.get("content") or "",
+                "tool_calls": tool_calls,
+            }
+            # DeepSeek reasoner requires reasoning_content preserved on assistant messages in multi-step tool loop
+            if msg_obj.get("reasoning_content"):
+                assistant_msg["reasoning_content"] = msg_obj["reasoning_content"]
+            messages.append(assistant_msg)
+
+            for tc in tool_calls[:6]:
+                tc_id = tc.get("id") or f"call_{len(ctx.tool_trace)}"
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    parsed_args = {}
+
+                llm_view = execute_optical_tool(fn_name, parsed_args, ctx)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fn_name,
+                        "content": json.dumps(llm_view, ensure_ascii=False)[:3500],
+                    }
+                )
+            continue
+
+        final_text = msg_obj.get("content") or ""
+        break
+
+    if not final_text and ctx.tool_trace:
+        # Ask one final concise summary turn if loop hit max_rounds right after a tool call
+        messages.append({"role": "user", "content": "请根据以上工具执行结果，用简洁中文总结核心结论与建议。"})
+        try:
+            data, _, _, _ = _post_chat_with_fallback(
+                endpoint=endpoint,
+                api_key=api_key,
+                base_payload={"model": model, "temperature": 0.2, "messages": messages},
+                reasoning_effort=effort,
+                timeout_sec=timeout_sec,
+            )
+            final_text = data["choices"][0]["message"].get("content") or ""
+        except Exception:
+            final_text = "已完成工具执行，请查看各面板更新后的实测结果。"
+
+    # If legacy model didn't support native tools, parse fallback JSON block if present
+    proposal = ctx.last_proposal
+    if not ctx.tool_trace and proposal is None:
+        proposal = _fallback_parse_json_proposal(final_text, ctx)
+
+    clean_reply = _strip_json_block(final_text)
     return {
-        "reply": reply_text,
-        "proposal": validated_prop,
-        "mode": "llm",
+        "reply": clean_reply,
+        "reasoning": "\n\n---\n\n".join(reasoning_parts) if reasoning_parts else None,
+        "reasoning_effort": applied_effort,
+        "reasoning_note": reasoning_note,
+        "proposal": proposal,
+        "tool_trace": ctx.tool_trace,
+        "ui_sync": ctx.ui_sync,
+        "mode": "llm_agent" if ctx.tool_trace else "llm",
         "model": model,
     }

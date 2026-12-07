@@ -1,10 +1,12 @@
 """OpticBench Native Desktop App Launcher (WebView2, zero console, single-instance).
 
-Features:
-- Bypasses Windows system HTTP proxy (e.g. Clash/V2Ray 127.0.0.1:7890) when checking localhost.
-- Single-instance Windows Mutex: clicking twice focuses the existing window instead of spawning duplicates.
-- Uses native Edge WebView2 (`pywebview`) -> strictly ONE clean desktop window, zero Edge welcome/MSN tabs.
-- Reuses an already-running backend on 127.0.0.1:8765, or starts/stops it cleanly with the window lifecycle.
+Fixes & guarantees:
+- Single click / single double-click reliably brings the window straight to foreground
+  (even when launched hidden via OpticBench.vbs).
+- Releases single-instance mutex IMMEDIATELY when the window closes, and cleanly handles
+  rapid reopen right after closing (no silent exit on first double-click).
+- Bypasses Windows system HTTP proxy (e.g. Clash/V2Ray) when polling 127.0.0.1:8765.
+- Uses native Edge WebView2 (`pywebview`) with `text_select=True` -> strictly ONE clean desktop window.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import time
 import urllib.request
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -33,12 +36,10 @@ URL = f"http://{HOST}:{PORT}"
 WINDOW_TITLE = "OpticBench — 实验室可视化光路搭台与自动化仿真"
 MUTEX_NAME = "Global\\OpticBenchDesktopAppSingleInstanceMutex"
 
-# Ensure opticbench package is importable when launched from Explorer / shortcut
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-# Direct opener that ALWAYS bypasses Windows system proxy for 127.0.0.1
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -60,28 +61,87 @@ def _server_alive() -> bool:
         return False
 
 
+def _bring_window_to_front(hwnd: int) -> None:
+    """Reliably raise a Windows HWND above Explorer even when spawned from WScript hidden mode."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        # Brief TOPMOST -> NOTOPMOST pulse reliably bypasses Windows foreground-lock restriction
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(hwnd)
+    except Exception:
+        pass
+
+
+def _find_opticbench_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        return int(ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE) or 0)
+    except Exception:
+        return 0
+
+
 def _acquire_single_instance_mutex():
-    """Return mutex handle if we are the primary desktop instance, else focus existing window & return None."""
+    """Return mutex handle if primary instance.
+
+    If another instance already holds the mutex:
+    - Wait briefly for its window to appear and force-raise it to front -> return None.
+    - If NO window appears (previous instance is still shutting down or hung), wait up to 4s
+      for the mutex to clear so a rapid restart never requires double-clicking twice!
+    """
     if sys.platform != "win32":
         return True
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     ERROR_ALREADY_EXISTS = 183
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        # Bring existing OpticBench desktop window to front
-        try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, WINDOW_TITLE)
-            if hwnd:
-                SW_RESTORE = 9
-                user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
+
+    for attempt in range(20):
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if kernel32.GetLastError() != ERROR_ALREADY_EXISTS:
+            return handle
+
+        # Another process currently holds the mutex — check if it has a real visible window
+        hwnd = _find_opticbench_hwnd()
+        if hwnd:
+            _bring_window_to_front(hwnd)
+            if handle:
+                kernel32.CloseHandle(handle)
+            return None
+
+        # No window yet: either another instance is mid-startup OR an old instance is mid-shutdown.
         if handle:
             kernel32.CloseHandle(handle)
+        time.sleep(0.2)
+
+    # Fallback after 4s: if a window appeared during wait, raise it; otherwise launch anyway.
+    hwnd = _find_opticbench_hwnd()
+    if hwnd:
+        _bring_window_to_front(hwnd)
         return None
-    return handle
+    return kernel32.CreateMutexW(None, False, MUTEX_NAME)
+
+
+def _release_mutex(mutex: Any) -> None:
+    if sys.platform == "win32" and isinstance(mutex, int) and mutex:
+        try:
+            ctypes.windll.kernel32.CloseHandle(mutex)
+        except Exception:
+            pass
 
 
 def _find_chromium_app_browser() -> str | None:
@@ -129,25 +189,41 @@ def main() -> None:
             server_thread = threading.Thread(target=owned_server.run, daemon=True)
             server_thread.start()
 
-            deadline = time.time() + 12.0
+            deadline = time.time() + 15.0
             while time.time() < deadline:
                 if _server_alive():
                     break
                 time.sleep(0.1)
 
-        # Prefer native Windows Edge WebView2 via pywebview (strictly 1 clean desktop window, zero browser tabs)
         try:
             import webview  # type: ignore
 
             WEBVIEW_CACHE.mkdir(parents=True, exist_ok=True)
-            webview.create_window(
+            win = webview.create_window(
                 WINDOW_TITLE,
                 URL,
                 width=1480,
                 height=940,
                 min_size=(1100, 720),
                 background_color="#0f172a",
+                text_select=True,
+                focus=True,
             )
+
+            def _on_shown() -> None:
+                # Guarantee first-click foreground activation above Explorer
+                for _ in range(10):
+                    hwnd = _find_opticbench_hwnd()
+                    if hwnd:
+                        _bring_window_to_front(hwnd)
+                        break
+                    time.sleep(0.08)
+
+            try:
+                win.events.shown += _on_shown
+            except Exception:
+                threading.Thread(target=lambda: (time.sleep(0.6), _on_shown()), daemon=True).start()
+
             webview.start(
                 gui="edgechromium",
                 private_mode=False,
@@ -176,19 +252,19 @@ def main() -> None:
                 if server_thread is not None:
                     server_thread.join()
     finally:
+        # Release mutex IMMEDIATELY once window is closed so reopening never needs a 2nd click
+        _release_mutex(mutex)
+        mutex = None
         if owned_server is not None:
             owned_server.should_exit = True
             if server_thread is not None:
-                server_thread.join(timeout=3.0)
-        if sys.platform == "win32" and isinstance(mutex, int) and mutex:
-            try:
-                ctypes.windll.kernel32.CloseHandle(mutex)
-            except Exception:
-                pass
+                server_thread.join(timeout=2.5)
         try:
             log_fp.close()
         except Exception:
             pass
+        # Prevent any lingering daemon thread (e.g. lb.exe warmup) from keeping a zombie pythonw alive
+        os._exit(0)
 
 
 if __name__ == "__main__":
