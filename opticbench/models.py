@@ -319,6 +319,14 @@ class AiTestRequest(BaseModel):
     reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
 
 
+class AiConfigSaveRequest(BaseModel):
+    api_base: str = ""
+    api_key: str | None = None
+    keep_existing_key: bool = True
+    model: str = ""
+    reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
+
+
 class ZemaxConnectRequest(BaseModel):
     mode: Literal["standalone", "extension"] = "standalone"
 

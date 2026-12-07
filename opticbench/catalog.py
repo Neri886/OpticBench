@@ -399,6 +399,8 @@ class CatalogDB:
             results.append(self.ingest_zmf(dest))
         elif lower.endswith(".zip"):
             vendor_fallback = Path(safe_name).stem.upper()
+            total_unpacked = 0
+            max_total_unpacked = 64 * 1024 * 1024
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
                 for info in zf.infolist():
                     if info.is_dir():
@@ -407,12 +409,28 @@ class CatalogDB:
                     if not inner_name or inner_name.startswith("."):
                         continue
                     in_low = inner_name.lower()
+                    if not in_low.endswith((".zmf", ".zmx")):
+                        continue
+                    per_limit = 32 * 1024 * 1024 if in_low.endswith(".zmf") else 4 * 1024 * 1024
+                    rem_limit = min(per_limit, max_total_unpacked - total_unpacked)
+                    if rem_limit <= 0 or info.file_size > rem_limit:
+                        raise ValueError(f"压缩包成员 {inner_name} 解压体积超过安全上限，已中止导入。")
+                    buf = bytearray()
+                    with zf.open(info, "r") as fp:
+                        while True:
+                            chunk = fp.read(65536)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            if len(buf) > rem_limit:
+                                raise ValueError(f"压缩包成员 {inner_name} 实际解压字节超限（疑似压缩炸弹），已中止。")
+                    data = bytes(buf)
+                    total_unpacked += len(data)
                     if in_low.endswith(".zmf"):
                         dest = staging_dir / inner_name
-                        dest.write_bytes(zf.read(info))
+                        dest.write_bytes(data)
                         results.append(self.ingest_zmf(dest))
                     elif in_low.endswith(".zmx"):
-                        data = zf.read(info)
                         item = self.ingest_zmx_bytes(inner_name, data, vendor=vendor_fallback)
                         results.append({
                             "file": inner_name,

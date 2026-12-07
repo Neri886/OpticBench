@@ -1,5 +1,29 @@
 // OpticBench Interactive Web UI
 
+// Automatically attach per-process local session token (from injected <meta>) to all /api/* requests
+(function installOpticBenchFetchAuth() {
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    try {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      if (url.startsWith("/api/") || url.startsWith(window.location.origin + "/api/")) {
+        const meta = document.querySelector('meta[name="ob-session-token"]');
+        const token = meta ? meta.getAttribute("content") : "";
+        if (token) {
+          const nextInit = Object.assign({}, init || {});
+          const headers = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined));
+          if (!headers.has("X-OpticBench-Token")) {
+            headers.set("X-OpticBench-Token", token);
+          }
+          nextInit.headers = headers;
+          return origFetch(input, nextInit);
+        }
+      }
+    } catch (e) {}
+    return origFetch(input, init);
+  };
+})();
+
 // Register built-in Chinese locale for Plotly toolbar (zero external CDN dependency)
 const PLOTLY_ZH_CN = {
   moduleType: "locale",
@@ -623,7 +647,7 @@ function renderBench() {
     card.className = "min-w-[235px] max-w-[255px] card-sub p-3 flex flex-col gap-2 shrink-0";
     card.innerHTML = `
       <div class="flex items-start justify-between gap-1">
-        <div class="text-xs font-semibold text-slate-100 leading-snug line-clamp-2" title="${el.name}">${idx + 1}. ${el.name}</div>
+        <div class="text-xs font-semibold text-slate-100 leading-snug line-clamp-2" title="${escapeHtml(el.name)}">${idx + 1}. ${escapeHtml(el.name)}</div>
         <button onclick="removeElement(${idx})" class="text-slate-500 hover:text-red-400 text-xs shrink-0" title="删除">✕</button>
       </div>
       <div class="flex flex-wrap items-center gap-1">
@@ -882,11 +906,11 @@ async function searchCatalog() {
     row.innerHTML = `
       <div class="min-w-0">
         <div class="font-semibold text-slate-100 truncate">
-          <span class="text-sky-300">${item.vendor}</span> ${item.part_no}
-          <span class="text-slate-400 font-normal">(${item.category_label})</span>
+          <span class="text-sky-300">${escapeHtml(item.vendor)}</span> ${escapeHtml(item.part_no)}
+          <span class="text-slate-400 font-normal">(${escapeHtml(item.category_label)})</span>
         </div>
         <div class="text-[11px] text-slate-400 truncate">
-          f=${item.efl_mm ?? "?"} mm | BFL=${item.bfl_mm ?? "?"} mm (λ=${item.ref_wavelength_um}µm) | Ø${item.diameter_mm ?? "?"} mm | 玻璃: ${item.primary_glass || "-"}
+          f=${escapeHtml(item.efl_mm ?? "?")} mm | BFL=${escapeHtml(item.bfl_mm ?? "?")} mm (λ=${escapeHtml(item.ref_wavelength_um)}µm) | Ø${escapeHtml(item.diameter_mm ?? "?")} mm | 玻璃: ${escapeHtml(item.primary_glass || "-")}
         </div>
       </div>
       <button class="btn btn-emerald py-1 px-2.5 text-xs shrink-0">＋ 加入</button>
@@ -898,12 +922,16 @@ async function searchCatalog() {
 
 function refreshVendorOptions(cat) {
   if (!cat) return;
-  document.getElementById("catalogCountText").textContent = `现货库 ${(cat.supported || 0).toLocaleString()} 件`;
+  const sup = cat.supported || 0;
+  const cntEl = document.getElementById("catalogCountText");
+  if (cntEl) {
+    cntEl.textContent = sup <= 10 ? `内置基础库 ${sup} 件（点「添加元件」导入厂商库）` : `现货库 ${sup.toLocaleString()} 件`;
+  }
   const vSel = document.getElementById("catVendor");
   if (!vSel || !Array.isArray(cat.vendors)) return;
   const prev = vSel.value || "all";
   vSel.innerHTML = `<option value="all">全部厂商 (${cat.vendors.length})</option>` + cat.vendors.map(v =>
-    `<option value="${v.vendor}">${v.vendor} (${v.supported})</option>`
+    `<option value="${escapeHtml(v.vendor)}">${escapeHtml(v.vendor)} (${v.supported})</option>`
   ).join("");
   if (Array.from(vSel.options).some(o => o.value === prev)) vSel.value = prev;
 }
@@ -1054,11 +1082,11 @@ async function uploadZmx() {
 
   if (sys && sys.element_count >= 1) {
     const src = sys.spec.source;
-    header.textContent = `识别到 ${sys.element_count} 个独立光学元件 · 光源 EPD=${src.aperture_value}mm, 波长 [${src.wavelengths_um.join(", ")}] µm`;
+    header.textContent = `识别到 ${sys.element_count} 个独立光学元件 · 光源 ${src.aperture_type}=${src.aperture_value}, 波长 [${src.wavelengths_um.join(", ")}] µm`;
     list.innerHTML = sys.summary.map((e, i) => `
       <div class="flex items-center justify-between bg-slate-900/70 px-2 py-1 rounded">
-        <span><b class="text-sky-300">${i + 1}.</b> ${e.name} ${e.is_stop ? '<span class="badge bg-amber-900/70 text-amber-200 ml-1">光阑</span>' : ""}</span>
-        <span class="text-slate-400">前距 ${e.spacing_before_mm} mm · ${e.surfaces}面</span>
+        <span><b class="text-sky-300">${i + 1}.</b> ${escapeHtml(e.name)} ${e.is_stop ? '<span class="badge bg-amber-900/70 text-amber-200 ml-1">光阑</span>' : ""}</span>
+        <span class="text-slate-400">前距 ${escapeHtml(e.spacing_before_mm)} mm · ${escapeHtml(e.surfaces)}面</span>
       </div>
     `).join("");
     if (sys.detected_chamber_note) {
@@ -1071,8 +1099,8 @@ async function uploadZmx() {
   } else {
     header.textContent = `识别为单个元件：${item.part_no} (f=${item.efl_mm ?? "?"}mm, Ø${item.diameter_mm ?? "?"}mm)`;
     list.innerHTML = item.supported
-      ? `<div class="text-slate-400">表面数：${item.surfaces.length}，玻璃：${item.primary_glass || "-"}</div>`
-      : `<div class="text-red-300">包含暂不支持的面型/指令：${item.unsupported_reason}</div>`;
+      ? `<div class="text-slate-400">表面数：${escapeHtml(item.surfaces.length)}，玻璃：${escapeHtml(item.primary_glass || "-")}</div>`
+      : `<div class="text-red-300">包含暂不支持的面型/指令：${escapeHtml(item.unsupported_reason)}</div>`;
     chNote.classList.add("hidden");
     btnSys.classList.add("hidden");
   }
@@ -1111,7 +1139,7 @@ function showWarnings(list) {
   const box = document.getElementById("warningsBox");
   if (!list || !list.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
   box.classList.remove("hidden");
-  box.innerHTML = list.map(w => `<div>⚠ ${w}</div>`).join("");
+  box.innerHTML = list.map(w => `<div>⚠ ${escapeHtml(w)}</div>`).join("");
 }
 
 function fmtNum(v, digits = 3) {
@@ -1922,7 +1950,7 @@ function refreshAllSweepAxes() {
     opts.push(["chamber", "成像环境 (皿/溶液)"]);
     opts.push(["source", "光源参数"]);
     opts.push(["image_plane", "像面位置"]);
-    tSel.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+    tSel.innerHTML = opts.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
     if (prev && opts.some(([v]) => v === prev)) tSel.value = prev;
     refreshSweepAxisOptions(n);
   });
@@ -2299,20 +2327,56 @@ function clearAiChatHistory() {
   }
 }
 
-function loadAiConfig() {
-  const base = localStorage.getItem("ob_ai_base") || "";
-  const key = localStorage.getItem("ob_ai_key") || "";
-  const model = localStorage.getItem("ob_ai_model") || "";
-  const effort = localStorage.getItem("ob_ai_reasoning_effort") || "auto";
+let _aiStoredConfig = { api_base: "", model: "", has_api_key: false, key_masked: "" };
+
+async function loadAiConfig() {
   const autoApply = localStorage.getItem("ob_ai_auto_apply");
+  const autoCb = document.getElementById("aiAutoApplyBuild");
+  if (autoCb) autoCb.checked = autoApply === null ? true : autoApply === "1";
+
+  // Migrate any legacy plaintext key out of localStorage into OS-protected Windows DPAPI store
+  const legacyBase = localStorage.getItem("ob_ai_base") || "";
+  const legacyKey = localStorage.getItem("ob_ai_key") || "";
+  const legacyModel = localStorage.getItem("ob_ai_model") || "";
+  const legacyEffort = localStorage.getItem("ob_ai_reasoning_effort") || "auto";
+  if (legacyKey || legacyBase || legacyModel) {
+    try {
+      await fetch("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_base: legacyBase,
+          api_key: legacyKey || null,
+          keep_existing_key: !legacyKey,
+          model: legacyModel,
+          reasoning_effort: legacyEffort,
+        }),
+      });
+    } catch (e) {}
+    localStorage.removeItem("ob_ai_key");
+    localStorage.removeItem("ob_ai_base");
+    localStorage.removeItem("ob_ai_model");
+  }
+
+  try {
+    const r = await fetch("/api/ai/config");
+    if (r.ok) {
+      _aiStoredConfig = await r.json();
+    }
+  } catch (e) {}
+
+  const base = _aiStoredConfig.api_base || "";
+  const model = _aiStoredConfig.model || "";
+  const effort = _aiStoredConfig.reasoning_effort || legacyEffort || "auto";
   document.getElementById("aiApiBase").value = base;
-  document.getElementById("aiApiKey").value = key;
+  document.getElementById("aiApiKey").value = "";
+  document.getElementById("aiApiKey").placeholder = _aiStoredConfig.has_api_key
+    ? `已通过本机加密存储 (${_aiStoredConfig.key_masked})，留空则沿用`
+    : "API Key (sk-...，本地 Ollama 可留空)";
   document.getElementById("aiModel").value = model;
   const effSel = document.getElementById("aiReasoningEffort");
   if (effSel) effSel.value = effort;
-  const autoCb = document.getElementById("aiAutoApplyBuild");
-  if (autoCb) autoCb.checked = autoApply === null ? true : autoApply === "1";
-  if (base && (key || base.includes("127.0.0.1") || base.includes("localhost"))) {
+  if (base && (_aiStoredConfig.has_api_key || base.includes("127.0.0.1") || base.includes("localhost"))) {
     updateAiConnBadge(true, model || "已配置");
   } else {
     updateAiConnBadge(null, "离线规则");
@@ -2424,12 +2488,28 @@ async function testAiConfig(saveOnSuccess = false) {
       updateAiConnBadge(false, "连接异常");
       return false;
     }
-    setAiConfigStatus("ok", `✓ ${d.message || "连接成功"}${saveOnSuccess ? "（配置已保存）" : ""}`);
+    setAiConfigStatus("ok", `✓ ${d.message || "连接成功"}${saveOnSuccess ? "（已通过本机 DPAPI 加密保存）" : ""}`);
     updateAiConnBadge(true, d.model || model || "API 已连");
     if (saveOnSuccess) {
-      localStorage.setItem("ob_ai_base", base);
-      localStorage.setItem("ob_ai_key", key);
-      localStorage.setItem("ob_ai_model", model);
+      const sr = await fetch("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_base: base,
+          api_key: key || null,
+          keep_existing_key: !key,
+          model,
+          reasoning_effort: getAiReasoningEffort(),
+        }),
+      });
+      if (sr.ok) {
+        _aiStoredConfig = await sr.json();
+        document.getElementById("aiApiKey").value = "";
+        document.getElementById("aiApiKey").placeholder = _aiStoredConfig.has_api_key
+          ? `已通过本机加密存储 (${_aiStoredConfig.key_masked})，留空则沿用`
+          : "API Key (sk-...，本地 Ollama 可留空)";
+      }
+      localStorage.removeItem("ob_ai_key");
     }
     return true;
   } catch (e) {
@@ -2446,14 +2526,19 @@ async function saveAiConfig() {
   await testAiConfig(true);
 }
 
-function clearAiConfig() {
+async function clearAiConfig() {
   localStorage.removeItem("ob_ai_base");
   localStorage.removeItem("ob_ai_key");
   localStorage.removeItem("ob_ai_model");
+  try {
+    await fetch("/api/ai/config", { method: "DELETE" });
+  } catch (e) {}
+  _aiStoredConfig = { api_base: "", model: "", has_api_key: false, key_masked: "" };
   document.getElementById("aiApiBase").value = "";
   document.getElementById("aiApiKey").value = "";
+  document.getElementById("aiApiKey").placeholder = "API Key (sk-...，本地 Ollama 可留空)";
   document.getElementById("aiModel").value = "";
-  setAiConfigStatus("info", "已清空 API 配置，当前使用内置离线光学规则助手。");
+  setAiConfigStatus("info", "已清空本机加密 API 配置，当前使用内置离线光学规则助手。");
   updateAiConnBadge(null, "离线规则");
 }
 
@@ -2643,9 +2728,9 @@ async function sendAiChat() {
       body: JSON.stringify({
         message: msg,
         spec: state.spec,
-        api_base: localStorage.getItem("ob_ai_base") || null,
-        api_key: localStorage.getItem("ob_ai_key") || null,
-        model: localStorage.getItem("ob_ai_model") || null,
+        api_base: document.getElementById("aiApiBase")?.value.trim() || _aiStoredConfig.api_base || null,
+        api_key: document.getElementById("aiApiKey")?.value.trim() || null,
+        model: document.getElementById("aiModel")?.value.trim() || _aiStoredConfig.model || null,
         reasoning_effort: getAiReasoningEffort(),
         allow_auto_apply: autoApply,
         session_id: window._aiSessionId || null,

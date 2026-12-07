@@ -816,15 +816,17 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
                 cat_list.append(cu)
     lines.append("GCAT " + " ".join(cat_list))
 
-    # Fields
+    # Fields & system flags (FTYP: type, telecentric, n_fields, n_waves, norm, -, afocal)
     ftyp_map = {"angle": 0, "object_height": 1, "paraxial_image_height": 2}
     ftyp = ftyp_map.get(src.field_type, 0)
+    tele_flag = 1 if src.telecentric else 0
+    afoc_flag = 1 if src.afocal_image else 0
     n_fields = len(src.fields)
     n_waves = len(src.wavelengths_um)
-    lines.append(f"FTYP {ftyp} 0 {n_fields} {n_waves} 0 0 0")
+    lines.append(f"FTYP {ftyp} {tele_flag} {n_fields} {n_waves} 0 0 {afoc_flag}")
     lines.append("XFLN " + " ".join(f"{f.x:.8g}" for f in src.fields))
     lines.append("YFLN " + " ".join(f"{f.y:.8g}" for f in src.fields))
-    lines.append("FWGT " + " ".join(f"{f.weight:.8g}" for f in src.fields))
+    lines.append("FWGN " + " ".join(f"{f.weight:.8g}" for f in src.fields))
 
     # Wavelengths
     lines.append(f"PWAV {src.primary_index + 1}")

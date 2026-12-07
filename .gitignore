@@ -23,6 +23,7 @@ data/*.jsonl
 data/sessions/
 data/web_downloads/
 data/harness_state.json
+data/ai_credentials.dpapi.json
 data/imported_packs/*.json
 data/imported_packs/*.py
 

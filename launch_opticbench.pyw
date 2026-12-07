@@ -1,17 +1,17 @@
 """OpticBench Native Desktop App Launcher (WebView2, zero console, single-instance).
 
 Fixes & guarantees:
-- Single click / single double-click reliably brings the window straight to foreground
-  (even when launched hidden via OpticBench.vbs).
-- Releases single-instance mutex IMMEDIATELY when the window closes, and cleanly handles
-  rapid reopen right after closing (no silent exit on first double-click).
-- Bypasses Windows system HTTP proxy (e.g. Clash/V2Ray) when polling 127.0.0.1:8765.
-- Uses native Edge WebView2 (`pywebview`) with `text_select=True` -> strictly ONE clean desktop window.
+- Verifies `/api/health` JSON identity (`app == "OpticBench"`) before reusing any running port.
+- Automatically chooses a free loopback port (8766-8799) if 8765 is occupied by another service.
+- Aborts with a clear Windows error dialog if backend fails to start (never opens a blank/wrong WebView).
+- Single double-click reliably raises window straight to foreground; releases mutex immediately on close.
+- Bypasses Windows system HTTP proxy (e.g. Clash/V2Ray) when polling 127.0.0.1.
 """
 
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import socket
@@ -31,8 +31,7 @@ LOG_FILE = DATA_DIR / "opticbench_desktop.log"
 WEBVIEW_CACHE = DATA_DIR / "webview2_cache"
 PROFILE_DIR = DATA_DIR / "desktop_profile"
 HOST = "127.0.0.1"
-PORT = 8765
-URL = f"http://{HOST}:{PORT}"
+DEFAULT_PORT = int(os.environ.get("OPTICBENCH_PORT", "8765"))
 WINDOW_TITLE = "OpticBench — 实验室可视化光路搭台与自动化仿真"
 MUTEX_NAME = "Global\\OpticBenchDesktopAppSingleInstanceMutex"
 
@@ -43,26 +42,56 @@ os.chdir(ROOT)
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _port_open() -> bool:
+def _port_open(port: int) -> bool:
     try:
-        with socket.create_connection((HOST, PORT), timeout=0.25):
+        with socket.create_connection((HOST, port), timeout=0.25):
             return True
     except OSError:
         return False
 
 
-def _server_alive() -> bool:
-    if not _port_open():
-        return False
+def _probe_opticbench_health(port: int) -> dict[str, Any] | None:
+    """Return health JSON ONLY if 127.0.0.1:port responds as genuine OpticBench."""
+    if not _port_open(port):
+        return None
     try:
-        with _NO_PROXY_OPENER.open(f"{URL}/api/health", timeout=0.8) as r:
-            return r.status == 200
+        with _NO_PROXY_OPENER.open(f"http://{HOST}:{port}/api/health", timeout=0.9) as r:
+            if r.status != 200:
+                return None
+            data = json.loads(r.read(16384).decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and data.get("ok") is True and data.get("app") == "OpticBench":
+                return data
+            return None
     except Exception:
-        return False
+        return None
+
+
+def _pick_free_port(preferred: int) -> int:
+    for p in [preferred] + list(range(8766, 8800)):
+        if not _port_open(p):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind((HOST, p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("未找到可用的本地回环端口（8765-8799 均被占用）。")
+
+
+def _show_error_dialog(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        try:
+            MB_OK = 0x0
+            MB_ICONERROR = 0x10
+            ctypes.windll.user32.MessageBoxW(0, message, title, MB_OK | MB_ICONERROR)
+            return
+        except Exception:
+            pass
+    print(f"[{title}] {message}", file=sys.stderr, flush=True)
 
 
 def _bring_window_to_front(hwnd: int) -> None:
-    """Reliably raise a Windows HWND above Explorer even when spawned from WScript hidden mode."""
+    """Reliably raise a Windows HWND above Explorer even when spawned from WScript."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -79,7 +108,6 @@ def _bring_window_to_front(hwnd: int) -> None:
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
             user32.ShowWindow(hwnd, SW_SHOW)
-        # Brief TOPMOST -> NOTOPMOST pulse reliably bypasses Windows foreground-lock restriction
         user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
         user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
         user32.SetForegroundWindow(hwnd)
@@ -98,24 +126,16 @@ def _find_opticbench_hwnd() -> int:
 
 
 def _acquire_single_instance_mutex():
-    """Return mutex handle if primary instance.
-
-    If another instance already holds the mutex:
-    - Wait briefly for its window to appear and force-raise it to front -> return None.
-    - If NO window appears (previous instance is still shutting down or hung), wait up to 4s
-      for the mutex to clear so a rapid restart never requires double-clicking twice!
-    """
     if sys.platform != "win32":
         return True
     kernel32 = ctypes.windll.kernel32
     ERROR_ALREADY_EXISTS = 183
 
-    for attempt in range(20):
+    for _ in range(20):
         handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         if kernel32.GetLastError() != ERROR_ALREADY_EXISTS:
             return handle
 
-        # Another process currently holds the mutex — check if it has a real visible window
         hwnd = _find_opticbench_hwnd()
         if hwnd:
             _bring_window_to_front(hwnd)
@@ -123,12 +143,10 @@ def _acquire_single_instance_mutex():
                 kernel32.CloseHandle(handle)
             return None
 
-        # No window yet: either another instance is mid-startup OR an old instance is mid-shutdown.
         if handle:
             kernel32.CloseHandle(handle)
         time.sleep(0.2)
 
-    # Fallback after 4s: if a window appeared during wait, raise it; otherwise launch anyway.
     hwnd = _find_opticbench_hwnd()
     if hwnd:
         _bring_window_to_front(hwnd)
@@ -173,14 +191,19 @@ def main() -> None:
     server_thread = None
 
     try:
-        if not _server_alive():
+        # 1. Reuse DEFAULT_PORT ONLY if a genuine OpticBench instance is already serving it
+        active_port = DEFAULT_PORT
+        existing_health = _probe_opticbench_health(DEFAULT_PORT)
+        if existing_health is None:
+            # Port is either free OR occupied by a different non-OpticBench service -> pick safe free port
+            active_port = _pick_free_port(DEFAULT_PORT)
             import uvicorn
-            from opticbench.server import app
+            from opticbench.server import APP_INSTANCE_ID, app
 
             config = uvicorn.Config(
                 app,
                 host=HOST,
-                port=PORT,
+                port=active_port,
                 log_level="warning",
                 access_log=False,
             )
@@ -189,19 +212,32 @@ def main() -> None:
             server_thread = threading.Thread(target=owned_server.run, daemon=True)
             server_thread.start()
 
+            ready = False
             deadline = time.time() + 15.0
             while time.time() < deadline:
-                if _server_alive():
+                h = _probe_opticbench_health(active_port)
+                if h is not None and h.get("instance_id") == APP_INSTANCE_ID:
+                    ready = True
+                    break
+                if not server_thread.is_alive():
                     break
                 time.sleep(0.1)
 
+            if not ready:
+                _show_error_dialog(
+                    "OpticBench 启动失败",
+                    f"本地后端服务未能在端口 {active_port} 就绪，已取消打开窗口。\n请查看日志：{LOG_FILE}",
+                )
+                return
+
+        target_url = f"http://{HOST}:{active_port}"
         try:
             import webview  # type: ignore
 
             WEBVIEW_CACHE.mkdir(parents=True, exist_ok=True)
             win = webview.create_window(
                 WINDOW_TITLE,
-                URL,
+                target_url,
                 width=1480,
                 height=940,
                 min_size=(1100, 720),
@@ -211,7 +247,6 @@ def main() -> None:
             )
 
             def _on_shown() -> None:
-                # Guarantee first-click foreground activation above Explorer
                 for _ in range(10):
                     hwnd = _find_opticbench_hwnd()
                     if hwnd:
@@ -236,7 +271,7 @@ def main() -> None:
                 PROFILE_DIR.mkdir(parents=True, exist_ok=True)
                 cmd = [
                     browser,
-                    f"--app={URL}",
+                    f"--app={target_url}",
                     f"--user-data-dir={PROFILE_DIR}",
                     "--window-size=1480,940",
                     "--no-first-run",
@@ -248,11 +283,12 @@ def main() -> None:
                 proc = subprocess.Popen(cmd)
                 proc.wait()
             else:
-                webbrowser.open(URL)
+                webbrowser.open(target_url)
                 if server_thread is not None:
                     server_thread.join()
+    except Exception as exc:
+        _show_error_dialog("OpticBench 启动异常", f"桌面启动器遇到未预期错误：{exc}\n日志：{LOG_FILE}")
     finally:
-        # Release mutex IMMEDIATELY once window is closed so reopening never needs a 2nd click
         _release_mutex(mutex)
         mutex = None
         if owned_server is not None:
@@ -263,7 +299,6 @@ def main() -> None:
             log_fp.close()
         except Exception:
             pass
-        # Prevent any lingering daemon thread (e.g. lb.exe warmup) from keeping a zombie pythonw alive
         os._exit(0)
 
 

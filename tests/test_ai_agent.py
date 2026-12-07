@@ -1,30 +1,50 @@
-"""End-to-end verification for the 12-tool Optical AI Agent loop, hot-loaded packs, and live Zemax tool calls."""
+"""End-to-end verification for the OpticBench Harness AI Agent (20 tools), hot-loaded packs, and live Zemax tools."""
 
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from fastapi.testclient import TestClient
 
-from opticbench.ai_assistant import run_ai_chat
-from opticbench.ai_tools import AgentRunContext, AgentServices, execute_optical_tool, get_openai_tool_schemas
+from opticbench.ai_tools import AgentRunContext, AgentServices, execute_optical_tool
 from opticbench.metrics import MetricRegistry
 from opticbench.models import AiChatRequest, BenchSpec
-from opticbench.server import agent_services, app, zemax_service
+from opticbench.server import SESSION_TOKEN, agent_services, app, harness, zemax_service
 
 
 def main() -> None:
-    # 1. API & schema check
+    headers = {"X-OpticBench-Token": SESSION_TOKEN}
     client = TestClient(app)
+
+    # 1. Active Harness API & OpenAI tool schema check (core + web + skill + example plugin)
     r_tools = client.get("/api/ai/tools")
     assert r_tools.status_code == 200
     tools = r_tools.json()["tools"]
-    schemas = get_openai_tool_schemas()
-    assert len(tools) == 12 and len(schemas) == 12
-    print("[PASS] 12 optical AI tools registered in /api/ai/tools and OpenAI schemas")
+    schemas = harness.kernel.get_openai_tool_schemas()
+    assert len(tools) >= 19 and len(tools) == len(schemas)
+    tool_names = {t["name"] for t in tools}
+    for req_tool in (
+        "search_catalog",
+        "build_or_modify_bench",
+        "run_parameter_sweep",
+        "create_and_load_metric_pack",
+        "zemax_core_analysis",
+        "zemax_run_pop",
+        "web_search_optics",
+        "download_and_import_lens",
+        "read_skill",
+        "optical_formula_calc",
+    ):
+        assert req_tool in tool_names, f"Missing expected Harness tool: {req_tool}"
+    print(f"[PASS] {len(tools)} Harness optical AI tools registered in /api/ai/tools and OpenAI schemas")
 
     # 2. Isolated registry for safe pack creation test
     tmp_reg = MetricRegistry(data_dir=Path(tempfile.mkdtemp(prefix="ob_ai_pack_")))
@@ -67,11 +87,10 @@ def main() -> None:
         ctx,
     )
     assert v3["ok"] and ctx.spec.elements[0].flipped is True
-    # Flip back for clean Zemax comparison
     execute_optical_tool("build_or_modify_bench", {"mode": "modify", "element_updates": [{"index": 0, "flipped": False}]}, ctx)
     print("[PASS] search_catalog + build_or_modify_bench (replace & modify)")
 
-    # 3. Create & hot-load a brand-new specialized metric pack via AI tool
+    # 3. Create & hot-load a specialized metric pack
     v4 = execute_optical_tool(
         "create_and_load_metric_pack",
         {
@@ -92,76 +111,70 @@ def main() -> None:
         ctx,
     )
     assert v4["ok"] and v4["loaded_into_registry"] is True
-    pack_ids = [p.id for p in tmp_reg.list_packs()]
-    assert "ai_test_focus_pack" in pack_ids
+    assert "ai_test_focus_pack" in [p.id for p in tmp_reg.list_packs()]
     assert "metric_packs_updated" in ctx.ui_sync
-    print(f"[PASS] create_and_load_metric_pack hot-loaded: {pack_ids}")
+    print("[PASS] create_and_load_metric_pack hot-loaded")
 
-    # 4. Simulated 2-turn OpenAI tool-calling loop
+    # 4. Simulated 2-turn OpenAI function-calling loop through LIVE /api/ai/chat (Harness route)
     fake_responses = [
-        (
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "tc_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "search_catalog",
-                                        "arguments": json.dumps({"category": "axicon", "query": "OB-AX-ACHRO3-127"}),
-                                    },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_catalog",
+                                    "arguments": json.dumps({"category": "axicon", "query": "OB-AX-ACHRO3-127"}),
                                 },
-                                {
-                                    "id": "tc_2",
-                                    "type": "function",
-                                    "function": {"name": "export_current_zmx", "arguments": "{}"},
-                                },
-                            ],
-                        }
+                            },
+                            {
+                                "id": "tc_2",
+                                "type": "function",
+                                "function": {"name": "export_current_zmx", "arguments": "{}"},
+                            },
+                        ],
                     }
-                ]
-            },
-            "medium",
-            None,
-            True,
-        ),
-        (
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "### 执行结果\n已检索到 3 片消色差胶合轴锥镜并完成标准 `.zmx` 处方导出。",
-                        }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "### 执行结果\n已检索到 3 片消色差胶合轴锥镜并完成标准 `.zmx` 处方导出。",
                     }
-                ]
-            },
-            "medium",
-            None,
-            True,
-        ),
+                }
+            ]
+        },
     ]
     it = iter(fake_responses)
-    with patch("opticbench.ai_assistant._post_chat_with_fallback", side_effect=lambda *a, **kw: next(it)):
-        out = run_ai_chat(
-            AiChatRequest(
+    with patch.object(harness.model_adapter, "chat_completion", side_effect=lambda **kw: next(it)):
+        resp = client.post(
+            "/api/ai/chat",
+            headers=headers,
+            json=AiChatRequest(
                 message="帮我查一下 3 片消色差轴锥镜并导出当前光路的 zmx",
                 spec=ctx.spec,
                 api_base="https://api.deepseek.com/v1",
                 api_key="sk-test-mock",
                 model="deepseek-chat",
                 reasoning_effort="medium",
+                session_id="test-ai-agent-mock",
                 history=[{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好！"}],
-            ),
-            iso_services,
+            ).model_dump(mode="json"),
         )
-    assert out["mode"] == "llm_agent" and len(out["tool_trace"]) == 2
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    assert out["mode"] == "llm_harness" and len(out["tool_trace"]) == 2
     assert all(t["ok"] for t in out["tool_trace"])
-    print("[PASS] Multi-turn OpenAI function-calling loop:", [(t["label"], t["brief"]) for t in out["tool_trace"]])
+    client.delete("/api/harness/sessions/test-ai-agent-mock", headers=headers)
+    print("[PASS] Harness /api/ai/chat multi-turn loop:", [(t["label"], t["brief"]) for t in out["tool_trace"]])
 
     # 5. Live Zemax tool calls driven directly by AI tool executor
     try:

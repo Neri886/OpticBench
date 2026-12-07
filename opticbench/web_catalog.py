@@ -47,25 +47,104 @@ def _validate_public_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"仅允许公开的 http/https 链接，收到: {url}")
     host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError("出于安全策略，禁止抓取本机或内网地址。")
+
+    def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        )
+
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            raise ValueError("出于安全策略，禁止抓取私网 IP 地址。")
+        if _is_forbidden_ip(ip):
+            raise ValueError("出于安全策略，禁止抓取私网或保留 IP 地址。")
     except ValueError as exc:
         if "禁止抓取" in str(exc):
             raise
-        # Domain name — check resolved IP best-effort
+        # Domain name — check ALL resolved IPs
         try:
             infos = socket.getaddrinfo(host, None)
-            for info in infos[:3]:
+            for info in infos:
                 ip = ipaddress.ip_address(info[4][0])
-                if ip.is_private or ip.is_loopback or ip.is_link_local:
-                    raise ValueError("出于安全策略，域名解析到内网地址，已拦截。")
+                if _is_forbidden_ip(ip):
+                    raise ValueError("出于安全策略，域名解析到内网/保留地址，已拦截。")
         except OSError:
             pass
     return u
+
+
+def _safe_stream_get(
+    url: str,
+    *,
+    max_bytes: int,
+    timeout_s: float = 20.0,
+    max_redirects: int = 5,
+    client: httpx.Client | None = None,
+) -> tuple[str, str, str, bytes]:
+    """Fetch a public URL with hop-by-hop SSRF redirect validation and strict streaming byte cap."""
+    current = _validate_public_url(url)
+    own_client = client is None
+    cli = client or httpx.Client(timeout=timeout_s, headers=_DEFAULT_HEADERS, follow_redirects=False)
+    try:
+        for _ in range(max_redirects + 1):
+            current = _validate_public_url(current)
+            with cli.stream("GET", current, headers=_DEFAULT_HEADERS, follow_redirects=False) as r:
+                if r.status_code in (301, 302, 303, 307, 308):
+                    loc = r.headers.get("location")
+                    if not loc:
+                        raise ValueError("重定向响应缺少 Location 头。")
+                    current = urljoin(current, loc.strip())
+                    continue
+                r.raise_for_status()
+                cl = r.headers.get("content-length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise ValueError(f"远程文件声明体积超过上限（{max_bytes // (1024 * 1024)} MB），已拒绝下载。")
+                buf = bytearray()
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(f"远程文件流式读取超过上限（{max_bytes // (1024 * 1024)} MB），已中止。")
+                ct = (r.headers.get("content-type") or "").lower()
+                enc = r.encoding or "utf-8"
+                return str(r.url), ct, enc, bytes(buf)
+        raise ValueError(f"重定向次数超过上限（{max_redirects} 跳），已中止。")
+    finally:
+        if own_client:
+            cli.close()
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    *,
+    max_member_bytes: int,
+    max_remaining_total: int,
+) -> bytes:
+    """Stream-extract a ZIP member with per-member and cumulative decompressed byte caps (anti zip-bomb)."""
+    info = zf.getinfo(member_name)
+    limit = min(max_member_bytes, max_remaining_total)
+    if limit <= 0:
+        raise ValueError("ZIP 累计解压字节已达到安全上限。")
+    if info.file_size > limit:
+        raise ValueError(f"ZIP 成员 {Path(member_name).name} 声明解压体积超限，已拒绝。")
+    buf = bytearray()
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise ValueError(f"ZIP 成员 {Path(member_name).name} 实际解压体积超限（疑似压缩炸弹），已中止。")
+    return bytes(buf)
 
 
 def _decode_bing_redirect(href: str) -> str:
@@ -427,16 +506,9 @@ def web_search_optics(
 
 
 def web_fetch_page(url: str, *, max_chars: int = 7000) -> dict[str, Any]:
-    """Fetch a public webpage and return clean text plus any discovered .zmx/.zmf/.zip model links."""
-    safe_url = _validate_public_url(url)
-    with httpx.Client(timeout=20.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
-        r = client.get(safe_url)
-        r.raise_for_status()
-        ct = (r.headers.get("content-type") or "").lower()
-        raw_bytes = r.content[: 2 * 1024 * 1024]
-
-    final_url = str(r.url)
-    if safe_url.lower().endswith((".zmx", ".zmf", ".zip")) or "application/zip" in ct:
+    """Fetch a public webpage with hop-by-hop SSRF validation and strict 2 MB streaming limit."""
+    final_url, ct, enc, raw_bytes = _safe_stream_get(url, max_bytes=2 * 1024 * 1024, timeout_s=20.0)
+    if final_url.lower().endswith((".zmx", ".zmf", ".zip")) or "application/zip" in ct:
         return {
             "ok": True,
             "url": final_url,
@@ -446,7 +518,7 @@ def web_fetch_page(url: str, *, max_chars: int = 7000) -> dict[str, Any]:
             "text_preview": f"该链接为光学模型文件（{len(raw_bytes)} 字节），请直接调用 download_and_import_lens 导入镜头库。",
         }
 
-    text_html = raw_bytes.decode(r.encoding or "utf-8", errors="replace")
+    text_html = raw_bytes.decode(enc, errors="replace")
     model_links = _extract_model_links(text_html, final_url)
     clean_text = _strip_html(text_html)
     return {
@@ -485,15 +557,10 @@ def download_and_import_lens(
     if _depth > 2:
         return {"ok": False, "error": "重定向或网页模型链接追踪层数超限。"}
 
-    safe_url = _validate_public_url(url)
-    with httpx.Client(timeout=25.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
-        r = client.get(safe_url)
-        r.raise_for_status()
-        raw = r.content
-        if len(raw) > 16 * 1024 * 1024:
-            return {"ok": False, "error": "远程文件超过 16 MB 上限，已安全拒绝。"}
-        final_url = str(r.url)
-        ct = (r.headers.get("content-type") or "").lower()
+    try:
+        final_url, ct, enc, raw = _safe_stream_get(url, max_bytes=16 * 1024 * 1024, timeout_s=25.0)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
 
     parsed_path = urlparse(final_url).path
     filename = Path(parsed_path).name or (f"{part_no}.zmx" if part_no else "web_lens.zmx")
@@ -538,8 +605,20 @@ def download_and_import_lens(
             candidates.sort(key=lambda n: (0 if p_low in Path(n).name.lower() else 1, len(n)))
 
         imported_items: list[dict[str, Any]] = []
+        total_extracted = 0
+        max_total_extract = 16 * 1024 * 1024
+        max_member_extract = 4 * 1024 * 1024
         for inner_name in candidates[:8]:
-            inner_bytes = zf.read(inner_name)
+            try:
+                inner_bytes = _read_zip_member_bounded(
+                    zf,
+                    inner_name,
+                    max_member_bytes=max_member_extract,
+                    max_remaining_total=max_total_extract - total_extracted,
+                )
+            except ValueError as z_exc:
+                return {"ok": False, "error": str(z_exc)}
+            total_extracted += len(inner_bytes)
             inner_fname = Path(inner_name).name
             if inner_fname.lower().endswith(".zmx") and _looks_like_zmx_bytes(inner_bytes):
                 item = catalog.ingest_zmx_bytes(inner_fname, inner_bytes, vendor=inferred_vendor)
@@ -594,7 +673,7 @@ def download_and_import_lens(
 
     # Case 4: HTML vendor page → auto-discover .zmx / .zmf / Zemax .zip link inside page!
     if "html" in ct or b"<html" in raw[:1024].lower():
-        text_html = raw.decode(r.encoding or "utf-8", errors="replace")
+        text_html = raw.decode(enc, errors="replace")
         model_links = _extract_model_links(text_html, final_url)
         if model_links:
             # Prefer .zmx > zemax.zip > .zmf

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from .ai_tools import AgentServices
 from .catalog import CATEGORY_LABELS_ZH, CatalogDB, PRIORITY_ZMF_FILES
 from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService
 from .compiler import compile_bench
+from .credentials import AiCredentialStore
 from .engine import LensBenchMcpWorker, SimulationService
 from .errors import ERROR_CATALOG, read_recent_errors, record_error
 from .harness import OpticBenchHarness
@@ -24,6 +28,7 @@ from .metrics import CustomMetricRecipe, MetricContext, get_default_registry
 from .metrics.custom_store import CustomMetricStore
 from .models import (
     AiChatRequest,
+    AiConfigSaveRequest,
     AiTestRequest,
     AnalyzeRequest,
     BenchSpec,
@@ -52,15 +57,67 @@ DATA_DIR = ROOT_DIR / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 WEB_DIR = ROOT_DIR / "web"
 
-app = FastAPI(title="OpticBench — 实验室可视化光路搭台与自动化仿真平台", version="0.1.0")
+APP_INSTANCE_ID = uuid.uuid4().hex[:12]
+SESSION_TOKEN = secrets.token_urlsafe(24)
+
+_LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::\d+)?$", re.IGNORECASE)
+_LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", re.IGNORECASE)
+_SENSITIVE_GET_PREFIXES = ("/api/harness/sessions", "/api/errors/recent", "/api/ai/config")
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str = "上传文件") -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{label}体积超过上限（{max_bytes // (1024 * 1024)} MB），已安全拒绝。",
+            )
+    return bytes(buf)
+
+
+app = FastAPI(title="OpticBench — 实验室可视化光路搭台与自动化仿真平台", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-OpticBench-Token"],
 )
 
+
+@app.middleware("http")
+async def _local_security_middleware(request: Request, call_next):
+    host = (request.headers.get("host") or "").strip()
+    if host and not _LOOPBACK_HOST_RE.match(host):
+        return JSONResponse(status_code=403, content={"detail": "禁止非本机回环 Host 访问。"})
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not _LOOPBACK_ORIGIN_RE.match(origin):
+        return JSONResponse(status_code=403, content={"detail": "禁止跨站 Origin 访问本地 OpticBench 接口。"})
+
+    path = request.url.path
+    method = request.method.upper()
+    if path.startswith("/api/") and method != "OPTIONS":
+        needs_token = method in ("POST", "PUT", "PATCH", "DELETE") or any(
+            path.startswith(pfx) for pfx in _SENSITIVE_GET_PREFIXES
+        )
+        if needs_token:
+            supplied = (request.headers.get("x-opticbench-token") or "").strip()
+            if not supplied or not secrets.compare_digest(supplied, SESSION_TOKEN):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "缺少或无效的本地会话令牌（X-OpticBench-Token），请刷新 OpticBench 页面后重试。"},
+                )
+    return await call_next(request)
+
+
 catalog_db = CatalogDB(DATA_DIR / "catalog.sqlite")
+credential_store = AiCredentialStore(DATA_DIR / "ai_credentials.dpapi.json")
 metric_registry = get_default_registry(DATA_DIR)
 worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
 sim_service = SimulationService(worker=worker, jobs_root=JOBS_DIR, registry=metric_registry)
@@ -107,6 +164,9 @@ def _shutdown() -> None:
 def api_health() -> dict[str, Any]:
     return {
         "ok": True,
+        "app": "OpticBench",
+        "instance_id": APP_INSTANCE_ID,
+        "pid": os.getpid(),
         "engine_ready": worker._proc is not None and worker._proc.poll() is None,
         "zemax_connected": zemax_service._connected,
         "server_info": worker.server_info,
@@ -156,7 +216,7 @@ def api_catalog_search(
 @app.post("/api/catalog/upload-zmx")
 async def api_upload_zmx(file: UploadFile = File(...)) -> dict[str, Any]:
     import hashlib
-    raw = await file.read()
+    raw = await _read_upload_bounded(file, 10 * 1024 * 1024, "ZMX 文件")
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
     fname = file.filename or "custom.zmx"
@@ -191,7 +251,7 @@ def api_import_all_zmf() -> dict[str, Any]:
 
 @app.post("/api/catalog/upload-zmf")
 async def api_upload_catalog_zmf(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = await file.read()
+    raw = await _read_upload_bounded(file, 48 * 1024 * 1024, "ZMF/ZIP 镜头库")
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
     fname = file.filename or "vendor.zmf"
@@ -356,7 +416,7 @@ def api_convert_custom_to_pack(req: ConvertPackRequest) -> dict[str, Any]:
 
 @app.post("/api/metrics/packs/import")
 async def api_import_metric_pack(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = await file.read()
+    raw = await _read_upload_bounded(file, 2 * 1024 * 1024, "专项指标包")
     try:
         data = json.loads(raw.decode("utf-8-sig"))
         known = set(metric_registry.all_metric_specs().keys())
@@ -446,15 +506,49 @@ def api_ai_tools() -> dict[str, Any]:
     return {"tools": harness.kernel.list_tools_meta(), "harness": harness.status()}
 
 
+@app.get("/api/ai/config")
+def api_ai_config_get() -> dict[str, Any]:
+    return credential_store.get_public_config()
+
+
+@app.post("/api/ai/config")
+def api_ai_config_save(req: AiConfigSaveRequest) -> dict[str, Any]:
+    return credential_store.save_config(
+        api_base=req.api_base,
+        model=req.model,
+        api_key=req.api_key,
+        keep_existing_key=req.keep_existing_key,
+        reasoning_effort=req.reasoning_effort,
+    )
+
+
+@app.delete("/api/ai/config")
+def api_ai_config_clear() -> dict[str, Any]:
+    return credential_store.clear()
+
+
 @app.post("/api/ai/test")
 def api_ai_test(req: AiTestRequest) -> dict[str, Any]:
-    return harness.test_connection(req.api_base or "", req.api_key or "", req.model or "", req.reasoning_effort)
+    eff_base, eff_key, eff_model = credential_store.resolve_runtime_credentials(
+        req.api_base, req.api_key, req.model
+    )
+    return harness.test_connection(eff_base, eff_key, eff_model, req.reasoning_effort)
 
 
 @app.post("/api/ai/chat")
 def api_ai_chat(req: AiChatRequest) -> dict[str, Any]:
     try:
-        return harness.run_chat(req)
+        eff_base, eff_key, eff_model = credential_store.resolve_runtime_credentials(
+            req.api_base, req.api_key, req.model
+        )
+        eff_req = req.model_copy(
+            update={
+                "api_base": eff_base or None,
+                "api_key": eff_key or None,
+                "model": eff_model or None,
+            }
+        )
+        return harness.run_chat(eff_req)
     except Exception as exc:
         err = record_error("OB-AI-500", f"{type(exc).__name__}: {exc}", exc=exc)
         raise HTTPException(status_code=400, detail=err["display"])
@@ -775,8 +869,10 @@ def api_zemax_sync_bench(spec: BenchSpec) -> dict[str, Any]:
 @app.post("/api/zemax/load-file")
 async def api_zemax_load_file(file: UploadFile = File(...)) -> dict[str, Any]:
     try:
-        raw = await file.read()
+        raw = await _read_upload_bounded(file, 16 * 1024 * 1024, "Zemax 镜头文件")
         return zemax_service.load_uploaded_file(file.filename or "lens.zmx", raw)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -822,5 +918,11 @@ def api_zemax_cancel_pop(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/")
-def index() -> FileResponse:
-    return FileResponse(str(WEB_DIR / "index.html"))
+def index() -> HTMLResponse:
+    html_text = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    meta_tag = f'<meta name="ob-session-token" content="{SESSION_TOKEN}" />'
+    if "</head>" in html_text:
+        html_text = html_text.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    else:
+        html_text = meta_tag + "\n" + html_text
+    return HTMLResponse(content=html_text, headers={"Cache-Control": "no-store"})
