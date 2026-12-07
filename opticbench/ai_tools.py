@@ -1,0 +1,1092 @@
+"""Unified Optical AI Tool Registry & Executor for OpticBench.
+
+Exposes every major workbench capability (catalog search, bench building & editing,
+LensBench diagnostics, Air-vs-Chamber comparison, chromatic spectral analysis,
+1D/2D parameter sweeps, extensible metric packs creation/loading/evaluation,
+and Zemax OpticStudio ZOS-API core analysis + POP propagation) as standard
+OpenAI function-calling tools with concise LLM views and live UI sync payloads.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .catalog import CatalogDB
+from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService, run_chromatic_analysis
+from .compiler import compile_bench, compile_bench_to_zmx
+from .engine import SimulationService, _extract_scalar_from_analysis
+from .metrics import CustomMetricRecipe, MetricContext, MetricRegistry
+from .metrics.custom_store import CustomMetricStore, validate_recipe_safety
+from .models import (
+    BenchSpec,
+    ChamberSpec,
+    ChamberWallSpec,
+    ChromaticRequest,
+    ElementSpec,
+    FieldPoint,
+    ImagePlaneSpec,
+    PlotOptions,
+    PoseSpec,
+    SourceSpec,
+    SweepAxis,
+    SweepRequest,
+    ZemaxCoreRequest,
+    ZemaxPopRequest,
+)
+from .zemax_service import ZemaxService
+
+
+@dataclass
+class AgentServices:
+    catalog: CatalogDB
+    registry: MetricRegistry
+    sim_service: SimulationService
+    chromatic_service: ChromaticService
+    zemax_service: ZemaxService
+    jobs_root: Path
+
+
+@dataclass
+class AgentRunContext:
+    spec: BenchSpec
+    services: AgentServices
+    allow_auto_apply: bool = True
+    ui_sync: dict[str, Any] = field(default_factory=dict)
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    last_proposal: dict[str, Any] | None = None
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Function-Calling Tool Schemas (12 full-platform capabilities)
+# ---------------------------------------------------------------------------
+TOOL_CATALOG_META: list[dict[str, str]] = [
+    {"name": "search_catalog", "label": "元件库检索", "category": "搭台"},
+    {"name": "build_or_modify_bench", "label": "搭建/修改光路", "category": "搭台"},
+    {"name": "run_lensbench_analyze", "label": "LensBench 系统体检", "category": "仿真"},
+    {"name": "compare_air_vs_chamber", "label": "空气 vs 样品环境对比", "category": "仿真"},
+    {"name": "run_chromatic_analysis", "label": "色差光谱曲线分析", "category": "仿真"},
+    {"name": "run_parameter_sweep", "label": "1D/2D 参数敏感度扫描", "category": "仿真"},
+    {"name": "list_and_evaluate_metrics", "label": "查询/运行评价指标包", "category": "指标包"},
+    {"name": "create_and_load_metric_pack", "label": "创建并热加载专项指标包", "category": "指标包"},
+    {"name": "zemax_connect_and_sync", "label": "连接 Zemax 并同步光路", "category": "Zemax"},
+    {"name": "zemax_core_analysis", "label": "Zemax 原生核心复核", "category": "Zemax"},
+    {"name": "zemax_run_pop", "label": "Zemax POP 物理光学传播", "category": "Zemax"},
+    {"name": "export_current_zmx", "label": "导出标准 .zmx 处方", "category": "导出"},
+]
+
+
+def get_openai_tool_schemas() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_catalog",
+                "description": "从 20,000+ 真实厂商现货库（含 88 支轴锥镜及 7 款实验室单片/消色差胶合轴锥镜）检索光学元件，绝不编造型号。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "型号或关键词，如 AX252-A、OB-AX-ACHRO3-127、AC254-150"},
+                        "category": {
+                            "type": "string",
+                            "enum": ["axicon", "plano_convex", "biconvex", "plano_concave", "biconcave", "achromat", "asphere", "meniscus", "cylindrical", "mirror", "window"],
+                        },
+                        "vendor": {"type": "string", "description": "厂商名，如 THORLABS、EDMUND OPTICS、OPTICBENCH_LAB"},
+                        "target_efl_mm": {"type": "number", "description": "目标有效焦距 (mm)，检索轴锥镜时请勿填此项"},
+                        "target_dia_mm": {"type": "number", "description": "目标直径 (mm)，如 25.4 或 12.7"},
+                        "limit": {"type": "integer", "default": 6},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "build_or_modify_bench",
+                "description": "搭建全新光路、在末尾追加元件、或微调现有光路（修改光源波长/孔径、修改指定元件间距/翻转/偏心倾斜、切换空气/培养皿+溶液/液浸样品室与像面距离）。调用后立即更新工作台光路。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["replace", "append", "modify"],
+                            "description": "replace=新建整套光路；append=在现有元件后追加；modify=只修改现有光路的光源/某些元件参数/样品室",
+                        },
+                        "title": {"type": "string", "description": "光路中文名称"},
+                        "summary": {"type": "string", "description": "一句话中文概括本次搭台或修改"},
+                        "source": {
+                            "type": "object",
+                            "description": "可选更新光源配置",
+                            "properties": {
+                                "wavelengths_um": {"type": "array", "items": {"type": "number"}, "description": "波长列表(微米)，如 [0.405, 0.532, 0.660]"},
+                                "primary_index": {"type": "integer"},
+                                "aperture_type": {"type": "string", "enum": ["EPD", "NA", "FNO", "float"]},
+                                "aperture_value": {"type": "number"},
+                                "object_distance_mm": {},
+                                "fields": {"type": "array", "items": {"type": "object"}},
+                            },
+                        },
+                        "elements": {
+                            "type": "array",
+                            "description": "replace/append 模式下要加入的元件列表（按光路从左到右顺序）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {"type": "string", "enum": ["stock", "axicon", "paraxial_objective", "paraxial_lens", "plate", "mirror"]},
+                                    "role": {"type": "string", "description": "元件中文角色，如 消色差轴锥镜、4f准直镜"},
+                                    "query": {"type": "string"},
+                                    "category": {"type": "string"},
+                                    "vendor": {"type": "string"},
+                                    "target_efl_mm": {"type": "number"},
+                                    "target_dia_mm": {"type": "number"},
+                                    "base_angle_deg": {"type": "number"},
+                                    "thickness_mm": {"type": "number"},
+                                    "diameter_mm": {"type": "number"},
+                                    "material": {"type": "string"},
+                                    "mag": {"type": "number"},
+                                    "na": {"type": "number"},
+                                    "tube_f_mm": {"type": "number"},
+                                    "f_mm": {"type": "number"},
+                                    "spacing_before_mm": {"type": "number"},
+                                    "flipped": {"type": "boolean"},
+                                    "pose": {"type": "object"},
+                                },
+                            },
+                        },
+                        "element_updates": {
+                            "type": "array",
+                            "description": "modify 模式下按索引(0-based)或 element_id 修改现有元件的间距、翻转或偏心倾斜",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "index": {"type": "integer"},
+                                    "element_id": {"type": "string"},
+                                    "spacing_before_mm": {"type": "number"},
+                                    "flipped": {"type": "boolean"},
+                                    "pose": {"type": "object"},
+                                },
+                            },
+                        },
+                        "image_plane": {
+                            "type": "object",
+                            "description": "可选更新像面距离、自动追焦与样品室(air/dish_liquid/immersion)",
+                            "properties": {
+                                "distance_mm": {"type": "number"},
+                                "auto_focus": {"type": "boolean"},
+                                "chamber": {"type": "object"},
+                            },
+                        },
+                    },
+                    "required": ["mode"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_lensbench_analyze",
+                "description": "使用 LensBench 引擎对当前工作台光路运行完整系统体检（返回有效焦距、后截距、RMS/几何斑、波前 OPD、Strehl 及全部已加载评价包指标，并自动刷新工作台 2D 光路图与点列图）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "include_plots": {"type": "boolean", "default": True},
+                        "spot_mode": {"type": "string", "enum": ["scatter", "psf"], "default": "scatter"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "compare_air_vs_chamber",
+                "description": "使用 LensBench 对比当前培养皿/溶液/液浸样品环境与纯空气基准的焦移和像差差异，并刷新对比卡片。",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_chromatic_analysis",
+                "description": "运行色差光谱曲线分析（如 405–660 nm），支持轴向色焦移、固定像面 RMS/GEO、波前 OPD/Strehl 以及轴锥镜贝塞尔中心色漂移/工作距/景深漂移，结果同步刷新到色差分析面板。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "wmin_nm": {"type": "number", "default": 405.0},
+                        "wmax_nm": {"type": "number", "default": 660.0},
+                        "step_nm": {"type": "number", "default": 5.0, "description": "步长(nm)，快速分析建议 5~10nm，高精度可设 1nm"},
+                        "ref_nm": {"type": "number", "description": "参考锁焦波长(nm)，留空自动用主波长"},
+                        "metrics": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "指标 ID 列表，例如 axial_focal_shift_um, rms_spot_um, bessel_center_shift_um, bessel_wd_mm, bessel_span_mm",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_parameter_sweep",
+                "description": "运行 1D 自动化参数敏感度扫描（元件间距/倾角/偏心、光源波长/孔径、样品室壁厚/倾角/溶液折射率/液深、像面距），返回趋势统计并刷新扫描曲线面板。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "enum": ["element", "source", "chamber", "image_plane"]},
+                        "element_id": {"type": "string", "description": "当 target=element 时指定元件 ID（留空默认最后一个元件）"},
+                        "param": {"type": "string", "description": "参数名，如 spacing_before_mm, pose.ty_deg, pose.dx_mm, custom_medium_nd, depth_in_medium_mm, distance_mm"},
+                        "start": {"type": "number"},
+                        "stop": {"type": "number"},
+                        "steps": {"type": "integer", "default": 9, "description": "扫描点数(3~25)"},
+                        "metrics": {"type": "array", "items": {"type": "string"}, "description": "扫描指标列表，如 ['rms_spot_um', 'bfl_mm', 'strehl']"},
+                        "engine": {"type": "string", "enum": ["auto", "zemax", "lensbench"], "default": "auto", "description": "仿真引擎（auto 优先 LensBench，若授权不可用自动切换 Zemax）"},
+                    },
+                    "required": ["target", "param", "start", "stop"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_and_evaluate_metrics",
+                "description": "列出当前系统已安装的全部通用/专项评价指标包，并可按指定 pack_ids（如 ['general', 'bessel_beam'] 或新创建的专项包）立即对当前光路运行指标评价，刷新指标面板。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "evaluate_now": {"type": "boolean", "default": True, "description": "是否立即按当前光路计算指标"},
+                        "pack_ids": {"type": "array", "items": {"type": "string"}, "description": "要运行的评价包 ID 列表，留空表示全部适用包"},
+                        "enable_wave_layer": {"type": "boolean", "default": False, "description": "是否开启贝塞尔多平面波动层计算"},
+                        "wave_z_planes": {"type": "integer", "default": 7},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_and_load_metric_pack",
+                "description": "与用户讨论好新评价指标后，将 1 个或多个声明式自定义指标配方进行安全白名单校验 → 实机试算验真 → 打包为 .obpack.json 专项包并立即热加载注册到系统 → 自动按该新专项包对当前光路完成分析并刷新前端专项包面板！",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pack_id": {"type": "string", "description": "英文下划线专项包 ID，如 bessel_quality_pack"},
+                        "pack_name": {"type": "string", "description": "中文专项包名称，如 贝塞尔光束质量专项包"},
+                        "description": {"type": "string", "description": "专项包用途说明"},
+                        "recipes": {
+                            "type": "array",
+                            "description": "指标配方列表",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string", "description": "英文下划线指标 ID"},
+                                    "name": {"type": "string", "description": "中文指标名"},
+                                    "unit": {"type": "string", "description": "单位，如 µm, mm, deg, 无量纲留空"},
+                                    "description": {"type": "string"},
+                                    "source_kind": {"type": "string", "enum": ["lb_calc", "formula"]},
+                                    "expression": {"type": "string", "description": "lb_calc 用白名单操作数(REAX/REAY/REAZ/OPDC/EFFL/BFL/RSCE等)；formula 用已注册指标做安全数学运算"},
+                                    "requires_axicon": {"type": "boolean", "default": False},
+                                    "forbids_afocal": {"type": "boolean", "default": True},
+                                    "caveat": {"type": "string", "default": ""},
+                                },
+                                "required": ["id", "name", "source_kind", "expression"],
+                            },
+                        },
+                        "evaluate_immediately": {"type": "boolean", "default": True},
+                    },
+                    "required": ["pack_id", "pack_name", "recipes"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "zemax_connect_and_sync",
+                "description": "按需连接本机 Zemax OpticStudio（Standalone 后台引擎或已打开窗口），并将当前工作台光路自动导出为标准 .zmx 同步加载进 Zemax（完全不依赖 LensBench 登录状态）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["standalone", "extension"], "default": "standalone"},
+                        "sync_current_bench": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "zemax_core_analysis",
+                "description": "调用本机 Zemax OpticStudio 原生核心复核（点列图、波前 OPD、Huygens PSF、FFT/Huygens MTF、色焦移，并可选与 LensBench 数值并排对比）。如尚未连接或同步会自动处理，结果同步渲染到 Zemax 面板。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sync_before_run": {"type": "boolean", "default": True},
+                        "compare_lensbench": {"type": "boolean", "default": False},
+                        "field_index": {"type": "integer", "default": 1},
+                        "wave_index": {"type": "integer", "default": 1},
+                        "include_spot": {"type": "boolean", "default": True},
+                        "include_wavefront": {"type": "boolean", "default": True},
+                        "include_huygens": {"type": "boolean", "default": True},
+                        "include_mtf": {"type": "boolean", "default": True},
+                        "include_chromatic": {"type": "boolean", "default": True},
+                        "mtf_type": {"type": "string", "enum": ["fft", "huygens"], "default": "fft"},
+                        "psf_sampling": {"type": "integer", "enum": [32, 64, 128], "default": 64},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "zemax_run_pop",
+                "description": "调用本机 Zemax OpticStudio 执行 POP 物理光学传播（单平面或轴向多平面 Z-Scan），精确获取真实波动衍射主瓣 FWHM(z)、峰值辐照度、第一旁瓣比、同心环数与 I(x,z) 纵截面，结果同步渲染到 Zemax POP 面板。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sync_before_run": {"type": "boolean", "default": True},
+                        "wave_index": {"type": "integer", "default": 1},
+                        "field_index": {"type": "integer", "default": 1},
+                        "sampling": {"type": "integer", "enum": [64, 128, 256, 512], "default": 128},
+                        "beam_type": {"type": "string", "enum": ["gaussian", "tophat"], "default": "gaussian"},
+                        "waist_mm": {"type": "number", "default": 1.0},
+                        "init_width_mm": {"type": "number", "default": 6.0},
+                        "output_box_um": {"type": "number", "description": "可选输出像面盒宽(µm)，留空表示自动"},
+                        "auto_resample_intermediate": {"type": "boolean", "default": True},
+                        "use_angular_spectrum": {"type": "boolean", "default": False},
+                        "z_scan": {"type": "boolean", "default": True, "description": "是否执行轴向多平面离焦扫描"},
+                        "dz_start_mm": {"type": "number", "default": -0.5},
+                        "dz_end_mm": {"type": "number", "default": 0.5},
+                        "num_planes": {"type": "integer", "default": 7, "description": "扫描平面数(3~21)"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "export_current_zmx",
+                "description": "将当前工作台光路直接编译为标准 Zemax OpticStudio .zmx 文件并保存，返回表面数与文件路径。",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Helpers for bench_build / modify & concise LLM view extraction
+# ---------------------------------------------------------------------------
+def build_bench_spec_from_args(
+    args: dict[str, Any],
+    current_spec: BenchSpec,
+    catalog: CatalogDB,
+) -> dict[str, Any]:
+    """Resolve replace / append / modify arguments into a strictly validated BenchSpec + step list."""
+    mode = str(args.get("mode", "replace")).lower().strip()
+    if mode not in ("replace", "append", "modify"):
+        mode = "replace"
+
+    new_spec = copy.deepcopy(current_spec)
+    if args.get("title"):
+        new_spec.title = str(args["title"]).strip()[:80]
+
+    # 1. Source patch
+    src_patch = args.get("source")
+    if isinstance(src_patch, dict):
+        src_data = new_spec.source.model_dump()
+        for k in (
+            "wavelengths_um",
+            "primary_index",
+            "aperture_type",
+            "aperture_value",
+            "object_distance_mm",
+            "field_type",
+            "telecentric",
+            "afocal_image",
+        ):
+            if k in src_patch and src_patch[k] is not None:
+                src_data[k] = src_patch[k]
+        if isinstance(src_patch.get("fields"), list) and src_patch["fields"]:
+            src_data["fields"] = [
+                FieldPoint(**f).model_dump() if isinstance(f, dict) else {"x": 0.0, "y": float(f), "weight": 1.0}
+                for f in src_patch["fields"]
+            ]
+        if src_data["primary_index"] >= len(src_data["wavelengths_um"]):
+            src_data["primary_index"] = 0
+        new_spec.source = SourceSpec(**src_data)
+
+    # 2. Elements (replace / append)
+    steps_summary: list[dict[str, Any]] = []
+    if mode in ("replace", "append"):
+        raw_els = args.get("elements")
+        built_els: list[ElementSpec] = []
+        if isinstance(raw_els, list):
+            for idx, item in enumerate(raw_els[:12]):
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind", "stock")).lower().strip()
+                role = str(item.get("role") or item.get("name") or f"元件 {idx + 1}").strip()
+                spacing = float(item.get("spacing_before_mm", 0.0 if idx == 0 and mode == "replace" else 30.0))
+                flipped = bool(item.get("flipped", False))
+                pose_raw = item.get("pose")
+                pose = PoseSpec(**pose_raw) if isinstance(pose_raw, dict) else PoseSpec()
+                eid = f"el_ai_{idx + 1}_{uuid.uuid4().hex[:4]}"
+
+                if kind == "stock":
+                    query = item.get("query") or item.get("part_no")
+                    category = item.get("category")
+                    vendor = item.get("vendor")
+                    t_efl = item.get("target_efl_mm")
+                    t_dia = item.get("target_dia_mm")
+                    if category == "axicon":
+                        t_efl = None
+                    hits = catalog.search(
+                        query=query,
+                        category=category,
+                        vendor=vendor,
+                        target_efl_mm=float(t_efl) if t_efl is not None else None,
+                        target_dia_mm=float(t_dia) if t_dia is not None else None,
+                        limit=3,
+                    )
+                    if not hits and query:
+                        hits = catalog.search(query=query, limit=3)
+                    if not hits and category:
+                        hits = catalog.search(
+                            category=category,
+                            target_efl_mm=float(t_efl) if t_efl is not None else None,
+                            target_dia_mm=float(t_dia) if t_dia is not None else None,
+                            limit=3,
+                        )
+                    if hits:
+                        row = catalog.get_by_id(hits[0]["id"])
+                        if row is not None:
+                            el = catalog.to_element_spec(row, element_id=eid, spacing_before_mm=spacing)
+                            el.flipped = flipped
+                            el.pose = pose
+                            built_els.append(el)
+                            steps_summary.append(
+                                {
+                                    "role": role,
+                                    "matched": f"{hits[0]['vendor']} {hits[0]['part_no']}",
+                                    "detail": hits[0]["name"][:48],
+                                    "spacing_mm": round(spacing, 2),
+                                }
+                            )
+                            continue
+                    if category == "axicon":
+                        kind = "axicon"
+                    else:
+                        el = ElementSpec(
+                            id=eid,
+                            name=f"{role} (理想等效 f={t_efl or 100}mm)",
+                            kind="paraxial_lens",
+                            fidelity="paraxial_ideal",
+                            spacing_before_mm=spacing,
+                            flipped=flipped,
+                            pose=pose,
+                            params={"f_mm": float(t_efl or 100.0), "diameter_mm": float(t_dia or 25.4)},
+                        )
+                        built_els.append(el)
+                        steps_summary.append({"role": role, "matched": "理想薄透镜", "detail": f"f={t_efl or 100}mm", "spacing_mm": round(spacing, 2)})
+                        continue
+
+                if kind == "axicon":
+                    deg = float(item.get("base_angle_deg", 2.0))
+                    thick = float(item.get("thickness_mm", 5.0))
+                    dia = float(item.get("diameter_mm", 25.4))
+                    mat = str(item.get("material", "SILICA"))
+                    el = ElementSpec(
+                        id=eid,
+                        name=f"{role} ({mat} 底角 {deg}° Ø{dia}mm)",
+                        kind="axicon",
+                        fidelity="formula_approx",
+                        spacing_before_mm=spacing,
+                        flipped=flipped,
+                        pose=pose,
+                        params={"base_angle_deg": deg, "thickness_mm": thick, "diameter_mm": dia, "material": mat},
+                    )
+                    built_els.append(el)
+                    steps_summary.append({"role": role, "matched": f"参数化轴锥镜 {deg}°", "detail": f"{mat} Ø{dia}mm", "spacing_mm": round(spacing, 2)})
+                elif kind == "paraxial_objective":
+                    mag = float(item.get("mag", 10.0))
+                    na = float(item.get("na", 0.3))
+                    tube_f = float(item.get("tube_f_mm", 200.0))
+                    el = ElementSpec(
+                        id=eid,
+                        name=f"{role} ({mag:g}× NA {na})",
+                        kind="paraxial_objective",
+                        fidelity="paraxial_ideal",
+                        spacing_before_mm=spacing,
+                        flipped=flipped,
+                        pose=pose,
+                        params={"mag": mag, "na": na, "tube_f_mm": tube_f, "efl_mm": tube_f / mag},
+                    )
+                    built_els.append(el)
+                    steps_summary.append({"role": role, "matched": f"理想物镜 {mag:g}×", "detail": f"NA={na}", "spacing_mm": round(spacing, 2)})
+                elif kind == "paraxial_lens":
+                    f_mm = float(item.get("f_mm", item.get("target_efl_mm", 100.0)))
+                    dia = float(item.get("diameter_mm", 25.4))
+                    el = ElementSpec(
+                        id=eid,
+                        name=f"{role} (理想透镜 f={f_mm:g}mm)",
+                        kind="paraxial_lens",
+                        fidelity="paraxial_ideal",
+                        spacing_before_mm=spacing,
+                        flipped=flipped,
+                        pose=pose,
+                        params={"f_mm": f_mm, "diameter_mm": dia},
+                    )
+                    built_els.append(el)
+                    steps_summary.append({"role": role, "matched": f"理想透镜 f={f_mm:g}mm", "detail": f"Ø{dia}mm", "spacing_mm": round(spacing, 2)})
+                elif kind == "plate":
+                    thick = float(item.get("thickness_mm", 1.0))
+                    mat = str(item.get("material", "SILICA"))
+                    dia = float(item.get("diameter_mm", 25.4))
+                    el = ElementSpec(
+                        id=eid,
+                        name=f"{role} ({mat} {thick}mm)",
+                        kind="plate",
+                        fidelity="exact_vendor",
+                        spacing_before_mm=spacing,
+                        flipped=flipped,
+                        pose=pose,
+                        params={"thickness_mm": thick, "material": mat, "diameter_mm": dia},
+                    )
+                    built_els.append(el)
+                    steps_summary.append({"role": role, "matched": f"平板 {mat}", "detail": f"厚 {thick}mm", "spacing_mm": round(spacing, 2)})
+                elif kind == "mirror":
+                    r_mm = item.get("radius_mm")
+                    dia = float(item.get("diameter_mm", 25.4))
+                    el = ElementSpec(
+                        id=eid,
+                        name=f"{role} (反射镜 Ø{dia}mm)",
+                        kind="mirror",
+                        fidelity="exact_vendor",
+                        spacing_before_mm=spacing,
+                        flipped=flipped,
+                        pose=pose,
+                        params={"radius_mm": r_mm, "diameter_mm": dia},
+                    )
+                    built_els.append(el)
+                    steps_summary.append({"role": role, "matched": "反射镜", "detail": f"Ø{dia}mm", "spacing_mm": round(spacing, 2)})
+
+        if mode == "replace":
+            if not built_els:
+                raise ValueError("replace 模式未能解析出任何有效元件")
+            new_spec.elements = built_els
+        else:
+            new_spec.elements = list(new_spec.elements) + built_els
+    else:
+        # modify existing elements by index or element_id
+        updates = args.get("element_updates") or []
+        for upd in updates:
+            if not isinstance(upd, dict):
+                continue
+            target_el = None
+            if upd.get("element_id"):
+                target_el = next((e for e in new_spec.elements if e.id == upd["element_id"]), None)
+            elif upd.get("index") is not None:
+                idx = int(upd["index"])
+                if 0 <= idx < len(new_spec.elements):
+                    target_el = new_spec.elements[idx]
+            if target_el is None:
+                continue
+            if upd.get("spacing_before_mm") is not None:
+                target_el.spacing_before_mm = float(upd["spacing_before_mm"])
+            if upd.get("flipped") is not None:
+                target_el.flipped = bool(upd["flipped"])
+            if isinstance(upd.get("pose"), dict):
+                pdata = target_el.pose.model_dump()
+                pdata.update({k: v for k, v in upd["pose"].items() if v is not None})
+                target_el.pose = PoseSpec(**pdata)
+            steps_summary.append(
+                {
+                    "role": "微调元件",
+                    "matched": target_el.name[:36],
+                    "detail": f"翻转={target_el.flipped}",
+                    "spacing_mm": round(target_el.spacing_before_mm, 2),
+                }
+            )
+
+    # 3. Image plane / chamber patch
+    ip_patch = args.get("image_plane")
+    if isinstance(ip_patch, dict):
+        ip_data = new_spec.image_plane.model_dump()
+        if "distance_mm" in ip_patch and ip_patch["distance_mm"] is not None:
+            ip_data["distance_mm"] = float(ip_patch["distance_mm"])
+        if "auto_focus" in ip_patch and ip_patch["auto_focus"] is not None:
+            ip_data["auto_focus"] = bool(ip_patch["auto_focus"])
+        if isinstance(ip_patch.get("chamber"), dict):
+            ch_data = dict(ip_data.get("chamber") or {})
+            ch_patch = ip_patch["chamber"]
+            for k in ("mode", "air_gap_before_mm", "medium", "custom_medium_nd", "custom_medium_vd", "depth_in_medium_mm"):
+                if k in ch_patch and ch_patch[k] is not None:
+                    ch_data[k] = ch_patch[k]
+            if isinstance(ch_patch.get("wall"), dict):
+                wall_data = dict(ch_data.get("wall") or {})
+                wall_data.update({k: v for k, v in ch_patch["wall"].items() if v is not None})
+                ch_data["wall"] = ChamberWallSpec(**wall_data).model_dump()
+            ip_data["chamber"] = ChamberSpec(**ch_data).model_dump()
+        new_spec.image_plane = ImagePlaneSpec(**ip_data)
+
+    validated = BenchSpec(**new_spec.model_dump())
+    return {
+        "proposal_type": "bench_build",
+        "mode": mode,
+        "summary": str(args.get("summary") or validated.title),
+        "steps": steps_summary,
+        "spec": validated.model_dump(mode="json"),
+        "validated_obj": validated,
+    }
+
+
+def _ensure_zemax_connected_and_synced(ctx: AgentRunContext, mode: str = "standalone", sync: bool = True) -> dict[str, Any]:
+    zsvc = ctx.services.zemax_service
+    st = zsvc.status()
+    if not st.get("connected"):
+        st = zsvc.connect(mode=mode)
+    if sync:
+        st = zsvc.sync_bench(ctx.spec)
+    ctx.ui_sync["zemax_status"] = st
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Tool Dispatcher
+# ---------------------------------------------------------------------------
+def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) -> dict[str, Any]:
+    """Execute one registered tool, record trace + ui_sync, and return compact LLM view."""
+    t0 = time.perf_counter()
+    svc = ctx.services
+    ok = True
+    llm_view: dict[str, Any] = {}
+    brief = ""
+
+    try:
+        if name == "search_catalog":
+            cat = args.get("category")
+            t_efl = None if cat == "axicon" else args.get("target_efl_mm")
+            hits = svc.catalog.search(
+                query=args.get("query"),
+                category=cat,
+                vendor=args.get("vendor"),
+                target_efl_mm=float(t_efl) if t_efl is not None else None,
+                target_dia_mm=float(args["target_dia_mm"]) if args.get("target_dia_mm") is not None else None,
+                limit=min(12, max(1, int(args.get("limit", 6)))),
+            )
+            compact_hits = [
+                {
+                    "vendor": h["vendor"],
+                    "part_no": h["part_no"],
+                    "category": h["category_label"],
+                    "name": h["name"],
+                    "efl_mm": h["efl_mm"],
+                    "diameter_mm": h["diameter_mm"],
+                    "glass": h["primary_glass"],
+                }
+                for h in hits
+            ]
+            llm_view = {"ok": True, "count": len(compact_hits), "items": compact_hits}
+            brief = f"匹配到 {len(compact_hits)} 件"
+
+        elif name == "build_or_modify_bench":
+            built = build_bench_spec_from_args(args, ctx.spec, svc.catalog)
+            new_spec_obj = built.pop("validated_obj")
+            ctx.spec = new_spec_obj
+            ctx.last_proposal = built
+            if ctx.allow_auto_apply:
+                ctx.ui_sync["bench_spec"] = built["spec"]
+            llm_view = {
+                "ok": True,
+                "applied_to_workbench": ctx.allow_auto_apply,
+                "title": new_spec_obj.title,
+                "element_count": len(new_spec_obj.elements),
+                "wavelengths_nm": [round(w * 1000, 1) for w in new_spec_obj.source.wavelengths_um],
+                "aperture": f"{new_spec_obj.source.aperture_type}={new_spec_obj.source.aperture_value}",
+                "chamber_mode": new_spec_obj.image_plane.chamber.mode,
+                "steps": built["steps"],
+                "elements_overview": [
+                    {"id": e.id, "name": e.name, "spacing_before_mm": e.spacing_before_mm}
+                    for e in new_spec_obj.elements
+                ],
+            }
+            brief = f"{built['mode']} · {len(new_spec_obj.elements)} 个元件"
+
+        elif name == "run_lensbench_analyze":
+            include_plots = bool(args.get("include_plots", True))
+            spot_mode = str(args.get("spot_mode", "scatter"))
+            opts = PlotOptions(spot_mode="psf" if spot_mode == "psf" else "scatter")
+            res = svc.sim_service.analyze_single(ctx.spec, include_plots=include_plots, options=opts)
+            errs = res.get("errors") or []
+            if errs and not res.get("paraxial"):
+                llm_view = {
+                    "ok": False,
+                    "error": errs[0],
+                    "hint": "LensBench 当前不可用（可能登录凭证过期），建议立即改用 zemax_connect_and_sync 与 zemax_core_analysis / zemax_run_pop 继续完成仿真！",
+                }
+                ok = False
+                brief = "LensBench 不可用"
+            else:
+                ctx.ui_sync["lensbench_analysis"] = res
+                metrics_compact = []
+                for m in (res.get("metric_results") or [])[:18]:
+                    if isinstance(m, dict) and m.get("value") is not None:
+                        metrics_compact.append({"name": m.get("name"), "value": m.get("value"), "unit": m.get("unit", "")})
+                llm_view = {
+                    "ok": True,
+                    "effl_mm": _extract_scalar_from_analysis("effl_mm", res),
+                    "bfl_mm": _extract_scalar_from_analysis("bfl_mm", res),
+                    "totr_mm": _extract_scalar_from_analysis("totr_mm", res),
+                    "rms_spot_um": _extract_scalar_from_analysis("rms_spot_um", res),
+                    "geo_spot_um": _extract_scalar_from_analysis("geo_spot_um", res),
+                    "strehl": _extract_scalar_from_analysis("strehl", res),
+                    "metrics": metrics_compact,
+                    "warnings": (res.get("warnings") or [])[:4],
+                }
+                brief = f"RMS={llm_view['rms_spot_um']}µm"
+
+        elif name == "compare_air_vs_chamber":
+            res = svc.sim_service.compare_air_vs_chamber(ctx.spec)
+            ctx.ui_sync["chamber_compare"] = res
+            llm_view = {
+                "ok": True,
+                "air": res.get("air", {}).get("summary"),
+                "chamber": res.get("chamber", {}).get("summary"),
+                "delta_chamber_minus_air": res.get("delta_chamber_minus_air"),
+            }
+            brief = "空气 vs 样品室完成"
+
+        elif name == "run_chromatic_analysis":
+            wmin = float(args.get("wmin_nm", 405.0))
+            wmax = float(args.get("wmax_nm", 660.0))
+            step = float(args.get("step_nm", 5.0))
+            # Clamp point count gently so interactive agent loop stays responsive
+            if (wmax - wmin) / max(step, 0.2) > 260:
+                step = round((wmax - wmin) / 255.0, 2)
+            req = ChromaticRequest(
+                spec=ctx.spec,
+                wmin_nm=wmin,
+                wmax_nm=wmax,
+                step_nm=step,
+                ref_nm=float(args["ref_nm"]) if args.get("ref_nm") is not None else None,
+                metrics=args.get("metrics") or ["axial_focal_shift_um", "rms_spot_um", "bessel_center_shift_um"],
+            )
+            jdir = svc.jobs_root / f"aichrom-{uuid.uuid4().hex[:8]}"
+            cres = run_chromatic_analysis(req, svc.sim_service.worker, jdir)
+            ctx.ui_sync["chromatic_result"] = cres
+            summaries = {}
+            for mid, arr in (cres.get("curves") or {}).items():
+                vals = [v for v in arr if isinstance(v, (int, float)) and math.isfinite(v)]
+                if vals:
+                    summaries[mid] = {
+                        "min": round(min(vals), 4),
+                        "max": round(max(vals), 4),
+                        "pv": round(max(vals) - min(vals), 4),
+                    }
+            llm_view = {
+                "ok": True,
+                "range_nm": [wmin, wmax],
+                "step_nm": step,
+                "num_waves": len(cres.get("wavelengths_nm") or []),
+                "dl_dof_um": cres.get("dl_dof_um"),
+                "metric_summaries": summaries,
+                "warnings": (cres.get("warnings") or [])[:4],
+            }
+            brief = f"{wmin:g}-{wmax:g}nm ({len(cres.get('wavelengths_nm') or [])}点)"
+
+        elif name == "run_parameter_sweep":
+            target = str(args["target"])
+            el_id = args.get("element_id")
+            if target == "element" and not el_id and ctx.spec.elements:
+                el_id = ctx.spec.elements[-1].id
+            steps = max(3, min(25, int(args.get("steps", 9))))
+            sw_req = SweepRequest(
+                spec=ctx.spec,
+                axis1=SweepAxis(
+                    target=target,  # type: ignore[arg-type]
+                    element_id=el_id,
+                    param=str(args["param"]),
+                    start=float(args["start"]),
+                    stop=float(args["stop"]),
+                    steps=steps,
+                ),
+                metrics=args.get("metrics") or ["rms_spot_um", "bfl_mm"],
+                engine=str(args.get("engine") or "auto"),  # type: ignore[arg-type]
+            )
+            job = svc.sim_service.submit_sweep(sw_req)
+            jid = job["job_id"]
+            deadline = time.time() + 90.0
+            while time.time() < deadline:
+                st = svc.sim_service.get_job(jid)
+                if st and st.get("status") in ("done", "failed", "error", "cancelled"):
+                    break
+                time.sleep(0.25)
+            st = svc.sim_service.get_job(jid) or {}
+            if st.get("status") != "done":
+                raise RuntimeError(f"扫描未完成: {st.get('error') or st.get('status')}")
+            ctx.ui_sync["sweep_result"] = st.get("result")
+            res_data = st.get("result") or {}
+            m_stats = {}
+            metrics_map = res_data.get("metrics") or res_data.get("series") or {}
+            for mk, series in metrics_map.items():
+                vals = [v for v in series if isinstance(v, (int, float)) and math.isfinite(v)]
+                if vals:
+                    m_stats[mk] = {"min": round(min(vals), 4), "max": round(max(vals), 4), "first": round(vals[0], 4), "last": round(vals[-1], 4)}
+            llm_view = {
+                "ok": True,
+                "engine_used": res_data.get("engine_used") or st.get("engine_used"),
+                "ok_points": res_data.get("ok_points", steps),
+                "axis": f"{target}.{args['param']} [{args['start']} -> {args['stop']}, {steps} pts]",
+                "metric_stats": m_stats,
+            }
+            brief = f"{args['param']} ({steps}点)"
+
+        elif name == "list_and_evaluate_metrics":
+            packs = [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "description": p.description,
+                    "metrics": [{"id": m.id, "name": m.name, "unit": m.unit} for m in p.metrics],
+                }
+                for p in svc.registry.list_packs()
+            ]
+            eval_out = None
+            if bool(args.get("evaluate_now", True)):
+                compiled = compile_bench(ctx.spec)
+                mctx = MetricContext(
+                    spec=ctx.spec,
+                    compiled=compiled,
+                    worker=svc.sim_service.worker,
+                    job_dir=svc.jobs_root / f"aimet-{uuid.uuid4().hex[:8]}",
+                    enable_wave_layer=bool(args.get("enable_wave_layer", False)),
+                    wave_z_planes=max(3, min(11, int(args.get("wave_z_planes", 7)))),
+                )
+                raw_res = svc.registry.evaluate(mctx, pack_ids=args.get("pack_ids"))
+                dumped = [r.model_dump() for r in raw_res]
+                ctx.ui_sync["metric_results"] = dumped
+                eval_out = [
+                    {
+                        "pack": r["pack_id"],
+                        "name": r["name"],
+                        "value": r["value"],
+                        "unit": r.get("unit", ""),
+                        "status": r.get("status"),
+                        "note": r.get("note", ""),
+                    }
+                    for r in dumped
+                ]
+            llm_view = {"ok": True, "installed_packs": packs, "evaluation": eval_out}
+            brief = f"{len(packs)} 个包" + (f" · 已算 {len(eval_out or [])} 项" if eval_out is not None else "")
+
+        elif name == "create_and_load_metric_pack":
+            pack_id = str(args["pack_id"]).strip()
+            pack_name = str(args["pack_name"]).strip()
+            desc = str(args.get("description") or f"由 AI 与用户共创的专项评价包：{pack_name}")
+            raw_recipes = args.get("recipes") or []
+            if not raw_recipes:
+                raise ValueError("recipes 不能为空，至少需要 1 个自定义指标配方")
+
+            compiled = compile_bench(ctx.spec)
+            known = set(svc.registry.all_metric_specs().keys())
+            validated_recipes: list[CustomMetricRecipe] = []
+            trial_reports: list[dict[str, Any]] = []
+
+            for r_dict in raw_recipes[:8]:
+                rec = CustomMetricRecipe(**r_dict)
+                validate_recipe_safety(rec, known)
+                validated_recipes.append(rec)
+                known.add(rec.id)
+
+            # Build .obpack.json and hot-install into MetricRegistry immediately
+            pack_obj = CustomMetricStore.build_obpack_json(
+                pack_id=pack_id,
+                pack_name=pack_name,
+                description=desc,
+                author="OpticBench AI Co-Creation",
+                recipes=validated_recipes,
+            )
+            installed = svc.registry.store.import_pack_json(pack_obj, set(svc.registry.all_metric_specs().keys()))
+
+            # Immediately evaluate the newly loaded specialized pack on current bench!
+            eval_summary: list[dict[str, Any]] = []
+            if bool(args.get("evaluate_immediately", True)):
+                mctx = MetricContext(
+                    spec=ctx.spec,
+                    compiled=compiled,
+                    worker=svc.sim_service.worker,
+                    job_dir=svc.jobs_root / f"aipack-{uuid.uuid4().hex[:8]}",
+                    enable_wave_layer=True,
+                )
+                all_res = svc.registry.evaluate(mctx, pack_ids=[pack_id])
+                dumped = [r.model_dump() for r in all_res]
+                ctx.ui_sync["metric_results"] = dumped
+                eval_summary = [
+                    {
+                        "name": r["name"],
+                        "value": r["value"],
+                        "unit": r.get("unit", ""),
+                        "status": r.get("status"),
+                        "note": r.get("note", ""),
+                    }
+                    for r in dumped
+                ]
+
+            ctx.ui_sync["metric_packs_updated"] = {
+                "pack_id": pack_id,
+                "pack_name": pack_name,
+                "recipe_count": len(validated_recipes),
+                "installed": installed,
+            }
+            llm_view = {
+                "ok": True,
+                "pack_id": pack_id,
+                "pack_name": pack_name,
+                "loaded_into_registry": True,
+                "recipe_count": len(validated_recipes),
+                "evaluation_results": eval_summary,
+                "note": "新专项包已打包为 .obpack.json 并热加载至系统专项指标面板。",
+            }
+            brief = f"已加载专项包「{pack_name}」({len(validated_recipes)}项)"
+
+        elif name == "zemax_connect_and_sync":
+            st = _ensure_zemax_connected_and_synced(
+                ctx,
+                mode=str(args.get("mode", "standalone")),
+                sync=bool(args.get("sync_current_bench", True)),
+            )
+            sys_sum = st.get("system") or {}
+            llm_view = {
+                "ok": True,
+                "connected": st.get("connected"),
+                "version": st.get("version"),
+                "loaded_label": st.get("loaded_label"),
+                "num_surfaces": sys_sum.get("num_surfaces"),
+                "wavelengths_nm": [round(w["wavelength_um"] * 1000, 1) for w in (sys_sum.get("wavelengths") or [])],
+            }
+            brief = f"已连 Zemax ({sys_sum.get('num_surfaces')}面)"
+
+        elif name == "zemax_core_analysis":
+            if bool(args.get("sync_before_run", True)) or not svc.zemax_service.status().get("connected"):
+                _ensure_zemax_connected_and_synced(ctx, sync=bool(args.get("sync_before_run", True)))
+            zreq = ZemaxCoreRequest(
+                spec=ctx.spec if args.get("compare_lensbench") else None,
+                sync_from_spec=False,
+                compare_lensbench=bool(args.get("compare_lensbench", False)),
+                field_index=int(args.get("field_index", 1)),
+                wave_index=int(args.get("wave_index", 1)),
+                include_spot=bool(args.get("include_spot", True)),
+                include_wavefront=bool(args.get("include_wavefront", True)),
+                include_huygens=bool(args.get("include_huygens", True)),
+                include_mtf=bool(args.get("include_mtf", True)),
+                include_chromatic=bool(args.get("include_chromatic", True)),
+                mtf_type=str(args.get("mtf_type", "fft")),  # type: ignore[arg-type]
+                psf_sampling=int(args.get("psf_sampling", 64)),  # type: ignore[arg-type]
+            )
+            zres = svc.zemax_service.run_core_analysis(zreq)
+            ctx.ui_sync["zemax_core_result"] = zres
+            llm_view = {
+                "ok": True,
+                "elapsed_s": zres.get("elapsed_s"),
+                "summary": zres.get("summary"),
+                "spot_per_wave": (zres.get("spot") or {}).get("zemax_spot_table"),
+                "huygens_profile": {
+                    k: (zres.get("huygens_psf") or {}).get("profile", {}).get(k)
+                    for k in ("fwhm_x_um", "fwhm_y_um", "sidelobe_ratio", "ring_count")
+                }
+                if zres.get("huygens_psf")
+                else None,
+                "warnings": (zres.get("warnings") or [])[:4],
+            }
+            s = zres.get("summary") or {}
+            brief = f"RMS={s.get('rms_spot_um')}µm · Strehl={s.get('strehl')}"
+
+        elif name == "zemax_run_pop":
+            if bool(args.get("sync_before_run", True)) or not svc.zemax_service.status().get("connected"):
+                _ensure_zemax_connected_and_synced(ctx, sync=bool(args.get("sync_before_run", True)))
+            z_scan = bool(args.get("z_scan", True))
+            n_planes = max(1, min(21, int(args.get("num_planes", 7)))) if z_scan else 1
+            preq = ZemaxPopRequest(
+                wave_index=int(args.get("wave_index", 1)),
+                field_index=int(args.get("field_index", 1)),
+                sampling=int(args.get("sampling", 128)),  # type: ignore[arg-type]
+                beam_type=str(args.get("beam_type", "gaussian")),  # type: ignore[arg-type]
+                waist_mm=float(args.get("waist_mm", 1.0)),
+                init_width_mm=float(args.get("init_width_mm", 6.0)),
+                output_box_um=float(args["output_box_um"]) if args.get("output_box_um") else None,
+                auto_resample_intermediate=bool(args.get("auto_resample_intermediate", True)),
+                use_angular_spectrum=bool(args.get("use_angular_spectrum", False)),
+                z_scan=z_scan,
+                dz_start_mm=float(args.get("dz_start_mm", -0.5)),
+                dz_end_mm=float(args.get("dz_end_mm", 0.5)),
+                num_planes=n_planes,
+            )
+            job = svc.zemax_service.start_pop_job(preq)
+            jid = job["job_id"]
+            deadline = time.time() + 120.0
+            while time.time() < deadline:
+                st = svc.zemax_service.get_pop_job(jid)
+                if st.get("status") in ("done", "error", "cancelled"):
+                    break
+                time.sleep(0.25)
+            st = svc.zemax_service.get_pop_job(jid)
+            if st.get("status") != "done" or not st.get("result"):
+                raise RuntimeError(st.get("error") or f"POP 未完成({st.get('status')})")
+            pres = st["result"]
+            ctx.ui_sync["zemax_pop_result"] = pres
+            planes_compact = [
+                {
+                    "dz_mm": p["z_offset_mm"],
+                    "ok": p["ok"],
+                    "fwhm_um": p.get("fwhm_x_um"),
+                    "peak": p.get("peak"),
+                    "sidelobe_ratio": p.get("sidelobe_ratio"),
+                    "rings": p.get("ring_count"),
+                }
+                for p in (pres.get("planes") or [])
+            ]
+            llm_view = {
+                "ok": True,
+                "elapsed_s": st.get("elapsed_s"),
+                "summary": pres.get("summary"),
+                "planes": planes_compact,
+                "warnings": (pres.get("warnings") or [])[:4],
+            }
+            ps = pres.get("summary") or {}
+            brief = f"POP {ps.get('planes_ok')}/{ps.get('planes_total')}面 · 最小FWHM={ps.get('min_fwhm_um')}µm"
+
+        elif name == "export_current_zmx":
+            zmx_txt = compile_bench_to_zmx(ctx.spec)
+            out_file = svc.jobs_root / "zemax" / "ai_exported_bench.zmx"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(zmx_txt, encoding="utf-8")
+            n_surf = zmx_txt.count("\nSURF ")
+            llm_view = {"ok": True, "path": str(out_file), "surface_count": n_surf}
+            brief = f"已导出 ({n_surf}面)"
+
+        else:
+            ok = False
+            llm_view = {"ok": False, "error": f"未知工具: {name}"}
+            brief = "未知工具"
+
+    except Exception as exc:
+        ok = False
+        llm_view = {"ok": False, "error": str(exc)}
+        brief = f"失败: {str(exc)[:48]}"
+
+    elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+    label = next((m["label"] for m in TOOL_CATALOG_META if m["name"] == name), name)
+    ctx.tool_trace.append(
+        {
+            "name": name,
+            "label": label,
+            "ok": ok,
+            "elapsed_ms": elapsed_ms,
+            "brief": brief,
+            "args": args,
+        }
+    )
+    return llm_view

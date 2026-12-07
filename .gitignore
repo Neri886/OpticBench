@@ -19,6 +19,10 @@ data/webview2_cache/
 data/jobs/
 data/test_jobs/
 data/*.log
+data/*.jsonl
+data/sessions/
+data/web_downloads/
+data/harness_state.json
 data/imported_packs/*.json
 data/imported_packs/*.py
 

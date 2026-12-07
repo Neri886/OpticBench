@@ -200,6 +200,7 @@ class SweepRequest(BaseModel):
     mtf_freq_lpmm: float = Field(default=30.0, gt=0)
     field_index: int = Field(default=0, ge=0)
     psf_sampling: int = Field(default=64)
+    engine: Literal["auto", "lensbench", "zemax"] = "auto"
 
 
 class PlotOptions(BaseModel):
@@ -280,4 +281,79 @@ class AiChatRequest(BaseModel):
     api_base: str | None = None
     api_key: str | None = None
     model: str | None = None
+    reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
+    allow_auto_apply: bool = True
+    session_id: str | None = None
+    history: list[dict[str, str]] = Field(default_factory=list)
     last_analysis: dict[str, Any] | None = None
+
+
+class HarnessToggleRequest(BaseModel):
+    enabled: bool
+
+
+class SkillSaveRequest(BaseModel):
+    name: str
+    description: str
+    body: str
+    triggers: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+
+
+class WebCatalogSearchRequest(BaseModel):
+    query: str
+    max_results: int = Field(default=6, ge=1, le=12)
+    optics_bias: bool = True
+
+
+class WebCatalogImportRequest(BaseModel):
+    url: str
+    vendor: str | None = None
+    part_no: str | None = None
+
+
+class AiTestRequest(BaseModel):
+    api_base: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
+
+
+class ZemaxConnectRequest(BaseModel):
+    mode: Literal["standalone", "extension"] = "standalone"
+
+
+class ZemaxCoreRequest(BaseModel):
+    spec: BenchSpec | None = None
+    sync_from_spec: bool = False
+    compare_lensbench: bool = True
+    field_index: int = Field(default=1, ge=1)
+    wave_index: int = Field(default=1, ge=1)
+    include_spot: bool = True
+    include_wavefront: bool = True
+    include_huygens: bool = True
+    include_mtf: bool = True
+    include_chromatic: bool = True
+    mtf_type: Literal["fft", "huygens"] = "fft"
+    psf_sampling: Literal[32, 64, 128, 256] = 64
+
+
+class ZemaxPopRequest(BaseModel):
+    spec: BenchSpec | None = None
+    sync_from_spec: bool = False
+    start_surface: int = Field(default=1, ge=1)
+    end_surface: int | None = None
+    wave_index: int = Field(default=1, ge=1)
+    field_index: int = Field(default=1, ge=1)
+    sampling: Literal[64, 128, 256, 512] = 256
+    beam_type: Literal["gaussian", "tophat"] = "gaussian"
+    waist_mm: float = Field(default=1.0, gt=0.001, le=500.0)
+    init_width_mm: float = Field(default=6.0, gt=0.01, le=1000.0)
+    data_type: Literal["irradiance", "phase"] = "irradiance"
+    output_box_um: float | None = Field(default=None, gt=0.1, le=500000.0)
+    auto_resample_intermediate: bool = True
+    use_angular_spectrum: bool = False
+    z_scan: bool = False
+    dz_start_mm: float = Field(default=-0.5, ge=-200.0, le=200.0)
+    dz_end_mm: float = Field(default=0.5, ge=-200.0, le=200.0)
+    num_planes: int = Field(default=9, ge=1, le=41)

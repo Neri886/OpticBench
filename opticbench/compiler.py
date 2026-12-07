@@ -686,3 +686,378 @@ def make_air_baseline_spec(spec: BenchSpec) -> BenchSpec:
     air_spec = copy.deepcopy(spec)
     air_spec.image_plane.chamber = ChamberSpec(mode="air")
     return air_spec
+
+
+# Pure-Python BenchSpec -> Zemax OpticStudio (.zmx) compiler (zero LensBench dependency)
+_ZMX_MODEL_GLASS_FALLBACK: dict[str, tuple[float, float]] = {
+    "GLYCEROL": (1.4746, 58.6),
+    "CARGILLE_TYPE_A": (1.5150, 43.0),
+    "CARGILLE_TYPE_B": (1.5150, 42.5),
+    "CARGILLE_TYPE_FF": (1.4790, 56.0),
+    "CARGILLE_TYPE_HF": (1.5150, 45.0),
+    "CARGILLE_TYPE_LDF": (1.5150, 45.0),
+    "CARGILLE_TYPE_37": (1.5160, 43.0),
+    "IMMOIL_ISO8036": (1.5180, 44.0),
+    "E48R": (1.5311, 56.0),
+    "OPTOREZ1330": (1.5094, 52.0),
+    "NAS-21": (1.5644, 34.8),
+}
+
+_ZMX_GLASS_ALIAS: dict[str, str] = {
+    "SILICA": "F_SILICA",
+    "F_SILICA": "F_SILICA",
+    "WATER": "WATER",
+    "CAF2": "CAF2",
+    "MGF2": "MGF2",
+    "LIF": "LIF",
+    "SAPPHIRE": "SAPPHIRE",
+    "ZNSE": "ZNSE",
+    "ZNS": "ZNS_BROAD",
+    "GERMANIUM": "GERMANIUM",
+    "SILICON": "SILICON",
+    "PMMA": "PMMA",
+    "POLYCARB": "POLYCARB",
+    "POLYSTYR": "POLYSTYR",
+    "MIRROR": "MIRROR",
+}
+
+
+def _format_zmx_glass(mat: str | None) -> str | None:
+    if not mat:
+        return None
+    m = mat.strip()
+    if not m or m.upper() == "AIR":
+        return None
+    low = m.lower()
+    if low.startswith("ideal(") and low.endswith(")"):
+        nd = float(m[6:-1].strip())
+        return f"  GLAS ___BLANK 1 0 {nd:.8g} 0 0 0 0 0 0 0"
+    if low.startswith("model(") and low.endswith(")"):
+        parts = [p.strip() for p in m[6:-1].split(",")]
+        nd = float(parts[0])
+        vd = float(parts[1]) if len(parts) > 1 else 0.0
+        return f"  GLAS ___BLANK 1 0 {nd:.8g} {vd:.8g} 0 0 0 0 0 0 0"
+    up = m.upper()
+    if up in _ZMX_MODEL_GLASS_FALLBACK:
+        nd, vd = _ZMX_MODEL_GLASS_FALLBACK[up]
+        return f"  GLAS ___BLANK 1 0 {nd:.8g} {vd:.8g} 0 0 0 0 0 0 0"
+    zname = _ZMX_GLASS_ALIAS.get(up, m)
+    return f"  GLAS {zname} 0 0 1.5 50 0 0 0 0 0 0"
+
+
+def _emit_zmx_surface(
+    idx: int,
+    *,
+    stype: str = "STANDARD",
+    radius_mm: float | None = None,
+    thickness: float | str = 0.0,
+    glass: str | None = None,
+    conic: float = 0.0,
+    semi_dia: float | None = None,
+    is_stop: bool = False,
+    comment: str = "",
+    parms: dict[int, float] | None = None,
+) -> list[str]:
+    out = [f"SURF {idx}", f"  TYPE {stype}"]
+    if is_stop:
+        out.append("  STOP")
+    if comment:
+        safe = comment.replace("\r", " ").replace("\n", " ")[:60]
+        out.append(f"  COMM {safe}")
+    curv = 0.0 if (radius_mm is None or abs(radius_mm) < 1e-12 or abs(radius_mm) > 1e8) else (1.0 / radius_mm)
+    out.append(f"  CURV {curv:.12g} 0 0 0 0 \"\"")
+    if isinstance(thickness, str):
+        out.append(f"  DISZ {thickness}")
+    else:
+        out.append(f"  DISZ {float(thickness):.10g}")
+    gline = _format_zmx_glass(glass)
+    if gline:
+        out.append(gline)
+    if abs(conic) > 1e-12:
+        out.append(f"  CONI {conic:.12g}")
+    if semi_dia is not None and semi_dia > 0:
+        out.append(f"  DIAM {semi_dia:.10g} 1 0 0 1 \"\"")
+    else:
+        out.append("  DIAM 0 0 0 0 1 \"\"")
+    if parms:
+        for p_idx in sorted(parms.keys()):
+            out.append(f"  PARM {p_idx} {parms[p_idx]:.12g}")
+    return out
+
+
+def compile_bench_to_zmx(spec: BenchSpec) -> str:
+    """Compile BenchSpec directly to an OpticStudio-compatible .zmx file (pure Python, offline)."""
+    lines: list[str] = [
+        "VERS 240100 1 1",
+        "MODE SEQ",
+        f"NAME {spec.title.replace(chr(10), ' ').strip()}",
+        "UNIT MM X W X CM MR CPMM",
+    ]
+    src = spec.source
+    # Aperture
+    if src.aperture_type == "EPD":
+        lines.append(f"ENPD {src.aperture_value:.10g}")
+    elif src.aperture_type == "NA":
+        lines.append(f"OBNA {src.aperture_value:.10g} 0")
+    elif src.aperture_type == "FNO":
+        lines.append(f"FNUM {src.aperture_value:.10g} 0")
+    else:
+        lines.append("FLOA")
+
+    if src.afocal_image:
+        lines.append("AFOC 1")
+
+    # Glass catalogs
+    cat_list = ["SCHOTT", "CDGM", "OHARA", "HOYA", "CORNING", "MISC", "INFRARED", "HIKARI", "SUMITA"]
+    for el in spec.elements:
+        for c in el.catalogs:
+            cu = c.strip().upper()
+            if cu and cu not in cat_list:
+                cat_list.append(cu)
+    lines.append("GCAT " + " ".join(cat_list))
+
+    # Fields
+    ftyp_map = {"angle": 0, "object_height": 1, "paraxial_image_height": 2}
+    ftyp = ftyp_map.get(src.field_type, 0)
+    n_fields = len(src.fields)
+    n_waves = len(src.wavelengths_um)
+    lines.append(f"FTYP {ftyp} 0 {n_fields} {n_waves} 0 0 0")
+    lines.append("XFLN " + " ".join(f"{f.x:.8g}" for f in src.fields))
+    lines.append("YFLN " + " ".join(f"{f.y:.8g}" for f in src.fields))
+    lines.append("FWGT " + " ".join(f"{f.weight:.8g}" for f in src.fields))
+
+    # Wavelengths
+    lines.append(f"PWAV {src.primary_index + 1}")
+    for i, w in enumerate(src.wavelengths_um, start=1):
+        lines.append(f"WAVM {i} {w:.8g} 1")
+
+    # Build sequential surface list mirroring compile_bench()
+    raw_surfs: list[dict[str, Any]] = []
+    obj_t: float | str = "INFINITY" if src.object_distance_mm == "inf" else float(src.object_distance_mm)
+    raw_surfs.append({"stype": "STANDARD", "thickness": obj_t, "comment": "OBJ"})
+
+    explicit_stop_idx = next((i for i, e in enumerate(spec.elements) if e.is_stop), None)
+    default_stop_idx = 0 if (explicit_stop_idx is None and len(spec.elements) > 0) else explicit_stop_idx
+    prop_sign = 1.0
+
+    def _seg_to_zmx_dict(
+        seg: SurfaceSegment,
+        *,
+        thickness: float,
+        glass: str | None,
+        is_stop: bool,
+        semi_override: float | None = None,
+    ) -> dict[str, Any]:
+        parms: dict[int, float] = {}
+        stype = "STANDARD"
+        if seg.surf_type == "paraxial":
+            stype = "PARAXIAL"
+            parms[1] = float(seg.paraxial_f_mm or 100.0)
+            parms[2] = 1.0
+        elif seg.surf_type == "evenasph":
+            stype = "EVENASPH"
+            even_map = {"a2": 1, "a4": 2, "a6": 3, "a8": 4, "a10": 5, "a12": 6, "a14": 7, "a16": 8}
+            for k, v in seg.asphere_coeffs.items():
+                if k in even_map and abs(v) > 0:
+                    parms[even_map[k]] = float(v)
+        elif seg.surf_type == "oddasph":
+            stype = "ODDASPHE"
+            odd_map = {f"a{k}": k for k in range(1, 9)}
+            for k, v in seg.asphere_coeffs.items():
+                if k in odd_map and abs(v) > 0:
+                    parms[odd_map[k]] = float(v)
+        return {
+            "stype": stype,
+            "radius_mm": seg.radius_mm if stype != "PARAXIAL" else None,
+            "thickness": thickness,
+            "glass": glass,
+            "conic": seg.conic if stype != "PARAXIAL" else 0.0,
+            "semi_dia": semi_override if semi_override is not None else seg.semi_dia_mm,
+            "is_stop": is_stop,
+            "comment": seg.comment,
+            "parms": parms,
+        }
+
+    for e_i, el in enumerate(spec.elements):
+        surfs = expand_element_surfaces(el)
+        if el.flipped:
+            surfs = flip_surfaces_segment_wise(surfs, el.id)
+        axial_len = sum(abs(s.thickness_after_mm or 0.0) for s in surfs[:-1])
+        use_cb = el.pose.is_nonzero()
+        half_len = (axial_len / 2.0) if (use_cb and el.pose.pivot == "element_center") else 0.0
+        gap_before = prop_sign * el.spacing_before_mm
+
+        if e_i == 0:
+            if use_cb and half_len > 0:
+                raw_surfs.append({"stype": "STANDARD", "thickness": half_len * prop_sign, "comment": "Pivot shift"})
+        else:
+            if len(raw_surfs) > 1:
+                raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + gap_before + (half_len * prop_sign)
+
+        if use_cb:
+            ent_order = 0.0 if el.pose.order == "decenter_then_tilt" else 1.0
+            raw_surfs.append(
+                {
+                    "stype": "COORDBRK",
+                    "thickness": -half_len * prop_sign,
+                    "comment": f"{el.id} pose enter",
+                    "parms": {
+                        1: el.pose.dx_mm,
+                        2: el.pose.dy_mm,
+                        3: el.pose.tx_deg,
+                        4: el.pose.ty_deg,
+                        5: el.pose.tz_deg,
+                        6: ent_order,
+                    },
+                }
+            )
+
+        for s_i, seg in enumerate(surfs):
+            is_first_phys = s_i == 0
+            is_last_phys = s_i == len(surfs) - 1
+            is_stop_here = (e_i == default_stop_idx) and is_first_phys
+            norm_glass = normalize_material(seg.glass_after)
+            semi_ov = el.clear_semi_dia_mm if (el.clear_semi_dia_mm is not None and len(surfs) == 1) else None
+            if not is_last_phys:
+                t_seg = prop_sign * (seg.thickness_after_mm or 0.0)
+                raw_surfs.append(
+                    _seg_to_zmx_dict(seg, thickness=t_seg, glass=norm_glass, is_stop=is_stop_here, semi_override=semi_ov)
+                )
+            else:
+                if norm_glass == "MIRROR":
+                    prop_sign = -prop_sign
+                t_end = (-half_len * prop_sign) if use_cb else 0.0
+                raw_surfs.append(
+                    _seg_to_zmx_dict(seg, thickness=t_end, glass=norm_glass, is_stop=is_stop_here, semi_override=semi_ov)
+                )
+
+        if use_cb:
+            exit_order = 1.0 if el.pose.order == "decenter_then_tilt" else 0.0
+            raw_surfs.append(
+                {
+                    "stype": "COORDBRK",
+                    "thickness": half_len * prop_sign,
+                    "comment": f"{el.id} pose return",
+                    "parms": {
+                        1: -el.pose.dx_mm,
+                        2: -el.pose.dy_mm,
+                        3: -el.pose.tx_deg,
+                        4: -el.pose.ty_deg,
+                        5: -el.pose.tz_deg,
+                        6: exit_order,
+                    },
+                }
+            )
+
+    # Sample Chamber / Image plane
+    chamber = spec.image_plane.chamber
+    wall_has_tilt = (
+        chamber.mode == "dish_liquid"
+        and (abs(chamber.wall.tilt_x_deg) > 1e-12 or abs(chamber.wall.tilt_y_deg) > 1e-12)
+    )
+    if chamber.mode == "air":
+        if len(raw_surfs) > 1:
+            raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + prop_sign * spec.image_plane.distance_mm
+    elif chamber.mode == "immersion":
+        med = normalize_material(
+            chamber.medium,
+            custom_nd=chamber.custom_medium_nd,
+            custom_vd=chamber.custom_medium_vd,
+        )
+        if len(raw_surfs) > 1:
+            if raw_surfs[-1]["stype"] == "COORDBRK":
+                raw_surfs.append(
+                    {
+                        "stype": "STANDARD",
+                        "thickness": prop_sign * chamber.depth_in_medium_mm,
+                        "glass": med,
+                        "comment": "Immersion Medium",
+                    }
+                )
+            else:
+                raw_surfs[-1]["glass"] = med
+                raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + prop_sign * chamber.depth_in_medium_mm
+    elif chamber.mode == "dish_liquid":
+        wall = chamber.wall
+        wall_mat = normalize_material(wall.material, custom_nd=wall.custom_nd, custom_vd=wall.custom_vd)
+        med = normalize_material(
+            chamber.medium,
+            custom_nd=chamber.custom_medium_nd,
+            custom_vd=chamber.custom_medium_vd,
+        )
+        if len(raw_surfs) > 1:
+            raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + prop_sign * chamber.air_gap_before_mm
+        if wall_has_tilt:
+            raw_surfs.append(
+                {
+                    "stype": "COORDBRK",
+                    "thickness": 0.0,
+                    "comment": "Chamber Wall Tilt",
+                    "parms": {3: wall.tilt_x_deg, 4: wall.tilt_y_deg, 6: 0.0},
+                }
+            )
+        r_front = wall.radius_mm if (wall.radius_mm is not None and abs(wall.radius_mm) > 1e-6) else None
+        r_back = None
+        if r_front is not None:
+            sign_r = 1.0 if r_front > 0 else -1.0
+            r_back = (r_front - sign_r * wall.thickness_mm) if abs(r_front) > wall.thickness_mm else r_front
+        raw_surfs.append(
+            {
+                "stype": "STANDARD",
+                "radius_mm": r_front,
+                "thickness": prop_sign * wall.thickness_mm,
+                "glass": wall_mat,
+                "semi_dia": wall.semi_dia_mm,
+                "comment": f"Chamber Wall Front ({wall.material})",
+            }
+        )
+        if wall_has_tilt:
+            raw_surfs.append(
+                {
+                    "stype": "STANDARD",
+                    "radius_mm": r_back,
+                    "thickness": 0.0,
+                    "glass": med,
+                    "semi_dia": wall.semi_dia_mm,
+                    "comment": f"Chamber Liquid ({chamber.medium})",
+                }
+            )
+            raw_surfs.append(
+                {
+                    "stype": "COORDBRK",
+                    "thickness": prop_sign * chamber.depth_in_medium_mm,
+                    "comment": "Chamber Tilt Return",
+                    "parms": {3: -wall.tilt_x_deg, 4: -wall.tilt_y_deg, 6: 1.0},
+                }
+            )
+        else:
+            raw_surfs.append(
+                {
+                    "stype": "STANDARD",
+                    "radius_mm": r_back,
+                    "thickness": prop_sign * chamber.depth_in_medium_mm,
+                    "glass": med,
+                    "semi_dia": wall.semi_dia_mm,
+                    "comment": f"Chamber Liquid ({chamber.medium})",
+                }
+            )
+
+    # Image surface
+    raw_surfs.append({"stype": "STANDARD", "thickness": 0.0, "comment": "IMA"})
+
+    for idx, sd in enumerate(raw_surfs):
+        lines.extend(
+            _emit_zmx_surface(
+                idx,
+                stype=sd.get("stype", "STANDARD"),
+                radius_mm=sd.get("radius_mm"),
+                thickness=sd.get("thickness", 0.0),
+                glass=sd.get("glass"),
+                conic=float(sd.get("conic", 0.0)),
+                semi_dia=sd.get("semi_dia"),
+                is_stop=bool(sd.get("is_stop", False)),
+                comment=str(sd.get("comment", "")),
+                parms=sd.get("parms"),
+            )
+        )
+    return "\n".join(lines) + "\n"

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ PRIORITY_ZMF_FILES = [
 ]
 
 CATEGORY_LABELS_ZH = {
+    "axicon": "轴锥镜",
     "plano_convex": "平凸透镜",
     "biconvex": "双凸透镜",
     "plano_concave": "平凹透镜",
@@ -42,11 +45,177 @@ CATEGORY_LABELS_ZH = {
 }
 
 
+def _build_builtin_axicon_records() -> list[ParsedLensRecord]:
+    """Curated built-in lab axicon models (singlets + achromatic cemented axicons) for immediate testing."""
+    records: list[ParsedLensRecord] = []
+
+    def _single_axicon(
+        part_no: str,
+        name: str,
+        base_deg: float,
+        dia_mm: float,
+        thick_mm: float,
+        glass: str,
+        catalogs: list[str],
+    ) -> ParsedLensRecord:
+        a1 = -math.tan(math.radians(base_deg))
+        semi = dia_mm / 2.0
+        surfs = [
+            SurfaceSegment(
+                surf_type="standard",
+                thickness_after_mm=thick_mm,
+                glass_after=glass,
+                semi_dia_mm=semi,
+                comment=f"{part_no} Plano",
+            ),
+            SurfaceSegment(
+                surf_type="oddasph",
+                asphere_coeffs={"a1": round(a1, 10)},
+                semi_dia_mm=semi,
+                comment=f"{part_no} Cone {base_deg}deg",
+            ),
+        ]
+        sha = hashlib.sha256(f"builtin:{part_no}".encode("utf-8")).hexdigest()[:16]
+        return ParsedLensRecord(
+            vendor="OPTICBENCH_LAB",
+            part_no=part_no,
+            name=name,
+            category="axicon",
+            shape="axicon",
+            num_elements=1,
+            efl_mm=None,
+            bfl_mm=None,
+            diameter_mm=dia_mm,
+            center_thickness_mm=thick_mm,
+            primary_glass=glass,
+            glasses=[glass],
+            catalogs=catalogs,
+            ref_wavelength_um=0.532,
+            wavelengths_um=[0.405, 0.532, 0.660],
+            surfaces=surfs,
+            supported=True,
+            unsupported_reason="",
+            fidelity="exact_vendor",
+            source_file="builtin_axicon_pack",
+            source_sha256=sha,
+        )
+
+    # 1-5: Standard single-element UVFS & N-BK7 axicons across common lab angles
+    records.extend(
+        [
+            _single_axicon(
+                "OB-AX-UVFS-05D",
+                "0.5° 熔石英单片轴锥镜 Ø25.4mm（长无衍射景深）",
+                0.5, 25.4, 5.0, "SILICA", ["MISC"],
+            ),
+            _single_axicon(
+                "OB-AX-UVFS-1D",
+                "1.0° 熔石英单片轴锥镜 Ø25.4mm（可见/紫外通用）",
+                1.0, 25.4, 5.0, "SILICA", ["MISC"],
+            ),
+            _single_axicon(
+                "OB-AX-UVFS-2D",
+                "2.0° 熔石英单片轴锥镜 Ø25.4mm（标准贝塞尔测试）",
+                2.0, 25.4, 5.44, "SILICA", ["MISC"],
+            ),
+            _single_axicon(
+                "OB-AX-UVFS-5D",
+                "5.0° 熔石英单片轴锥镜 Ø25.4mm（紧凑细主瓣）",
+                5.0, 25.4, 6.0, "SILICA", ["MISC"],
+            ),
+            _single_axicon(
+                "OB-AX-BK7-10D",
+                "10.0° N-BK7 陡角单片轴锥镜 Ø25.4mm（高 NA 光环）",
+                10.0, 25.4, 7.0, "N-BK7", ["SCHOTT"],
+            ),
+        ]
+    )
+
+    # 6: 2-element cemented achromatic axicon (CAF2 / BAF2, Ø12.7mm)
+    records.append(
+        ParsedLensRecord(
+            vendor="OPTICBENCH_LAB",
+            part_no="OB-AX-ACHRO2-127",
+            name="2片消色差胶合轴锥镜 (CaF2/BaF2) Ø12.7mm",
+            category="axicon",
+            shape="axicon_doublet",
+            num_elements=2,
+            efl_mm=None,
+            bfl_mm=None,
+            diameter_mm=12.7,
+            center_thickness_mm=10.0,
+            primary_glass="CAF2",
+            glasses=["CAF2", "BAF2"],
+            catalogs=["MISC", "SCHOTT"],
+            ref_wavelength_um=0.532,
+            wavelengths_um=[0.405, 0.532, 0.660],
+            surfaces=[
+                SurfaceSegment(surf_type="standard", thickness_after_mm=5.0, glass_after="CAF2", semi_dia_mm=6.35, comment="Achro2 Front"),
+                SurfaceSegment(surf_type="oddasph", thickness_after_mm=5.0, glass_after="BAF2", asphere_coeffs={"a1": -0.7494695469}, semi_dia_mm=6.35, comment="Achro2 Cemented Cone"),
+                SurfaceSegment(surf_type="oddasph", asphere_coeffs={"a1": -0.1681431909}, semi_dia_mm=6.35, comment="Achro2 Exit Cone"),
+            ],
+            supported=True,
+            unsupported_reason="",
+            fidelity="exact_vendor",
+            source_file="builtin_axicon_pack",
+            source_sha256=hashlib.sha256(b"builtin:OB-AX-ACHRO2-127").hexdigest()[:16],
+        )
+    )
+
+    # 7: 3-element cemented achromatic axicon (H-FK95N / H-ZF73 / F7, Ø12.7mm)
+    records.append(
+        ParsedLensRecord(
+            vendor="OPTICBENCH_LAB",
+            part_no="OB-AX-ACHRO3-127",
+            name="3片宽波段消色差胶合轴锥镜 (H-FK95N/H-ZF73/F7) Ø12.7mm",
+            category="axicon",
+            shape="axicon_triplet",
+            num_elements=3,
+            efl_mm=None,
+            bfl_mm=None,
+            diameter_mm=12.7,
+            center_thickness_mm=22.71,
+            primary_glass="H-FK95N",
+            glasses=["H-FK95N", "H-ZF73", "F7"],
+            catalogs=["CDGM", "SCHOTT"],
+            ref_wavelength_um=0.532,
+            wavelengths_um=[0.405, 0.532, 0.660],
+            surfaces=[
+                SurfaceSegment(surf_type="standard", thickness_after_mm=10.0, glass_after="H-FK95N", semi_dia_mm=6.35, comment="Achro3 Front"),
+                SurfaceSegment(surf_type="oddasph", thickness_after_mm=8.70914312, glass_after="H-ZF73", asphere_coeffs={"a1": -0.8945000066}, semi_dia_mm=6.35, comment="Achro3 Cone 1"),
+                SurfaceSegment(surf_type="oddasph", thickness_after_mm=4.00000069, glass_after="F7", asphere_coeffs={"a1": -1.1651706671}, semi_dia_mm=6.35, comment="Achro3 Cone 2"),
+                SurfaceSegment(surf_type="oddasph", asphere_coeffs={"a1": -0.22028992}, semi_dia_mm=6.35, comment="Achro3 Exit Cone"),
+            ],
+            supported=True,
+            unsupported_reason="",
+            fidelity="exact_vendor",
+            source_file="builtin_axicon_pack",
+            source_sha256=hashlib.sha256(b"builtin:OB-AX-ACHRO3-127").hexdigest()[:16],
+        )
+    )
+    return records
+
+
 class CatalogDB:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+        self.ensure_builtin_axicons()
+
+    def ensure_builtin_axicons(self) -> None:
+        """Reclassify existing vendor axicons to category='axicon' and seed built-in lab axicons."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE lenses
+                SET category = 'axicon'
+                WHERE category != 'axicon'
+                  AND (UPPER(name) LIKE '%AXICON%' OR name LIKE '%轴锥%' OR surfaces_json LIKE '%"oddasph"%')
+                """
+            )
+            conn.commit()
+        self.upsert_records(_build_builtin_axicon_records())
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -416,4 +585,26 @@ class CatalogDB:
         sql = f"SELECT * FROM lenses WHERE {where_sql} ORDER BY {order_sql} LIMIT ?"
         with self._connect() as conn:
             rows = conn.execute(sql, params + score_params + [limit]).fetchall()
+            # Smart token fallback when LLM passes descriptive multi-word query like "2 degree axicon 25.4"
+            if not rows and query:
+                stop_words = {"DEGREE", "DEG", "MM", "UM", "NM", "LENS", "AXICON", "OPTICAL", "PLANO", "CONVEX", "锥镜", "轴锥镜", "透镜", "平凸"}
+                tokens = [
+                    t.strip("°()[].,;")
+                    for t in re.split(r"[\s,;/]+", query.strip().upper())
+                    if t.strip("°()[].,;") and t.strip("°()[].,;") not in stop_words
+                ]
+                base_clauses = clauses[:-1]  # drop literal query clause
+                base_params = params[:-3]
+                if tokens:
+                    or_parts = []
+                    tok_params: list[Any] = []
+                    for tok in tokens[:5]:
+                        pat = f"%{tok}%"
+                        or_parts.append("(UPPER(part_no) LIKE ? OR UPPER(name) LIKE ? OR UPPER(vendor) LIKE ?)")
+                        tok_params.extend([pat, pat, pat])
+                    fb_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses + ['(' + ' OR '.join(or_parts) + ')'])} ORDER BY {order_sql} LIMIT ?"
+                    rows = conn.execute(fb_sql, base_params + tok_params + score_params + [limit]).fetchall()
+                if not rows and category and category != "all":
+                    cat_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses)} ORDER BY {order_sql} LIMIT ?"
+                    rows = conn.execute(cat_sql, base_params + score_params + [limit]).fetchall()
         return [self.row_to_item(r) for r in rows]

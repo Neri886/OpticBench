@@ -112,6 +112,15 @@ def _classify_category(
         return "cylindrical"
     if any((s.glass_after or "").upper() == "MIRROR" for s in surfaces) or "mirror" in low:
         return "mirror"
+    if (
+        "axicon" in low
+        or "轴锥" in low
+        or any(
+            s.surf_type == "oddasph" and abs(float((s.asphere_coeffs or {}).get("a1", 0.0))) > 1e-6
+            for s in surfaces
+        )
+    ):
+        return "axicon"
     if any(s.surf_type in ("evenasph", "oddasph") for s in surfaces) or "aspher" in low:
         return "asphere"
     if num_glass_segments >= 2 or "achrom" in low or "doublet" in low or "triplet" in low:

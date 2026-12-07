@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from .compiler import CompiledBench, compile_bench, make_air_baseline_spec
+from .errors import record_error
 from .metrics import MetricContext, MetricRegistry, get_default_registry
 from .models import BenchSpec, PlotOptions, SweepAxis, SweepRequest
 from .plotting import compute_layout_data, compute_spot_data
@@ -489,8 +490,12 @@ class SimulationService:
         self.jobs_root = jobs_root.resolve()
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self.registry = registry or get_default_registry(self.jobs_root.parent)
+        self.zemax_service: Any | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._dedup: dict[str, str] = {}
+
+    def set_zemax_service(self, zemax_service: Any) -> None:
+        self.zemax_service = zemax_service
 
     @staticmethod
     def _build_layout_view(opts: PlotOptions) -> str:
@@ -683,18 +688,9 @@ class SimulationService:
         }
 
     def export_zmx(self, spec: BenchSpec) -> str:
-        compiled = compile_bench(spec)
-        job_id = f"exp-{uuid.uuid4().hex[:8]}"
-        job_dir = self.jobs_root / job_id
-        out_zmx = job_dir / "opticbench_export.zmx"
-        self.worker.run_session_batch(
-            compiled.lens_text,
-            job_dir,
-            [("export_zmx", {"out": str(out_zmx), "check": False})],
-        )
-        if not out_zmx.exists():
-            raise RuntimeError("LensBench 导出 .zmx 失败，未生成目标文件")
-        return out_zmx.read_text(encoding="utf-8", errors="replace")
+        from .compiler import compile_bench_to_zmx
+
+        return compile_bench_to_zmx(spec)
 
     def _validate_sweep_metrics(self, req: SweepRequest) -> None:
         all_specs = self.registry.all_metric_specs()
@@ -704,7 +700,9 @@ class SimulationService:
             if req.spec.source.afocal_image and m in AFOCAL_BLOCKED_METRICS:
                 raise ValueError(f"无焦像方模式下不支持指标 {m}")
 
-    def _eval_point_metrics(self, pt_spec: BenchSpec, pt_dir: Path, req: SweepRequest) -> tuple[dict[str, float | None], list[str]]:
+    def _eval_point_metrics(
+        self, pt_spec: BenchSpec, pt_dir: Path, req: SweepRequest
+    ) -> tuple[dict[str, float | None], list[str], list[str]]:
         compiled = compile_bench(pt_spec)
         ctx = MetricContext(
             spec=pt_spec,
@@ -719,11 +717,127 @@ class SimulationService:
         res_list = self.registry.evaluate(ctx, metric_ids=req.metrics)
         out_map: dict[str, float | None] = {m: None for m in req.metrics}
         ev_ids: list[str] = []
+        errs: list[str] = []
         for mr in res_list:
             ev_ids.extend(mr.evidence_ids)
             if mr.status == "ok" and mr.value is not None:
                 out_map[mr.metric_id] = mr.value
-        return out_map, ev_ids
+            else:
+                reason = (getattr(mr, "reason", None) or getattr(mr, "error", None) or "").strip()
+                if reason:
+                    errs.append(f"{mr.metric_id}: {reason}")
+                elif mr.status != "ok":
+                    errs.append(f"{mr.metric_id}: 状态={mr.status}")
+        return out_map, ev_ids, errs
+
+    @staticmethod
+    def _is_license_or_unavailable_error(errs: list[str]) -> bool:
+        joined = " | ".join(errs).lower()
+        return any(
+            tok in joined
+            for tok in (
+                "e-license",
+                "license",
+                "optic.chat",
+                "连不上",
+                "授权",
+                "登录",
+                "未找到 lensbench",
+                "brokenpipe",
+                "eof",
+            )
+        )
+
+    def _eval_point_metrics_zemax(
+        self, pt_spec: BenchSpec, req: SweepRequest
+    ) -> tuple[dict[str, float | None], list[str], list[str]]:
+        if self.zemax_service is None:
+            raise RuntimeError("Zemax 服务未挂载，无法使用 Zemax 引擎执行扫描。")
+        from .models import ZemaxCoreRequest
+
+        metrics_set = set(req.metrics)
+        need_spot = bool(metrics_set & {"rms_spot_um", "geo_spot_um", "effl_mm", "bfl_mm", "totr_mm"})
+        need_wf = bool(metrics_set & {"wavefront_rms_waves", "wavefront_pv_waves"})
+        need_huygens = bool(metrics_set & {"strehl", "huygens_psf_peak", "huygens_main_lobe_um", "bessel_wave_fwhm_um"})
+        need_mtf = bool(metrics_set & {"mtf_t", "mtf_s"})
+        need_chrom = bool(metrics_set & {"focal_shift_um"})
+        if not (need_spot or need_wf or need_huygens or need_mtf or need_chrom):
+            need_spot = True
+
+        z_req = ZemaxCoreRequest(
+            spec=pt_spec,
+            sync_from_spec=True,
+            field_index=req.field_index + 1,  # Zemax 1-based field index
+            wave_index=1,
+            include_spot=need_spot,
+            include_wavefront=need_wf,
+            include_huygens=need_huygens,
+            include_mtf=need_mtf,
+            include_chromatic=need_chrom,
+            psf_sampling=max(64, min(256, int(req.psf_sampling or 64))),
+            compare_lensbench=False,
+        )
+        z_res = self.zemax_service.run_core_analysis(z_req)
+        z_sum = z_res.get("summary") or {}
+        z_mtf = z_res.get("mtf") or {}
+        out_map: dict[str, float | None] = {m: None for m in req.metrics}
+        errs: list[str] = []
+
+        def _interp_mtf(curve_key: str) -> float | None:
+            freqs = z_mtf.get("freq") or []
+            vals = z_mtf.get(curve_key) or []
+            if not freqs or not vals or len(freqs) != len(vals):
+                return None
+            try:
+                fx = np.asarray(freqs, dtype=float)
+                fy = np.asarray(vals, dtype=float)
+                if fx.size < 2:
+                    return float(fy[0])
+                order = np.argsort(fx)
+                fx, fy = fx[order], fy[order]
+                target = float(req.mtf_freq_lpmm)
+                if target < fx[0] or target > fx[-1]:
+                    return float(np.interp(target, fx, fy))
+                return float(np.interp(target, fx, fy))
+            except Exception:
+                return None
+
+        mapping: dict[str, Any] = {
+            "effl_mm": z_sum.get("effl_mm"),
+            "bfl_mm": z_sum.get("bfl_mm"),
+            "totr_mm": z_sum.get("totr_mm"),
+            "rms_spot_um": z_sum.get("rms_spot_um"),
+            "geo_spot_um": z_sum.get("geo_spot_um"),
+            "strehl": z_sum.get("strehl"),
+            "huygens_psf_peak": z_sum.get("strehl"),
+            "huygens_main_lobe_um": z_sum.get("huygens_fwhm_um"),
+            "bessel_wave_fwhm_um": z_sum.get("huygens_fwhm_um"),
+            "wavefront_rms_waves": z_sum.get("opd_rms_waves"),
+            "wavefront_pv_waves": z_sum.get("opd_pv_waves"),
+            "focal_shift_um": z_sum.get("chromatic_shift_pv_um"),
+            "mtf_t": _interp_mtf("tangential") if need_mtf else None,
+            "mtf_s": _interp_mtf("sagittal") if need_mtf else None,
+        }
+        unsupported: list[str] = []
+        for m in req.metrics:
+            if m in mapping:
+                v = mapping[m]
+                if isinstance(v, (int, float)) and np.isfinite(v):
+                    out_map[m] = float(v)
+                else:
+                    errs.append(f"{m}: Zemax 未返回有效数值")
+            else:
+                unsupported.append(m)
+        if unsupported:
+            errs.append(f"Zemax 快速扫描暂不支持指标: {', '.join(unsupported)}")
+        return out_map, ["zemax:core_analysis"], errs
+
+    def _ensure_zemax_ready_for_sweep(self) -> None:
+        if self.zemax_service is None:
+            raise RuntimeError("Zemax 服务未初始化。")
+        st = self.zemax_service.status()
+        if not st.get("connected"):
+            self.zemax_service.connect(mode="standalone")
 
     def _run_sweep_sync(self, job_id: str, req: SweepRequest) -> None:
         job = self._jobs[job_id]
@@ -737,6 +851,11 @@ class SimulationService:
                 else None
             )
 
+            active_engine = req.engine if req.engine in ("lensbench", "zemax") else "lensbench"
+            if active_engine == "zemax":
+                self._ensure_zemax_ready_for_sweep()
+            job["engine_used"] = active_engine
+
             # Fix nominal focus once if auto_focus=True AND sweeping a pose/coordbreak parameter,
             # so all sweep points share the same physical detector plane!
             base_spec = copy.deepcopy(req.spec)
@@ -746,8 +865,22 @@ class SimulationService:
                 or (req.axis2 is not None and (req.axis2.param.startswith("pose.") or req.axis2.param.startswith("wall.tilt")))
             )
             if base_spec.image_plane.auto_focus and sweep_introduces_cb:
-                nom = self.analyze_single(base_spec, include_plots=False)
-                nom_bfl = _extract_scalar_from_analysis("bfl_mm", nom)
+                nom_bfl: float | None = None
+                if active_engine == "zemax":
+                    try:
+                        z_vals, _, _ = self._eval_point_metrics_zemax(
+                            base_spec,
+                            req.model_copy(update={"metrics": ["bfl_mm"]}),
+                        )
+                        nom_bfl = z_vals.get("bfl_mm")
+                    except Exception:
+                        nom_bfl = None
+                else:
+                    try:
+                        nom = self.analyze_single(base_spec, include_plots=False)
+                        nom_bfl = _extract_scalar_from_analysis("bfl_mm", nom)
+                    except Exception:
+                        nom_bfl = None
                 if nom_bfl is not None:
                     base_spec.image_plane.auto_focus = False
                     if base_spec.image_plane.chamber.mode == "air":
@@ -756,6 +889,43 @@ class SimulationService:
                         base_spec.image_plane.chamber.depth_in_medium_mm = nom_bfl
 
             evidences: list[str] = []
+            point_errors: list[str] = []
+            ok_points = 0
+            failed_points = 0
+
+            def _eval_one(pt_spec: BenchSpec, pt_dir: Path, is_first_point: bool) -> dict[str, float | None]:
+                nonlocal active_engine, ok_points, failed_points
+                if active_engine == "zemax":
+                    vals_map, evs, errs = self._eval_point_metrics_zemax(pt_spec, req)
+                else:
+                    vals_map, evs, errs = self._eval_point_metrics(pt_spec, pt_dir, req)
+                    # Auto-fallback on first point when LensBench license/engine is unavailable
+                    if (
+                        is_first_point
+                        and req.engine == "auto"
+                        and all(v is None for v in vals_map.values())
+                        and self._is_license_or_unavailable_error(errs)
+                        and self.zemax_service is not None
+                    ):
+                        try:
+                            self._ensure_zemax_ready_for_sweep()
+                            active_engine = "zemax"
+                            job["engine_used"] = "zemax"
+                            job["notice"] = "检测到 LensBench 授权/引擎不可用，已自动切换为 Zemax OpticStudio 引擎执行扫描。"
+                            vals_map, evs, errs = self._eval_point_metrics_zemax(pt_spec, req)
+                        except Exception as z_exc:
+                            errs.append(f"自动回退 Zemax 失败: {z_exc}")
+
+                evidences.extend(evs)
+                if any(v is not None for v in vals_map.values()):
+                    ok_points += 1
+                else:
+                    failed_points += 1
+                for e in errs:
+                    if e and e not in point_errors and len(point_errors) < 8:
+                        point_errors.append(e)
+                return vals_map
+
             if vals2 is None:
                 total = len(vals1)
                 job["total_points"] = total
@@ -767,21 +937,62 @@ class SimulationService:
                     pt_spec = apply_axis_value(base_spec, req.axis1, v1)
                     pt_dir = self.jobs_root / job_id / f"pt_{idx}"
                     try:
-                        vals_map, evs = self._eval_point_metrics(pt_spec, pt_dir, req)
-                        evidences.extend(evs)
+                        vals_map = _eval_one(pt_spec, pt_dir, idx == 0)
                         for m in req.metrics:
                             series[m].append(vals_map.get(m))
-                    except Exception:
+                    except Exception as pt_exc:
+                        failed_points += 1
+                        msg = str(pt_exc)
+                        if msg not in point_errors and len(point_errors) < 8:
+                            point_errors.append(msg)
                         for m in req.metrics:
                             series[m].append(None)
                     job["completed_points"] = idx + 1
+                    job["ok_points"] = ok_points
+                    job["failed_points"] = failed_points
+
+                if ok_points == 0:
+                    root_err = point_errors[0] if point_errors else "所有扫描点均未产出有效数据"
+                    if self._is_license_or_unavailable_error(point_errors):
+                        err_info = record_error(
+                            "OB-SWEEP-201",
+                            f"LensBench 引擎当前授权过期或离线不可用（{root_err}）",
+                            hint="请将扫描栏引擎切换为「Zemax OpticStudio」，或在终端执行 lb login 刷新 LensBench 授权。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    elif active_engine == "zemax":
+                        err_info = record_error(
+                            "OB-SWEEP-202",
+                            f"Zemax 引擎扫描未产出有效数值（{root_err}）",
+                            hint="请检查所选指标是否适用于当前光路（例如轴锥镜不适用单焦点 BFL），并确认 OpticStudio 正常连接。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    else:
+                        err_info = record_error(
+                            "OB-SWEEP-301",
+                            f"全部扫描点均未产出有效指标（{root_err}）",
+                            hint="请确认所选指标适用于当前光路类型，或尝试切换 Zemax OpticStudio 引擎。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    job["point_errors"] = point_errors
+                    job["error_code"] = err_info["code"]
+                    job["trace_id"] = err_info["trace_id"]
+                    job["status"] = "failed"
+                    job["error"] = err_info["display"]
+                    job["finished_at"] = time.time()
+                    return
 
                 # Atomic publish
+                job["point_errors"] = point_errors
                 job["result"] = {
                     "mode": "1d",
+                    "engine_used": active_engine,
                     "axis1": req.axis1.model_dump(),
                     "x": vals1,
                     "metrics": series,
+                    "ok_points": ok_points,
+                    "failed_points": failed_points,
+                    "point_errors": point_errors,
                     "evidence_ids": sorted(set(evidences)),
                 }
             else:
@@ -799,31 +1010,94 @@ class SimulationService:
                         pt_spec = apply_axis_value(apply_axis_value(base_spec, req.axis1, v1), req.axis2, v2)
                         pt_dir = self.jobs_root / job_id / f"pt_{j}_{i}"
                         try:
-                            vals_map, evs = self._eval_point_metrics(pt_spec, pt_dir, req)
-                            evidences.extend(evs)
+                            vals_map = _eval_one(pt_spec, pt_dir, done == 0)
                             for m in req.metrics:
                                 grids[m][j][i] = vals_map.get(m)
-                        except Exception:
+                        except Exception as pt_exc:
+                            failed_points += 1
+                            msg = str(pt_exc)
+                            if msg not in point_errors and len(point_errors) < 8:
+                                point_errors.append(msg)
                             for m in req.metrics:
                                 grids[m][j][i] = None
                         done += 1
                         job["completed_points"] = done
+                        job["ok_points"] = ok_points
+                        job["failed_points"] = failed_points
 
+                if ok_points == 0:
+                    root_err = point_errors[0] if point_errors else "所有二维扫描点均未产出有效数据"
+                    if self._is_license_or_unavailable_error(point_errors):
+                        err_info = record_error(
+                            "OB-SWEEP-201",
+                            f"LensBench 引擎当前授权过期或离线不可用（{root_err}）",
+                            hint="请将扫描栏引擎切换为「Zemax OpticStudio」，或在终端执行 lb login 刷新 LensBench 授权。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    elif active_engine == "zemax":
+                        err_info = record_error(
+                            "OB-SWEEP-202",
+                            f"Zemax 引擎二维扫描未产出有效数值（{root_err}）",
+                            hint="请检查所选指标是否适用于当前光路，并确认 OpticStudio 正常连接。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    else:
+                        err_info = record_error(
+                            "OB-SWEEP-301",
+                            f"全部二维扫描点均未产出有效指标（{root_err}）",
+                            hint="请确认所选指标适用于当前光路类型，或尝试切换 Zemax OpticStudio 引擎。",
+                            context={"job_id": job_id, "engine": active_engine, "metrics": req.metrics},
+                        )
+                    job["point_errors"] = point_errors
+                    job["error_code"] = err_info["code"]
+                    job["trace_id"] = err_info["trace_id"]
+                    job["status"] = "failed"
+                    job["error"] = err_info["display"]
+                    job["finished_at"] = time.time()
+                    return
+
+                job["point_errors"] = point_errors
                 job["result"] = {
                     "mode": "2d",
+                    "engine_used": active_engine,
                     "axis1": req.axis1.model_dump(),
                     "axis2": req.axis2.model_dump(),
                     "x": vals1,
                     "y": vals2,
                     "metrics": grids,
+                    "ok_points": ok_points,
+                    "failed_points": failed_points,
+                    "point_errors": point_errors,
                     "evidence_ids": sorted(set(evidences)),
                 }
 
             job["status"] = "done"
             job["finished_at"] = time.time()
-        except Exception as exc:
+        except ValueError as exc:
+            err_info = record_error(
+                "OB-SWEEP-101",
+                str(exc),
+                hint="请检查扫描轴参数、起止值与所选观测指标是否兼容当前光路。",
+                exc=exc,
+                context={"job_id": job_id, "metrics": req.metrics},
+            )
+            job["error_code"] = err_info["code"]
+            job["trace_id"] = err_info["trace_id"]
             job["status"] = "failed"
-            job["error"] = str(exc)
+            job["error"] = err_info["display"]
+            job["finished_at"] = time.time()
+        except Exception as exc:
+            err_info = record_error(
+                "OB-SWEEP-500",
+                f"{type(exc).__name__}: {exc}",
+                hint="完整堆栈已写入 data/opticbench_errors.jsonl，可凭错误码与追踪号快速定位。",
+                exc=exc,
+                context={"job_id": job_id, "engine": req.engine, "metrics": req.metrics},
+            )
+            job["error_code"] = err_info["code"]
+            job["trace_id"] = err_info["trace_id"]
+            job["status"] = "failed"
+            job["error"] = err_info["display"]
             job["finished_at"] = time.time()
 
     def submit_sweep(self, req: SweepRequest) -> dict[str, Any]:
@@ -831,7 +1105,7 @@ class SimulationService:
         self._validate_sweep_metrics(req)
         engine_ver = self.worker.server_info.get("version", "unknown")
         dedup_payload = json.dumps(
-            {"req": req.model_dump(mode="json"), "engine": engine_ver},
+            {"req": req.model_dump(mode="json"), "engine": engine_ver, "sweep_engine": req.engine},
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -839,7 +1113,7 @@ class SimulationService:
         existing_id = self._dedup.get(dedup_key)
         if existing_id and existing_id in self._jobs:
             ex = self._jobs[existing_id]
-            if ex["status"] in ("queued", "running", "done"):
+            if ex["status"] in ("queued", "running") or (ex["status"] == "done" and (ex.get("ok_points") or 0) > 0):
                 return ex
 
         job_id = f"sw-{uuid.uuid4().hex[:10]}"
@@ -847,7 +1121,12 @@ class SimulationService:
             "job_id": job_id,
             "dedup_key": dedup_key,
             "status": "queued",
+            "engine_used": req.engine,
+            "notice": None,
             "completed_points": 0,
+            "ok_points": 0,
+            "failed_points": 0,
+            "point_errors": [],
             "total_points": req.axis1.steps * (req.axis2.steps if req.axis2 else 1),
             "created_at": time.time(),
             "finished_at": None,

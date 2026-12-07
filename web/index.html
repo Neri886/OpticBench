@@ -7,7 +7,9 @@
   <script src="/static/vendor/tailwindcss.js"></script>
   <script src="/static/vendor/plotly-2.35.2.min.js"></script>
   <style>
-    body { background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    body { background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; user-select: text; -webkit-user-select: text; }
+    #aiMessages, #aiMessages * { user-select: text; -webkit-user-select: text; }
+    #aiInput { resize: none; min-height: 38px; max-height: 160px; line-height: 1.45; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; }
     .card-sub { background: #0f172a; border: 1px solid #334155; border-radius: 8px; }
     .inp { background: #0f172a; border: 1px solid #475569; color: #f8fafc; border-radius: 6px; padding: 4px 8px; font-size: 13px; }
@@ -31,24 +33,34 @@
     .pz-stage img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; }
   </style>
 </head>
-<body class="min-h-screen flex flex-col">
+<body class="h-screen overflow-hidden flex flex-col">
   <!-- Top Bar -->
-  <header class="bg-slate-900 border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-30">
+  <header class="shrink-0 bg-slate-900 border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-30">
     <div class="flex items-center gap-3">
       <div class="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center font-bold text-white">OB</div>
       <div>
         <div class="font-bold text-slate-100 leading-tight">OpticBench</div>
         <div class="text-xs text-slate-400">实验室积木式光路搭台 · 样品环境 · 自动化仿真</div>
       </div>
-      <div id="statusPill" class="ml-3 flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
+      <div id="statusPill" class="ml-2 flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
         <span id="engineDot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
         <span id="engineStatusText">引擎预热中...</span>
         <span class="text-slate-500">|</span>
         <span id="catalogCountText">现货库加载中</span>
       </div>
+      <!-- Dual-Engine Tab Switcher -->
+      <div class="ml-2 inline-flex rounded-lg bg-slate-950 border border-slate-700 p-0.5 text-xs">
+        <button id="mainTabBtnBench" onclick="switchMainTab('bench')" class="px-3 py-1 rounded-md font-medium bg-sky-600 text-white transition">
+          工作台 · LensBench
+        </button>
+        <button id="mainTabBtnZemax" onclick="switchMainTab('zemax')" class="px-3 py-1 rounded-md font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition">
+          <span id="zemaxTabDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          <span>Zemax 深度仿真</span>
+        </button>
+      </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2">
+    <div id="benchTopActions" class="flex flex-wrap items-center gap-2">
       <select id="presetSelect" class="inp text-xs max-w-xs"></select>
       <button onclick="loadSelectedPreset()" class="btn btn-ghost text-xs">载入模板</button>
       <button onclick="runAnalyze()" id="btnAnalyze" class="btn btn-primary text-xs">▶ 运行体检</button>
@@ -60,8 +72,10 @@
   </header>
 
   <!-- Main Content + Optional AI Drawer -->
-  <div class="flex-1 flex overflow-hidden">
-    <main class="flex-1 overflow-y-auto p-4 space-y-4">
+  <div class="flex-1 flex min-h-0 overflow-hidden">
+    <main class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+      <!-- ==================== TAB 1: LENSBENCH WORKBENCH ==================== -->
+      <div id="viewBench" class="space-y-4">
       <!-- Section 1: Optical Bench Track -->
       <section class="card p-4">
         <div class="flex items-center justify-between mb-3">
@@ -327,7 +341,12 @@
             <h2 class="font-semibold text-slate-100">4. 自动化因素敏感度扫描（1D 曲线 / 2D 热力图）</h2>
             <p class="text-xs text-slate-400">任意组合：元件偏心/倾斜/间距、光源波长/孔径、样品皿壁厚/倾斜/溶液折射率 × 多种成像与光强指标</p>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <select id="sweepEngine" class="inp text-xs py-1" title="选择自动化扫描计算引擎">
+              <option value="auto">引擎: 自动 (LB优先→Zemax)</option>
+              <option value="zemax">引擎: Zemax OpticStudio</option>
+              <option value="lensbench">引擎: LensBench</option>
+            </select>
             <button onclick="startSweep()" id="btnStartSweep" class="btn btn-primary text-xs">▶ 开始自动化扫描</button>
             <button onclick="cancelSweep()" id="btnCancelSweep" class="hidden btn btn-danger text-xs">■ 取消</button>
             <button onclick="exportSweepCsv()" id="btnExportCsv" class="hidden btn btn-ghost text-xs">⬇ 导出 CSV</button>
@@ -386,6 +405,9 @@
           </div>
         </div>
 
+        <!-- Sweep Local Status / Error Banner -->
+        <div id="sweepStatusBanner" class="hidden rounded-lg p-2.5 text-xs"></div>
+
         <!-- Sweep Progress -->
         <div id="sweepProgressWrap" class="hidden space-y-1">
           <div class="flex justify-between text-xs text-slate-300">
@@ -406,39 +428,343 @@
           <div id="sweepPlot" class="w-full h-[380px] bg-slate-950 rounded-lg border border-slate-800"></div>
         </div>
       </section>
+      </div><!-- /#viewBench -->
+
+      <!-- ==================== TAB 2: ZEMAX ZOS-API DEEP SIMULATION ==================== -->
+      <div id="viewZemax" class="hidden space-y-4">
+        <!-- Zemax Connection & Model Sync Bar -->
+        <section class="card p-4 space-y-3 border-indigo-800/60">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2.5">
+              <span id="zemaxConnDot" class="w-2.5 h-2.5 rounded-full bg-slate-500"></span>
+              <div>
+                <h2 class="font-semibold text-slate-100">Zemax OpticStudio 引擎控制台（ZOS-API）</h2>
+                <div id="zemaxConnSub" class="text-xs text-slate-400">未连接 · 按需启动，不占用日常打开速度与 OpticStudio 许可</div>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="zemaxConnMode" class="inp text-xs">
+                <option value="standalone" selected>Standalone 后台独立引擎（推荐）</option>
+                <option value="extension">挂载已打开的 OpticStudio（交互式扩展）</option>
+              </select>
+              <button id="btnZemaxConnect" onclick="connectZemax()" class="btn btn-primary text-xs">⚡ 连接 Zemax 引擎</button>
+              <button id="btnZemaxDisconnect" onclick="disconnectZemax()" class="hidden btn btn-danger text-xs">⏹ 断开并释放许可</button>
+            </div>
+          </div>
+
+          <!-- Model Source & Actions -->
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btnZemaxSync" onclick="syncBenchToZemax()" class="btn btn-emerald text-xs">⇄ 从工作台同步当前光路</button>
+              <label class="btn btn-ghost text-xs cursor-pointer">
+                ⬆ 加载本地 .zmx / .zos
+                <input id="zemaxFileInput" type="file" accept=".zmx,.zos" class="hidden" onchange="uploadZemaxFile(this)" />
+              </label>
+              <button onclick="openInOpticStudio()" class="btn btn-ghost text-xs">↗ 在 OpticStudio 中打开</button>
+            </div>
+            <div id="zemaxModelBadge" class="text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded px-2.5 py-1">
+              尚未加载光路模型
+            </div>
+          </div>
+
+          <div id="zemaxErrBox" class="hidden rounded-lg bg-red-950/70 border border-red-700/70 p-2.5 text-xs text-red-200"></div>
+          <div id="zemaxWarnBox" class="hidden rounded-lg bg-amber-950/60 border border-amber-700/60 p-2.5 text-xs text-amber-200 space-y-1"></div>
+        </section>
+
+        <!-- Section Z1: Core Native Verification & LensBench Comparison -->
+        <section class="card p-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="font-semibold text-slate-100">1. Zemax 原生核心复核与 LensBench 并排对比</h2>
+              <p class="text-xs text-slate-400 mt-0.5">直接调用 OpticStudio 原生分析（点列图、波前图、Huygens PSF、MTF、色焦移），并与工作台 LensBench 结果逐项核对偏差</p>
+            </div>
+            <button id="btnZemaxRunCore" onclick="runZemaxCoreAnalysis()" class="btn btn-primary text-xs">▶ 运行 Zemax 核心复核</button>
+          </div>
+
+          <div class="card-sub p-3 flex flex-wrap items-center gap-3 text-xs">
+            <div class="flex items-center gap-1.5">
+              <span class="text-slate-400">视场</span>
+              <select id="zCoreField" class="inp text-xs w-28"></select>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-slate-400">波长</span>
+              <select id="zCoreWave" class="inp text-xs w-28"></select>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-slate-400">MTF</span>
+              <select id="zCoreMtfType" class="inp text-xs">
+                <option value="fft" selected>FFT MTF</option>
+                <option value="huygens">Huygens MTF</option>
+              </select>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-slate-400">PSF采样</span>
+              <select id="zCorePsfSamp" class="inp text-xs">
+                <option value="64" selected>64×64</option>
+                <option value="128">128×128</option>
+              </select>
+            </div>
+            <label class="inline-flex items-center gap-1 text-slate-300"><input id="zIncSpot" type="checkbox" checked />点列图</label>
+            <label class="inline-flex items-center gap-1 text-slate-300"><input id="zIncWf" type="checkbox" checked />波前图</label>
+            <label class="inline-flex items-center gap-1 text-slate-300"><input id="zIncPsf" type="checkbox" checked />Huygens PSF</label>
+            <label class="inline-flex items-center gap-1 text-slate-300"><input id="zIncMtf" type="checkbox" checked />MTF</label>
+            <label class="inline-flex items-center gap-1 text-slate-300"><input id="zIncChrom" type="checkbox" checked />色焦移</label>
+            <label class="inline-flex items-center gap-1 text-emerald-300 font-medium"><input id="zCompareLb" type="checkbox" checked />⚖ 与 LensBench 并排对比</label>
+          </div>
+
+          <!-- Core Summary Metric Cards -->
+          <div id="zCoreCards" class="hidden grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5"></div>
+
+          <!-- Side-by-Side Comparison Table -->
+          <div id="zCompareWrap" class="hidden card-sub p-3 space-y-2 border-emerald-800/50">
+            <div class="flex items-center justify-between">
+              <div class="text-xs font-semibold text-emerald-300">⚖ Zemax OpticStudio vs LensBench 数值交叉核对</div>
+              <div id="zCoreElapsed" class="text-[11px] text-slate-400"></div>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-700 text-slate-400">
+                    <th class="py-1.5 px-2">光学指标</th>
+                    <th class="py-1.5 px-2 text-right text-indigo-300">Zemax (ZOS-API)</th>
+                    <th class="py-1.5 px-2 text-right text-sky-300">LensBench</th>
+                    <th class="py-1.5 px-2 text-right">绝对差值 (Z - LB)</th>
+                    <th class="py-1.5 px-2 text-right">相对偏差</th>
+                  </tr>
+                </thead>
+                <tbody id="zCompareTbody" class="divide-y divide-slate-800/80"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Interactive Core Analysis Plots -->
+          <div id="zCorePlotWrap" class="hidden space-y-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button id="zPlotTabSpot" onclick="switchZemaxCorePlotTab('spot')" class="btn btn-primary text-xs">点列图 (Hexapolar)</button>
+              <button id="zPlotTabWf" onclick="switchZemaxCorePlotTab('wavefront')" class="btn btn-ghost text-xs">波前图 (OPD λ)</button>
+              <button id="zPlotTabPsf" onclick="switchZemaxCorePlotTab('huygens_psf')" class="btn btn-ghost text-xs">Huygens PSF</button>
+              <button id="zPlotTabMtf" onclick="switchZemaxCorePlotTab('mtf')" class="btn btn-ghost text-xs">MTF 曲线</button>
+              <button id="zPlotTabChrom" onclick="switchZemaxCorePlotTab('chromatic')" class="btn btn-ghost text-xs">色焦移曲线</button>
+            </div>
+            <div id="zCorePlotMain" class="w-full h-[420px] bg-slate-950 rounded-lg border border-slate-800"></div>
+            <div id="zCorePlotFooter" class="text-xs text-slate-400"></div>
+          </div>
+        </section>
+
+        <!-- Section Z2: Physical Optics Propagation (POP) -->
+        <section class="card p-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="font-semibold text-slate-100">2. POP 物理光学传播（单平面 & 轴向多平面 Z-Scan）</h2>
+              <p class="text-xs text-slate-400 mt-0.5">基于 Zemax 真实相干波前衍射传播，精确解析轴锥镜/贝塞尔光束轴向光场分布 I(x,z)、主瓣 FWHM(z) 与旁瓣环结构</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button onclick="applyZemaxPopPreset('bessel')" class="btn btn-ghost text-xs">✦ 贝塞尔轴向扫描预设</button>
+              <button onclick="applyZemaxPopPreset('gaussian')" class="btn btn-ghost text-xs">✦ 常规高斯焦点预设</button>
+              <button id="btnZemaxRunPop" onclick="runZemaxPop()" class="btn btn-primary text-xs">▶ 运行 POP 传播</button>
+              <button id="btnZemaxCancelPop" onclick="cancelZemaxPop()" class="hidden btn btn-danger text-xs">✕ 取消</button>
+              <button id="btnZemaxPopCsv" onclick="exportZemaxPopCsv()" class="hidden btn btn-ghost text-xs">⬇ 导出轴向 CSV</button>
+            </div>
+          </div>
+
+          <!-- POP Parameters Grid -->
+          <div class="card-sub p-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs">
+            <label class="space-y-1">
+              <span class="text-slate-400 block">起始面 → 结束面</span>
+              <div class="flex items-center gap-1">
+                <input id="zPopStart" type="number" value="1" min="1" class="inp w-16 text-xs" />
+                <span class="text-slate-500">→</span>
+                <input id="zPopEnd" type="number" placeholder="末面" min="1" class="inp w-16 text-xs" />
+              </div>
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400 block">波长 / 视场</span>
+              <div class="flex items-center gap-1">
+                <select id="zPopWave" class="inp flex-1 text-xs"></select>
+                <select id="zPopField" class="inp w-16 text-xs"></select>
+              </div>
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400 block">采样网格 / 数据</span>
+              <div class="flex items-center gap-1">
+                <select id="zPopSampling" class="inp flex-1 text-xs">
+                  <option value="64">64×64</option>
+                  <option value="128">128×128</option>
+                  <option value="256" selected>256×256</option>
+                  <option value="512">512×512</option>
+                </select>
+                <select id="zPopDataType" class="inp flex-1 text-xs">
+                  <option value="irradiance" selected>辐照度</option>
+                  <option value="phase">相位</option>
+                </select>
+              </div>
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400 block">入射光束 / 腰斑 (mm)</span>
+              <div class="flex items-center gap-1">
+                <select id="zPopBeamType" class="inp flex-1 text-xs">
+                  <option value="gaussian" selected>高斯</option>
+                  <option value="tophat">平顶</option>
+                </select>
+                <input id="zPopWaist" type="number" step="0.1" value="1.0" class="inp w-16 text-xs" title="入射束腰半径 w0 (mm)" />
+              </div>
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400 block">初始窗宽 (mm) / 像面窗 (µm)</span>
+              <div class="flex items-center gap-1">
+                <input id="zPopInitWidth" type="number" step="0.5" value="6.0" class="inp w-16 text-xs" title="起始面网格宽度 (mm)" />
+                <input id="zPopOutBox" type="number" step="5" placeholder="自动" class="inp flex-1 text-xs" title="留空=自动，填数值如 40 表示像面重采样至 40 µm 盒宽" />
+              </div>
+            </label>
+            <div class="space-y-1.5 flex flex-col justify-center">
+              <label class="inline-flex items-center gap-1.5 text-slate-300">
+                <input id="zPopAutoResample" type="checkbox" checked />中间面自动重采样
+              </label>
+              <label class="inline-flex items-center gap-1.5 text-slate-300">
+                <input id="zPopAsp" type="checkbox" />像面角谱传播法 (ASP)
+              </label>
+            </div>
+          </div>
+
+          <!-- Axial Z-Scan Bar -->
+          <div class="card-sub p-3 flex flex-wrap items-center gap-3 text-xs">
+            <label class="inline-flex items-center gap-1.5 font-semibold text-sky-300">
+              <input id="zPopZScan" type="checkbox" onchange="toggleZPopScanInputs()" />启用轴向多平面 Z-Scan（离焦扫描）
+            </label>
+            <div id="zPopZScanFields" class="hidden flex flex-wrap items-center gap-2">
+              <span class="text-slate-400">离焦范围 (mm)：</span>
+              <input id="zPopDzStart" type="number" step="0.1" value="-0.5" class="inp w-20 text-xs" />
+              <span class="text-slate-500">到</span>
+              <input id="zPopDzEnd" type="number" step="0.1" value="0.5" class="inp w-20 text-xs" />
+              <span class="text-slate-400 ml-2">平面数：</span>
+              <input id="zPopNumPlanes" type="number" min="3" max="41" value="11" class="inp w-16 text-xs" />
+              <span class="text-[11px] text-slate-500">（自动恢复原厚度，不修改模型）</span>
+            </div>
+          </div>
+
+          <!-- POP Progress Bar -->
+          <div id="zPopProgWrap" class="hidden space-y-1">
+            <div class="flex justify-between text-xs text-slate-300">
+              <span id="zPopProgMsg">准备 POP 传播...</span>
+              <span id="zPopProgPct">0%</span>
+            </div>
+            <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+              <div id="zPopProgBar" class="bg-indigo-500 h-2 transition-all duration-200" style="width:0%"></div>
+            </div>
+          </div>
+
+          <!-- POP Results -->
+          <div id="zPopResultWrap" class="hidden space-y-4">
+            <div id="zPopSummaryCards" class="grid grid-cols-2 sm:grid-cols-5 gap-2.5"></div>
+
+            <!-- Axial Section I(x,z) + Evolution Curves (when multi-plane Z-scan) -->
+            <div id="zPopAxialWrap" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div class="card-sub p-2.5 space-y-1.5">
+                <div class="text-xs font-medium text-slate-300">轴向纵截面光强分布 I(x, z)</div>
+                <div id="zPopAxialHeatmap" class="w-full h-[340px] bg-slate-950 rounded border border-slate-800"></div>
+              </div>
+              <div class="card-sub p-2.5 space-y-1.5">
+                <div class="text-xs font-medium text-slate-300">轴向演化曲线：主瓣 FWHM(z) · 峰值光强 · 第一旁瓣比</div>
+                <div id="zPopAxialCurves" class="w-full h-[340px] bg-slate-950 rounded border border-slate-800"></div>
+              </div>
+            </div>
+
+            <!-- Interactive Single-Plane Slice Explorer -->
+            <div class="card-sub p-3 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 text-xs">
+                  <span class="font-semibold text-slate-200">单平面 2D 光场与径向截线</span>
+                  <button onclick="stepZemaxPopSlice(-1)" class="btn btn-ghost text-xs px-2 py-0.5">◀</button>
+                  <input id="zPopSliceSlider" type="range" min="0" max="0" value="0" oninput="renderZemaxPopSlice(parseInt(this.value,10))" class="w-40 accent-indigo-500" />
+                  <button onclick="stepZemaxPopSlice(1)" class="btn btn-ghost text-xs px-2 py-0.5">▶</button>
+                  <span id="zPopSliceLabel" class="text-indigo-300 font-mono">dz = 0.000 mm</span>
+                </div>
+                <div id="zPopSliceMeta" class="text-xs text-slate-400"></div>
+              </div>
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div id="zPopSlice2d" class="w-full h-[360px] bg-slate-950 rounded border border-slate-800"></div>
+                <div id="zPopSlice1d" class="w-full h-[360px] bg-slate-950 rounded border border-slate-800"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div><!-- /#viewZemax -->
     </main>
 
-    <!-- Right AI Assistant Drawer -->
-    <aside id="aiDrawer" class="hidden w-96 bg-slate-900 border-l border-slate-800 flex flex-col">
-      <div class="p-3 border-b border-slate-800 flex items-center justify-between">
-        <div class="font-semibold text-sm text-violet-300">✦ AI 光学搭台与分析助手</div>
+    <!-- Right AI Assistant Drawer (viewport-pinned like Antigravity side panel) -->
+    <aside id="aiDrawer" class="hidden w-[400px] shrink-0 h-full min-h-0 bg-slate-900 border-l border-slate-800 flex flex-col">
+      <div class="shrink-0 p-3 border-b border-slate-800 flex items-center justify-between">
         <div class="flex items-center gap-2">
-          <button onclick="toggleAiConfig()" class="text-xs text-slate-400 hover:text-white">⚙ 配置 API</button>
-          <button onclick="toggleAiDrawer()" class="text-xs text-slate-400 hover:text-white">✕</button>
+          <div class="font-semibold text-sm text-violet-300">✦ AI 光学搭台与分析助手</div>
+          <span id="aiConnBadge" class="badge bg-slate-800 text-slate-400">离线规则</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button onclick="openHarnessModal()" title="管理 Harness 插件、Skills 与会话日志" class="text-xs text-emerald-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">⚡ 扩展</button>
+          <button onclick="clearAiChatHistory()" title="清空聊天记录开启新话题" class="text-xs text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">🗑</button>
+          <button onclick="toggleAiConfig()" class="text-xs text-slate-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">⚙ API</button>
+          <button onclick="toggleAiDrawer()" class="text-xs text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">✕</button>
         </div>
       </div>
 
       <!-- Optional API config panel -->
-      <div id="aiConfigBox" class="hidden p-3 bg-slate-950 border-b border-slate-800 space-y-2 text-xs">
-        <div class="text-slate-400">支持任意 OpenAI 兼容接口（DeepSeek / OpenAI / 本地 Ollama），仅保存在本机浏览器中：</div>
+      <div id="aiConfigBox" class="hidden shrink-0 max-h-[50%] overflow-y-auto p-3 bg-slate-950 border-b border-slate-800 space-y-2 text-xs">
+        <div class="text-slate-400">支持任意 OpenAI 兼容接口（DeepSeek / OpenAI / 本地 Ollama），仅保存在本机：</div>
         <input id="aiApiBase" placeholder="API Base (如 https://api.deepseek.com/v1)" class="inp w-full" />
-        <input id="aiApiKey" type="password" placeholder="API Key (sk-...)" class="inp w-full" />
-        <input id="aiModel" placeholder="Model (如 deepseek-chat)" class="inp w-full" />
-        <button onclick="saveAiConfig()" class="btn btn-primary w-full text-xs">保存配置</button>
-      </div>
-
-      <div id="aiMessages" class="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
-        <div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed">
-          你可以直接问我：<br/>
-          • “帮我看看最后一片镜子倾斜 ±1° 时场曲和 Strehl 怎么变”<br/>
-          • “扫一下溶液折射率从水到透明化试剂对焦点的影响”<br/>
-          • （配置 API 后）“帮我推荐一套 532nm 2× 扩束的 Thorlabs 透镜”
+        <div class="flex gap-1.5">
+          <input id="aiApiKey" type="password" placeholder="API Key (sk-...，本地 Ollama 可留空)" class="inp flex-1" />
+          <button type="button" onclick="toggleAiKeyVisibility()" id="btnAiKeyEye" class="btn btn-ghost text-xs px-2" title="显示/隐藏密钥">👁</button>
+        </div>
+        <input id="aiModel" placeholder="Model (如 deepseek-chat / gpt-4o-mini)" class="inp w-full" />
+        <div id="aiConfigStatus" class="hidden rounded-md p-2 text-[11px] leading-relaxed break-words select-text"></div>
+        <div class="flex gap-2">
+          <button type="button" id="btnAiTest" onclick="testAiConfig(false)" class="btn btn-ghost flex-1 text-xs">🔌 测试连接</button>
+          <button type="button" id="btnAiSave" onclick="saveAiConfig()" class="btn btn-primary flex-1 text-xs">✓ 测试并保存</button>
+        </div>
+        <div class="flex justify-between items-center pt-0.5 text-[11px] text-slate-500">
+          <span>保存前会自动检测接口是否可用</span>
+          <button type="button" onclick="clearAiConfig()" class="text-slate-400 hover:text-red-300 underline">清空配置</button>
         </div>
       </div>
 
-      <div class="p-3 border-t border-slate-800 flex gap-2">
-        <input id="aiInput" placeholder="输入搭光路或分析需求..." class="inp flex-1" onkeydown="if(event.key==='Enter') sendAiChat()" />
-        <button onclick="sendAiChat()" id="btnAiSend" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">发送</button>
+      <div id="aiMessages" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs select-text">
+        <div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed select-text">
+          已启用 <strong class="text-emerald-300">OpticBench Harness 微内核</strong>（支持插件热插拔、Skills 与联网元件入库）：<br/>
+          • “帮我搭一套 3 片消色差轴锥镜光路，用 Zemax 跑核心复核与 POP Z-Scan”<br/>
+          • “本地库如果没有 AC254-075-A，帮我在网上搜一下下载模型并加入元件库”<br/>
+          • “/tolerance-sweep-analysis 扫描第一片透镜倾斜 ±1° 对弥散斑的影响”
+        </div>
+      </div>
+
+      <div class="shrink-0 p-3 border-t border-slate-800 bg-slate-900 space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center gap-1.5 text-slate-400">
+            <span>🧠 思考</span>
+            <select id="aiReasoningEffort" onchange="saveAiReasoningEffort()" class="inp text-[11px] py-0.5 px-1.5 bg-slate-950 border-slate-700 text-slate-200">
+              <option value="auto" selected>默认</option>
+              <option value="none">关闭</option>
+              <option value="low">低</option>
+              <option value="medium">中</option>
+              <option value="high">高</option>
+              <option value="xhigh">极高</option>
+            </select>
+          </div>
+          <label class="inline-flex items-center gap-1 text-emerald-300 cursor-pointer" title="开启后 AI 调工具产生的新光路、指标包和仿真图会自动同步刷新到对应面板（支持撤回）">
+            <input id="aiAutoApplyBuild" type="checkbox" checked onchange="saveAiAutoApply()" />
+            <span>⚡ 自动同步面板</span>
+          </label>
+          <span class="text-[10px] text-slate-500">Enter 发送</span>
+        </div>
+        <div class="flex items-end gap-2">
+          <textarea
+            id="aiInput"
+            rows="1"
+            placeholder="输入搭光路或分析需求..."
+            class="inp flex-1 whitespace-pre-wrap break-words overflow-y-auto"
+            oninput="autoResizeAiInput(this)"
+            onkeydown="handleAiInputKeydown(event)"
+          ></textarea>
+          <button onclick="sendAiChat()" id="btnAiSend" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs shrink-0 h-[38px]">发送</button>
+        </div>
       </div>
     </aside>
   </div>
@@ -451,6 +777,7 @@
           <button id="tabBtnStock" onclick="switchAddTab('stock')" class="btn btn-primary text-xs">厂商现货库检索</button>
           <button id="tabBtnBasic" onclick="switchAddTab('basic')" class="btn btn-ghost text-xs">物镜 / 实验室基础件</button>
           <button id="tabBtnUpload" onclick="switchAddTab('upload')" class="btn btn-ghost text-xs">上传自有 .zmx</button>
+          <button id="tabBtnWeb" onclick="switchAddTab('web')" class="btn btn-ghost text-xs">🌐 联网搜/下载模型</button>
         </div>
         <button onclick="closeAddElementModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
       </div>
@@ -458,8 +785,9 @@
       <!-- Tab 1: Stock Catalog Search -->
       <div id="tabStock" class="p-4 flex-1 overflow-y-auto space-y-3">
         <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
-          <select id="catCategory" class="inp text-xs">
+          <select id="catCategory" onchange="onCatCategoryChange()" class="inp text-xs">
             <option value="all">全部类型</option>
+            <option value="axicon">轴锥镜（单片/消色差）</option>
             <option value="plano_convex" selected>平凸透镜</option>
             <option value="biconvex">双凸透镜</option>
             <option value="plano_concave">平凹透镜</option>
@@ -569,6 +897,90 @@
             <button id="btnImportAsSystem" onclick="applyUploadedAsSystem()" class="btn btn-emerald text-xs">🧩 拆分为独立元件，载入整套光路（推荐）</button>
             <button id="btnImportAsSingle" onclick="applyUploadedAsSingle()" class="btn btn-ghost text-xs">📦 作为单个复合元件插入当前光路</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Web Search & Online Model Download -->
+      <div id="tabWeb" class="hidden p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <p class="text-slate-300">本地库未找到所需镜头时，直接联网检索 Thorlabs / Edmund / Asphericon 等厂商页面或 `.zmx`/`.zmf`/`.zip` 链接，并一键下载永久写入本地元件库：</p>
+        <div class="flex gap-2">
+          <input id="webLensQuery" placeholder="输入厂商与型号（如 Thorlabs AC254-075-A 或 Edmund 49-358 zmx）" class="inp flex-1 text-xs" onkeydown="if(event.key==='Enter') runWebCatalogSearch()" />
+          <button onclick="runWebCatalogSearch()" id="btnWebSearch" class="btn btn-primary text-xs shrink-0">🌐 联网搜索</button>
+        </div>
+        <div class="flex gap-2">
+          <input id="webLensDirectUrl" placeholder="或直接粘贴 .zmx / .zmf / .zip / 厂商产品页 URL 立即下载入库..." class="inp flex-1 text-xs" />
+          <button onclick="importWebLensUrl()" id="btnWebImport" class="btn btn-emerald text-xs shrink-0">⬇ 下载入库</button>
+        </div>
+        <div id="webLensStatus" class="hidden rounded-md p-2 text-[11px]"></div>
+        <div id="webLensResults" class="space-y-2 max-h-64 overflow-y-auto"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Harness Extensions Modal (Plugins / Skills / Sessions) -->
+  <div id="harnessModal" class="hidden fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-700 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="font-semibold text-sm text-emerald-300">⚡ Harness 开放扩展中心</span>
+          <div class="flex items-center gap-1 ml-2">
+            <button id="hTabBtnPlugins" onclick="switchHarnessTab('plugins')" class="btn btn-primary text-xs py-1">🧩 插件 (Plugins)</button>
+            <button id="hTabBtnSkills" onclick="switchHarnessTab('skills')" class="btn btn-ghost text-xs py-1">📘 技能 (Skills)</button>
+            <button id="hTabBtnSessions" onclick="switchHarnessTab('sessions')" class="btn btn-ghost text-xs py-1">📜 会话日志</button>
+          </div>
+        </div>
+        <button onclick="closeHarnessModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+
+      <!-- Plugins Tab -->
+      <div id="hTabPlugins" class="p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-slate-400">
+            开放插件目录：<code id="harnessPluginsDir" class="text-sky-300">plugins/</code>（支持 Python SDK <code>*.py</code> 与声明式 HTTP <code>*.plugin.json</code>）
+          </div>
+          <button onclick="reloadHarnessPlugins()" class="btn btn-emerald text-xs py-1">↻ 热重载外部插件</button>
+        </div>
+        <div id="harnessPluginList" class="space-y-2"></div>
+      </div>
+
+      <!-- Skills Tab -->
+      <div id="hTabSkills" class="hidden p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-slate-400">
+            开放技能目录：<code id="harnessSkillsDir" class="text-sky-300">skills/*/SKILL.md</code>（支持自动关键词触发或输入 <code>/技能名</code> 显式激活）
+          </div>
+          <div class="flex gap-2">
+            <button onclick="toggleNewSkillForm()" class="btn btn-primary text-xs py-1">＋ 新建 / 编辑 Skill</button>
+            <button onclick="reloadHarnessSkills()" class="btn btn-ghost text-xs py-1">↻ 重新扫描</button>
+          </div>
+        </div>
+        <div id="newSkillForm" class="hidden card-sub p-3 space-y-2 border-violet-700/60">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input id="skName" placeholder="英文小写技能名 (如 my-lab-sop)" class="inp text-xs" />
+            <input id="skTriggers" placeholder="自动触发关键词 (逗号分隔，如 光片,校准)" class="inp text-xs" />
+          </div>
+          <input id="skDesc" placeholder="一句话说明何时激活该技能" class="inp w-full text-xs" />
+          <textarea id="skBody" rows="5" placeholder="填写 Markdown 格式的标准步骤、计算工具与输出要求..." class="inp w-full text-xs font-mono"></textarea>
+          <div class="flex items-center justify-between">
+            <span id="skFormStatus" class="text-[11px] text-amber-300"></span>
+            <div class="flex gap-2">
+              <button onclick="toggleNewSkillForm(false)" class="btn btn-ghost text-xs py-1">取消</button>
+              <button onclick="saveHarnessSkill()" class="btn btn-emerald text-xs py-1">✓ 保存并立即生效</button>
+            </div>
+          </div>
+        </div>
+        <div id="harnessSkillList" class="space-y-2"></div>
+      </div>
+
+      <!-- Sessions Tab -->
+      <div id="hTabSessions" class="hidden p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <div class="flex items-center justify-between">
+          <span class="text-slate-400">Append-Only JSONL 会话追踪日志（记录每次技能激活、工具入参与执行耗时）：</span>
+          <button onclick="loadHarnessSessions()" class="btn btn-ghost text-xs py-1">↻ 刷新</button>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div id="harnessSessionList" class="space-y-1.5 max-h-96 overflow-y-auto"></div>
+          <pre id="harnessSessionDetail" class="card-sub p-2.5 text-[11px] text-slate-300 font-mono max-h-96 overflow-auto whitespace-pre-wrap break-words">点击左侧会话查看完整执行轨迹...</pre>
         </div>
       </div>
     </div>
