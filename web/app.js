@@ -1356,32 +1356,54 @@ function _renderPackCardsHtml(pack, resById) {
   return (pack.metrics || []).map(m => {
     const r = resById[m.id];
     const status = r ? r.status : "pending";
+    const qual = (r && r.qualifiers) || {};
     let valHtml = `<span class="text-slate-500">—</span>`;
-    let subHtml = `<span class="text-slate-500">${m.description || ""}</span>`;
+    let waveBreakHtml = "";
+    let subHtml = `<span class="text-slate-500">${escapeHtml(m.description || "")}</span>`;
     if (status === "ok" && r.value !== null && r.value !== undefined) {
-      valHtml = `<span class="text-sky-200 font-bold text-sm">${fmtNum(r.value, 4)} <span class="text-[11px] font-normal text-slate-400">${m.unit || ""}</span></span>`;
-      if (m.caveat) subHtml = `<span class="text-amber-300/80">注: ${m.caveat}</span>`;
+      const pWaveTag = (Array.isArray(qual.per_wavelength) && qual.per_wavelength.length >= 2 && m.id !== "bessel_geo_overlap_span_mm" && m.id !== "bessel_geo_chromatic_shift_um" && qual.primary_wave_nm)
+        ? `<span class="ml-1 text-[10px] font-normal text-slate-400">(@${escapeHtml(String(qual.primary_wave_nm))}nm)</span>`
+        : "";
+      valHtml = `<span class="text-sky-200 font-bold text-sm">${fmtNum(r.value, 4)} <span class="text-[11px] font-normal text-slate-400">${escapeHtml(m.unit || "")}</span>${pWaveTag}</span>`;
+
+      if (m.id === "bessel_geo_overlap_span_mm" && qual.overlap_start_mm !== null && qual.overlap_start_mm !== undefined && qual.overlap_end_mm !== null && qual.overlap_end_mm !== undefined) {
+        const ratioTxt = qual.overlap_ratio_pct !== null && qual.overlap_ratio_pct !== undefined ? ` · 重叠率 ${qual.overlap_ratio_pct}%` : "";
+        waveBreakHtml = `<div class="text-[10px] text-emerald-300/90 bg-emerald-950/40 border border-emerald-800/50 rounded px-1.5 py-0.5 font-mono">公共区间 [${fmtNum(qual.overlap_start_mm, 3)}, ${fmtNum(qual.overlap_end_mm, 3)}] mm${escapeHtml(ratioTxt)}</div>`;
+      } else if (Array.isArray(qual.per_wavelength) && qual.per_wavelength.length >= 2) {
+        const pwUnit = qual.per_wavelength_unit ? ` ${qual.per_wavelength_unit}` : (m.unit ? ` ${m.unit}` : "");
+        const chips = qual.per_wavelength.map(pw => {
+          const vTxt = (pw.value !== null && pw.value !== undefined) ? fmtNum(pw.value, 3) : "—";
+          const cls = pw.is_primary
+            ? "bg-sky-950/80 border-sky-700/70 text-sky-200 font-semibold"
+            : "bg-slate-950/80 border-slate-700/70 text-slate-300";
+          return `<span class="inline-block px-1.5 py-0.5 rounded border ${cls} font-mono text-[10px]">${escapeHtml(String(pw.wave_nm))}nm: ${escapeHtml(vTxt)}</span>`;
+        }).join("");
+        waveBreakHtml = `<div class="flex flex-wrap gap-1 pt-0.5" title="各波长分项实测值 (${escapeHtml(pwUnit.trim())})">${chips}</div>`;
+      }
+
+      if (m.caveat) subHtml = `<span class="text-amber-300/80">注: ${escapeHtml(m.caveat)}</span>`;
     } else if (status === "not_applicable") {
       valHtml = `<span class="badge bg-slate-800 text-slate-400">不适用</span>`;
-      subHtml = `<span class="text-slate-400">${r.reason || ""}</span>`;
+      subHtml = `<span class="text-slate-400">${escapeHtml(r.reason || "")}</span>`;
     } else if (status === "failed") {
       valHtml = `<span class="badge bg-red-950 text-red-300">缺测</span>`;
-      subHtml = `<span class="text-red-300/80">${r.reason || ""}</span>`;
+      subHtml = `<span class="text-red-300/80">${escapeHtml(r.reason || "")}</span>`;
     }
     const delBtn = pack.kind === "user_custom"
-      ? `<button onclick="deleteCustomMetric('${m.id}')" class="text-slate-500 hover:text-red-400 ml-1" title="删除自定义指标">✕</button>`
+      ? `<button onclick="deleteCustomMetric('${escapeHtml(m.id)}')" class="text-slate-500 hover:text-red-400 ml-1" title="删除自定义指标">✕</button>`
       : "";
     return `
       <div class="bg-slate-900/80 border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-1">
         <div class="flex items-start justify-between gap-1">
           <div class="font-medium text-slate-200 leading-tight">
-            ${m.name}
+            ${escapeHtml(m.name)}
             ${m.is_legacy ? '<span class="badge bg-amber-900/70 text-amber-200 ml-1">旧口径对照</span>' : ""}
             ${m.layer === "wave" ? '<span class="badge bg-cyan-900/70 text-cyan-200 ml-1">波动层</span>' : ""}
           </div>
           ${delBtn}
         </div>
         <div>${valHtml}</div>
+        ${waveBreakHtml}
         <div class="text-[10px] leading-snug line-clamp-2">${subHtml}</div>
       </div>
     `;

@@ -113,19 +113,19 @@ CHROMATIC_METRIC_CATALOG: list[dict[str, Any]] = [
     },
     {
         "id": "bessel_wd_mm",
-        "name": "贝塞尔工作距离 d₀(λ)",
+        "name": "贝塞尔起始工作距离 d₀(λ)",
         "unit": "mm",
         "group": "bessel",
         "default_on": False,
-        "description": "轴锥无衍射区起始工作距离随波长变化（对应原 untitled.m d0）",
+        "description": "轴锥无衍射区近轴直测起始工作距 z(py=0.001) 随波长变化（支持负值，缺失时回退对称公式）",
     },
     {
         "id": "bessel_span_mm",
-        "name": "贝塞尔无衍射长度 L(λ)",
+        "name": "贝塞尔无衍射跨度 L(λ)",
         "unit": "mm",
         "group": "bessel",
         "default_on": False,
-        "description": "轴锥多环/对称几何无衍射区间长度随波长变化（对应原 untitled.m l0）",
+        "description": "轴锥近轴直测全跨度 |z(1.0) - z(0.001)| 随波长变化（与贝塞尔专项包完全同口径）",
     },
     {
         "id": "bessel_cone_angle_deg",
@@ -165,12 +165,13 @@ def _compute_bessel_axial_for_waves(
     progress_cb: Any = None,
     cancel_check: Any = None,
 ) -> dict[str, list[float | None]]:
-    """Trace Py=0.5 & Py=1.0 rays across arbitrary wavelengths in batched calls (no recompile needed!)."""
+    """Trace Py=0.001, Py=0.5 & Py=1.0 rays across arbitrary wavelengths in batched calls (no recompile needed!)."""
     last_surf = _extract_last_opt_surface(compiled)
     # Include ref_um first so we get exact reference baseline z0_ref
     all_waves = [ref_um] + list(waves_um)
-    chunk_size = 40  # 40 waves * 2 rays = 80 ray calls per session batch (very fast)
+    chunk_size = 30  # 30 waves * 3 rays = 90 ray calls per session batch (very fast)
 
+    z_near: list[float | None] = [None] * len(all_waves)
     z_half: list[float | None] = [None] * len(all_waves)
     z_full: list[float | None] = [None] * len(all_waves)
     theta_half: list[float | None] = [None] * len(all_waves)
@@ -190,14 +191,17 @@ def _compute_bessel_axial_for_waves(
         sub = all_waves[start : start + chunk_size]
         calls: list[tuple[str, dict[str, Any]]] = []
         for w_um in sub:
+            calls.append(("ray", {"hx": 0.0, "hy": 0.0, "px": 0.0, "py": 0.001, "wave": w_um, "detail": "full"}))
             calls.append(("ray", {"hx": 0.0, "hy": 0.0, "px": 0.0, "py": 0.5, "wave": w_um, "detail": "full"}))
             calls.append(("ray", {"hx": 0.0, "hy": 0.0, "px": 0.0, "py": 1.0, "wave": w_um, "detail": "full"}))
         res_list = worker.run_session_batch(compiled.lens_text, job_dir / f"ax_b{start}", calls)
         for i in range(len(sub)):
-            r_half = res_list[2 * i]
-            r_full = res_list[2 * i + 1]
+            r_near = res_list[3 * i]
+            r_half = res_list[3 * i + 1]
+            r_full = res_list[3 * i + 2]
             idx_global = start + i
             for r_obj, target_z, target_th in (
+                (r_near, z_near, None),
                 (r_half, z_half, theta_half),
                 (r_full, z_full, None),
             ):
@@ -217,7 +221,7 @@ def _compute_bessel_axial_for_waves(
                 z = float(exit_row.get("z", 0.0))
                 M = float(exit_row.get("M", 0.0))
                 N = float(exit_row.get("N", 1.0))
-                if abs(M) < 1e-9:
+                if abs(M) < 1e-11:
                     continue
                 z_axis_global = z - y * (N / M)
                 target_z[idx_global] = z_axis_global - z_last_vertex
@@ -233,6 +237,7 @@ def _compute_bessel_axial_for_waves(
     cone_deg: list[float | None] = []
 
     for i in range(1, len(all_waves)):
+        zn = z_near[i]
         zh = z_half[i]
         zf = z_full[i]
         th = theta_half[i]
@@ -240,10 +245,13 @@ def _compute_bessel_axial_for_waves(
             center_shift_um.append(round((zh - z0_ref) * 1000.0, 4))
         else:
             center_shift_um.append(None)
-        if zh is not None and zf is not None:
+        if zn is not None and zf is not None:
+            wd_mm.append(round(zn, 5))
+            span_mm.append(round(abs(zf - zn), 5))
+        elif zh is not None and zf is not None:
             half_span = abs(zf - zh)
             span_mm.append(round(2.0 * half_span, 5))
-            wd_mm.append(round(zh - half_span, 5))
+            wd_mm.append(round(zf - 2.0 * (zf - zh), 5))
         else:
             span_mm.append(None)
             wd_mm.append(None)

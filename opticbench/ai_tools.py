@@ -770,9 +770,16 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
                 else:
                     ctx.ui_sync["lensbench_analysis"] = res
                     metrics_compact = []
-                    for m in (res.get("metric_results") or [])[:18]:
+                    for m in (res.get("metric_results") or [])[:20]:
                         if isinstance(m, dict) and m.get("value") is not None:
-                            metrics_compact.append({"name": m.get("name"), "value": m.get("value"), "unit": m.get("unit", "")})
+                            entry = {"name": m.get("name"), "value": m.get("value"), "unit": m.get("unit", "")}
+                            pw = (m.get("qualifiers") or {}).get("per_wavelength")
+                            if isinstance(pw, list) and len(pw) >= 2:
+                                entry["per_wavelength"] = [
+                                    {"wave_nm": x.get("wave_nm"), "value": x.get("value")}
+                                    for x in pw
+                                ]
+                            metrics_compact.append(entry)
                     llm_view = {
                         "ok": True,
                         "effl_mm": _extract_scalar_from_analysis("effl_mm", res),
@@ -927,17 +934,30 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
                     raw_res = svc.registry.evaluate(mctx, pack_ids=args.get("pack_ids"))
                     dumped = [r.model_dump() for r in raw_res]
                     ctx.ui_sync["metric_results"] = dumped
-                    eval_out = [
-                        {
-                            "pack": r["pack_id"],
-                            "name": r["name"],
-                            "value": r["value"],
+                    eval_out = []
+                    for r in dumped:
+                        qual = r.get("qualifiers") or {}
+                        item = {
+                            "pack": r.get("pack") or r.get("pack_id") or "",
+                            "name": r.get("name"),
+                            "value": r.get("value"),
                             "unit": r.get("unit", ""),
                             "status": r.get("status"),
-                            "note": r.get("note", ""),
+                            "reason": r.get("reason", ""),
                         }
-                        for r in dumped
-                    ]
+                        if isinstance(qual.get("per_wavelength"), list) and qual["per_wavelength"]:
+                            item["per_wavelength"] = [
+                                {
+                                    "wave_nm": pw.get("wave_nm"),
+                                    "value": pw.get("value"),
+                                    "is_primary": pw.get("is_primary"),
+                                }
+                                for pw in qual["per_wavelength"]
+                            ]
+                        if qual.get("overlap_start_mm") is not None and r.get("metric_id") == "bessel_geo_overlap_span_mm":
+                            item["overlap_interval_mm"] = [qual.get("overlap_start_mm"), qual.get("overlap_end_mm")]
+                            item["overlap_ratio_pct"] = qual.get("overlap_ratio_pct")
+                        eval_out.append(item)
                     llm_view = {"ok": True, "installed_packs": packs, "evaluation": eval_out}
                     brief = f"{len(packs)} 个包 · 已算 {len(eval_out or [])} 项"
             else:
