@@ -44,7 +44,7 @@ class LensBenchMcpWorker:
         lb_exe: Path = DEFAULT_LB_EXE,
         *,
         breaker_cooldown_s: float = 60.0,
-        init_timeout_s: float = 12.0,
+        init_timeout_s: float | None = None,
     ):
         self.workspace_root = workspace_root.resolve()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
@@ -54,10 +54,23 @@ class LensBenchMcpWorker:
         self._req_id = 0
         self.server_info: dict[str, Any] = {}
         self.started_at: float | None = None
+        self._warming: bool = False
+        self._warmup_started_at: float | None = None
         self._breaker_cooldown_s = max(5.0, float(breaker_cooldown_s))
-        self._init_timeout_s = max(2.0, float(init_timeout_s))
+        env_init_t = os.environ.get("LENSBENCH_INIT_TIMEOUT_S", "").strip()
+        default_init_t = float(env_init_t) if env_init_t else 70.0
+        self._init_timeout_s = max(2.0, float(init_timeout_s if init_timeout_s is not None else default_init_t))
         self._breaker_until: float = 0.0
         self._breaker_reason: str = ""
+
+    def warmup_status(self) -> dict[str, Any]:
+        warming = self._warming
+        elapsed = (
+            round(max(0.0, time.monotonic() - self._warmup_started_at), 1)
+            if (warming and self._warmup_started_at is not None)
+            else 0.0
+        )
+        return {"warming": warming, "elapsed_s": elapsed}
 
     def is_breaker_open(self) -> tuple[bool, str]:
         rem = self._breaker_until - time.monotonic()
@@ -83,46 +96,52 @@ class LensBenchMcpWorker:
             self._trip_breaker_locked(reason)
             raise RuntimeError(reason)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            [str(self.lb_exe), "mcp", "--root", str(self.workspace_root)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=creationflags,
-        )
-        self._proc = proc
-
-        def _drain_stderr() -> None:
-            try:
-                assert proc.stderr is not None
-                for _ in proc.stderr:
-                    pass
-            except Exception:
-                pass
-
-        threading.Thread(target=_drain_stderr, daemon=True).start()
-        self._req_id = 0
+        self._warming = True
+        self._warmup_started_at = time.monotonic()
         try:
-            resp = self._rpc_locked(
-                "initialize",
-                {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "opticbench", "version": "0.1.0"},
-                },
-                timeout=self._init_timeout_s,
+            proc = subprocess.Popen(
+                [str(self.lb_exe), "mcp", "--root", str(self.workspace_root)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creationflags,
             )
-        except Exception as exc:
-            self._trip_breaker_locked(str(exc))
-            raise
-        self.server_info = resp.get("result", {}).get("serverInfo", {})
-        self._notify_locked("notifications/initialized")
-        self.started_at = time.time()
-        self.reset_breaker()
+            self._proc = proc
+
+            def _drain_stderr() -> None:
+                try:
+                    assert proc.stderr is not None
+                    for _ in proc.stderr:
+                        pass
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain_stderr, daemon=True).start()
+            self._req_id = 0
+            try:
+                resp = self._rpc_locked(
+                    "initialize",
+                    {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "opticbench", "version": "0.1.0"},
+                    },
+                    timeout=self._init_timeout_s,
+                )
+            except Exception as exc:
+                self._trip_breaker_locked(str(exc))
+                raise
+            self.server_info = resp.get("result", {}).get("serverInfo", {})
+            self._notify_locked("notifications/initialized")
+            self.started_at = time.time()
+            self.reset_breaker()
+        finally:
+            self._warming = False
+            self._warmup_started_at = None
 
     def _stop_locked(self) -> None:
         if self._proc is not None:
@@ -204,7 +223,9 @@ class LensBenchMcpWorker:
             return {"ok": True, "serverInfo": self.server_info, "started_at": self.started_at}
 
     def abort_inflight(self) -> None:
-        """Force-terminate any wedged lb.exe process immediately without waiting on self._lock."""
+        """Force-terminate any wedged lb.exe tool call without interrupting normal initial cold warmup."""
+        if self._warming:
+            return
         proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
