@@ -750,11 +750,14 @@ class SimulationService:
             )
         )
 
+    def _is_zemax_enabled(self) -> bool:
+        return self.zemax_service is not None and bool(getattr(self.zemax_service, "enabled", True))
+
     def _eval_point_metrics_zemax(
         self, pt_spec: BenchSpec, req: SweepRequest
     ) -> tuple[dict[str, float | None], list[str], list[str]]:
-        if self.zemax_service is None:
-            raise RuntimeError("Zemax 服务未挂载，无法使用 Zemax 引擎执行扫描。")
+        if not self._is_zemax_enabled():
+            raise RuntimeError("Zemax 集成开关已关闭，无法使用 Zemax 引擎执行扫描。")
         from .models import ZemaxCoreRequest
 
         metrics_set = set(req.metrics)
@@ -837,6 +840,8 @@ class SimulationService:
     def _ensure_zemax_ready_for_sweep(self) -> None:
         if self.zemax_service is None:
             raise RuntimeError("Zemax 服务未初始化。")
+        if not self._is_zemax_enabled():
+            raise RuntimeError("Zemax 集成开关已关闭，请在顶栏打开「Zemax」开关，或改用 LensBench 引擎执行扫描。")
         st = self.zemax_service.status()
         if not st.get("connected"):
             self.zemax_service.connect(mode="standalone")
@@ -886,7 +891,7 @@ class SimulationService:
                             nom_bfl is None
                             and req.engine == "auto"
                             and self._is_license_or_unavailable_error([str(e) for e in nom_errs])
-                            and self.zemax_service is not None
+                            and self._is_zemax_enabled()
                         ):
                             self._ensure_zemax_ready_for_sweep()
                             active_engine = "zemax"
@@ -902,7 +907,7 @@ class SimulationService:
                         if (
                             req.engine == "auto"
                             and self._is_license_or_unavailable_error([str(nom_exc)])
-                            and self.zemax_service is not None
+                            and self._is_zemax_enabled()
                         ):
                             try:
                                 self._ensure_zemax_ready_for_sweep()
@@ -940,7 +945,7 @@ class SimulationService:
                         and req.engine == "auto"
                         and all(v is None for v in vals_map.values())
                         and self._is_license_or_unavailable_error(errs)
-                        and self.zemax_service is not None
+                        and self._is_zemax_enabled()
                     ):
                         try:
                             self._ensure_zemax_ready_for_sweep()

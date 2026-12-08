@@ -292,6 +292,11 @@ class HarnessToggleRequest(BaseModel):
     enabled: bool
 
 
+class ZemaxSettingUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    refresh_detect: bool = False
+
+
 class SkillSaveRequest(BaseModel):
     name: str
     description: str

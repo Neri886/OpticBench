@@ -645,6 +645,8 @@ def build_bench_spec_from_args(
 
 def _ensure_zemax_connected_and_synced(ctx: AgentRunContext, mode: str = "standalone", sync: bool = True) -> dict[str, Any]:
     zsvc = ctx.services.zemax_service
+    if not getattr(zsvc, "enabled", True):
+        raise RuntimeError("Zemax 集成开关当前已关闭，如需使用请在顶部栏开启「Zemax」开关。")
     st = zsvc.status()
     if not st.get("connected"):
         st = zsvc.connect(mode=mode)
@@ -722,10 +724,15 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             res = svc.sim_service.analyze_single(ctx.spec, include_plots=include_plots, options=opts)
             errs = res.get("errors") or []
             if errs and not res.get("paraxial"):
+                z_on = bool(getattr(svc.zemax_service, "enabled", True))
                 llm_view = {
                     "ok": False,
                     "error": errs[0],
-                    "hint": "LensBench 当前不可用（可能登录凭证过期），建议立即改用 zemax_connect_and_sync 与 zemax_core_analysis / zemax_run_pop 继续完成仿真！",
+                    "hint": (
+                        "LensBench 当前不可用（可能登录凭证过期），建议立即改用 zemax_connect_and_sync 与 zemax_core_analysis / zemax_run_pop 继续完成仿真！"
+                        if z_on
+                        else "LensBench 当前不可用（可能登录凭证过期或未联网），且本机已关闭 Zemax 集成。请提示用户检查 LensBench 登录状态；如本机装有 OpticStudio，可在顶栏开启 Zemax 开关。"
+                    ),
                 }
                 ok = False
                 brief = "LensBench 不可用"

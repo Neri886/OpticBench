@@ -58,6 +58,11 @@
           <span>Zemax 深度仿真</span>
         </button>
       </div>
+      <!-- Zemax Integration Toggle -->
+      <label id="zemaxSwitchWrap" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer select-none hover:border-slate-500 transition" title="开启或关闭本机 Zemax OpticStudio 集成（未安装 Zemax 时可关闭）">
+        <input id="zemaxEnabledToggle" type="checkbox" class="accent-indigo-500 cursor-pointer" onchange="toggleZemaxIntegration(this.checked)" checked />
+        <span id="zemaxSwitchLabel">Zemax</span>
+      </label>
     </div>
 
     <div id="benchTopActions" class="flex flex-wrap items-center gap-2">
@@ -343,9 +348,9 @@
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <select id="sweepEngine" class="inp text-xs py-1" title="选择自动化扫描计算引擎">
-              <option value="auto">引擎: 自动 (LB优先→Zemax)</option>
-              <option value="zemax">引擎: Zemax OpticStudio</option>
-              <option value="lensbench">引擎: LensBench</option>
+              <option id="optSweepAuto" value="auto">引擎: 自动 (LB优先→Zemax)</option>
+              <option id="optSweepZemax" value="zemax">引擎: Zemax OpticStudio</option>
+              <option id="optSweepLensbench" value="lensbench">引擎: LensBench</option>
             </select>
             <button onclick="startSweep()" id="btnStartSweep" class="btn btn-primary text-xs">▶ 开始自动化扫描</button>
             <button onclick="cancelSweep()" id="btnCancelSweep" class="hidden btn btn-danger text-xs">■ 取消</button>
