@@ -38,7 +38,14 @@ AFOCAL_BLOCKED_METRICS = {
 class LensBenchMcpWorker:
     """Single-writer persistent `lb.exe mcp` client with watchdog auto-restart."""
 
-    def __init__(self, workspace_root: Path, lb_exe: Path = DEFAULT_LB_EXE):
+    def __init__(
+        self,
+        workspace_root: Path,
+        lb_exe: Path = DEFAULT_LB_EXE,
+        *,
+        breaker_cooldown_s: float = 60.0,
+        init_timeout_s: float = 12.0,
+    ):
         self.workspace_root = workspace_root.resolve()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         self.lb_exe = lb_exe
@@ -47,12 +54,36 @@ class LensBenchMcpWorker:
         self._req_id = 0
         self.server_info: dict[str, Any] = {}
         self.started_at: float | None = None
+        self._breaker_cooldown_s = max(5.0, float(breaker_cooldown_s))
+        self._init_timeout_s = max(2.0, float(init_timeout_s))
+        self._breaker_until: float = 0.0
+        self._breaker_reason: str = ""
+
+    def is_breaker_open(self) -> tuple[bool, str]:
+        rem = self._breaker_until - time.monotonic()
+        if rem > 0:
+            return True, f"LensBench 引擎已熔断（剩余 {int(rem) + 1}s 冷却）：{self._breaker_reason}"
+        return False, ""
+
+    def reset_breaker(self) -> None:
+        self._breaker_until = 0.0
+        self._breaker_reason = ""
+
+    def _trip_breaker_locked(self, reason: str) -> None:
+        self._breaker_reason = (reason or "LensBench 引擎不可用")[:240]
+        self._breaker_until = time.monotonic() + self._breaker_cooldown_s
 
     def _start_locked(self) -> None:
+        tripped, msg = self.is_breaker_open()
+        if tripped:
+            raise RuntimeError(msg)
         self._stop_locked()
         if not self.lb_exe.exists():
-            raise RuntimeError(f"未找到 LensBench 可执行文件: {self.lb_exe}")
-        self._proc = subprocess.Popen(
+            reason = f"未找到 LensBench 可执行文件: {self.lb_exe}"
+            self._trip_breaker_locked(reason)
+            raise RuntimeError(reason)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(
             [str(self.lb_exe), "mcp", "--root", str(self.workspace_root)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -61,20 +92,37 @@ class LensBenchMcpWorker:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            creationflags=creationflags,
         )
+        self._proc = proc
+
+        def _drain_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                for _ in proc.stderr:
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_stderr, daemon=True).start()
         self._req_id = 0
-        resp = self._rpc_locked(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "opticbench", "version": "0.1.0"},
-            },
-            timeout=20.0,
-        )
+        try:
+            resp = self._rpc_locked(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "opticbench", "version": "0.1.0"},
+                },
+                timeout=self._init_timeout_s,
+            )
+        except Exception as exc:
+            self._trip_breaker_locked(str(exc))
+            raise
         self.server_info = resp.get("result", {}).get("serverInfo", {})
         self._notify_locked("notifications/initialized")
         self.started_at = time.time()
+        self.reset_breaker()
 
     def _stop_locked(self) -> None:
         if self._proc is not None:
@@ -148,10 +196,25 @@ class LensBenchMcpWorker:
             raise RuntimeError("LensBench MCP 未返回有效响应")
         return result_holder[0]
 
-    def warmup(self) -> dict[str, Any]:
+    def warmup(self, force: bool = True) -> dict[str, Any]:
         with self._lock:
+            if force:
+                self.reset_breaker()
             self._ensure_alive_locked()
             return {"ok": True, "serverInfo": self.server_info, "started_at": self.started_at}
+
+    def abort_inflight(self) -> None:
+        """Force-terminate any wedged lb.exe process immediately without waiting on self._lock."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -742,9 +805,11 @@ class SimulationService:
                 "连不上",
                 "超时",
                 "timeout",
+                "熔断",
                 "授权",
                 "登录",
                 "未找到 lensbench",
+                "意外退出",
                 "brokenpipe",
                 "eof",
             )

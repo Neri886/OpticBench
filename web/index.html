@@ -769,6 +769,7 @@
             onkeydown="handleAiInputKeydown(event)"
           ></textarea>
           <button onclick="sendAiChat()" id="btnAiSend" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs shrink-0 h-[38px]">发送</button>
+          <button onclick="cancelAiChat()" id="btnAiStop" class="hidden btn btn-danger text-xs shrink-0 h-[38px]" title="停止当前 AI 多步执行并保留已完成结果">■ 停止</button>
         </div>
       </div>
     </aside>

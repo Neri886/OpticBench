@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
+import uuid
 from typing import Any
 
 from ..ai_tools import AgentRunContext, build_bench_spec_from_args
@@ -104,13 +107,92 @@ class AgentLoop:
         self.kernel = kernel
         self.adapter = model_adapter or OpenAICompatibleAdapter()
         self.max_steps = max_steps
+        self._runs_lock = threading.Lock()
+        self._runs: dict[str, dict[str, Any]] = {}
+
+    def _register_run(self, run_id: str) -> threading.Event:
+        ev = threading.Event()
+        now = time.time()
+        with self._runs_lock:
+            # Keep bounded history of recent runs
+            if len(self._runs) > 24:
+                finished = [
+                    (k, v.get("started_at", 0.0))
+                    for k, v in self._runs.items()
+                    if v.get("status") != "running"
+                ]
+                finished.sort(key=lambda x: x[1])
+                for k, _ in finished[: max(0, len(self._runs) - 16)]:
+                    self._runs.pop(k, None)
+            self._runs[run_id] = {
+                "run_id": run_id,
+                "status": "running",
+                "phase": "starting",
+                "step": 0,
+                "max_steps": self.max_steps,
+                "current_tool": None,
+                "current_label": "正在准备上下文...",
+                "steps_done": [],
+                "started_at": now,
+                "updated_at": now,
+                "cancel_event": ev,
+            }
+        return ev
+
+    def _update_run(self, run_id: str, **fields: Any) -> None:
+        with self._runs_lock:
+            r = self._runs.get(run_id)
+            if r is not None:
+                r.update(fields)
+                r["updated_at"] = time.time()
+
+    def _append_run_step(self, run_id: str, entry: dict[str, Any]) -> None:
+        with self._runs_lock:
+            r = self._runs.get(run_id)
+            if r is not None:
+                r["steps_done"] = list(r.get("steps_done") or [])[-11:] + [entry]
+                r["updated_at"] = time.time()
+
+    def get_run_status(self, run_id: str) -> dict[str, Any]:
+        with self._runs_lock:
+            r = self._runs.get(run_id)
+            if r is None:
+                return {"found": False, "run_id": run_id, "status": "unknown"}
+            out = {k: v for k, v in r.items() if k != "cancel_event"}
+            out["found"] = True
+            out["elapsed_s"] = round(max(0.0, time.time() - float(r.get("started_at", time.time()))), 1)
+            return out
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        with self._runs_lock:
+            r = self._runs.get(run_id)
+            if r is None:
+                return {"ok": False, "found": False, "run_id": run_id}
+            ev = r.get("cancel_event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            if r.get("status") == "running":
+                r["phase"] = "cancelling"
+                r["current_label"] = "正在停止本轮任务..."
+                r["updated_at"] = time.time()
+        # Immediately abort any wedged lb.exe subprocess so wait breaks right away
+        try:
+            worker = getattr(getattr(self.kernel.services, "sim_service", None), "worker", None)
+            if worker is not None and hasattr(worker, "abort_inflight"):
+                worker.abort_inflight()
+        except Exception:
+            pass
+        return {"ok": True, **self.get_run_status(run_id)}
 
     def run_turn(self, req: AiChatRequest) -> dict[str, Any]:
         services = self.kernel.services
+        run_id = (getattr(req, "run_id", None) or "").strip() or f"airun-{uuid.uuid4().hex[:10]}"
+        cancel_event = self._register_run(run_id)
         ctx = AgentRunContext(
             spec=req.spec,
             services=services,
             allow_auto_apply=req.allow_auto_apply,
+            cancel_event=cancel_event,
         )
         session_id = (
             self.kernel.session_store.normalize_session_id(req.session_id)
@@ -152,8 +234,11 @@ class AgentLoop:
         )
 
         if not has_endpoint:
+            self._update_run(run_id, phase="tool", step=1, current_label="运行本地规则引擎...")
             out = self._run_offline_fallback(req, ctx, session_id, active_skill_names)
+            out["run_id"] = run_id
             self._finish_turn(session_id, out, ctx)
+            self._update_run(run_id, status="done", phase="done", current_tool=None, current_label="已完成")
             return out
 
         headers = {"Content-Type": "application/json"}
@@ -200,10 +285,21 @@ class AgentLoop:
                 "\n当前 Zemax 集成：已关闭（用户未开启或本机未安装 OpticStudio）。"
                 "请仅使用 LensBench 引擎与本地/联网光学元件库工具，不要尝试调用任何 Zemax 工具，也不要建议用户切换到 Zemax 面板。"
             )
+        worker = getattr(getattr(services, "sim_service", None), "worker", None)
+        lb_tripped, lb_reason = (
+            worker.is_breaker_open() if (worker is not None and hasattr(worker, "is_breaker_open")) else (False, "")
+        )
+        lb_line = (
+            f"\n当前 LensBench 引擎状态：不可用/已熔断（{lb_reason}）。"
+            "请勿调用 run_lensbench_analyze / compare_air_vs_chamber / run_chromatic_analysis / list_and_evaluate_metrics(evaluate_now=True)，请改用 Zemax 工具或直接基于已知数据答复。"
+            if lb_tripped
+            else "\n当前 LensBench 引擎状态：正常可用（若调用后返回超时或熔断，请立即停止调用其余 LensBench 工具，直接切 Zemax 或收尾总结）。"
+        )
         system_parts.append(
             "当前工作台状态摘要："
             + json.dumps(bench_summary, ensure_ascii=False)
             + z_line
+            + lb_line
             + f"\n已挂载插件数：{self.kernel.status().get('plugins_loaded', 0)}，可用工具数：{self.kernel.status().get('tools_total', 0)}"
         )
 
@@ -222,8 +318,19 @@ class AgentLoop:
         final_reply = ""
 
         try:
+            cancelled = False
             for step in range(self.max_steps):
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
                 is_final_step = step == self.max_steps - 1
+                self._update_run(
+                    run_id,
+                    phase="thinking",
+                    step=step + 1,
+                    current_tool=None,
+                    current_label=f"第 {step + 1}/{self.max_steps} 步 · 模型思考决策中...",
+                )
                 if is_final_step:
                     messages.append(
                         {
@@ -250,6 +357,9 @@ class AgentLoop:
                     "after_model_call",
                     {"session_id": session_id, "step": step + 1},
                 )
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
                 choice = (data.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
 
@@ -277,6 +387,9 @@ class AgentLoop:
                 messages.append(assistant_msg)
 
                 for tc in tool_calls:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        break
                     tc_id = tc.get("id") or f"call_{step}_{len(tool_traces)}"
                     fn = tc.get("function") or {}
                     t_name = str(fn.get("name") or "")
@@ -289,6 +402,13 @@ class AgentLoop:
                     tdef = self.kernel.get_tool(t_name)
                     t_label = tdef.label if tdef else t_name
                     t_plugin = tdef.plugin_id if tdef else "unknown"
+                    self._update_run(
+                        run_id,
+                        phase="tool",
+                        step=step + 1,
+                        current_tool=t_name,
+                        current_label=f"第 {step + 1}/{self.max_steps} 步 · 正在执行「{t_label}」...",
+                    )
 
                     if self.kernel.session_store:
                         self.kernel.session_store.append(
@@ -297,9 +417,9 @@ class AgentLoop:
                             {"step": step + 1, "tool": t_name, "plugin_id": t_plugin, "args": t_args},
                         )
 
-                    t0_tool = __import__("time").perf_counter()
+                    t0_tool = time.perf_counter()
                     res = self.kernel.execute_tool(t_name, t_args, ctx)
-                    elapsed_ms = int((__import__("time").perf_counter() - t0_tool) * 1000)
+                    elapsed_ms = int((time.perf_counter() - t0_tool) * 1000)
                     summary = _summarize_tool_result(t_name, res)
 
                     if self.kernel.session_store:
@@ -309,18 +429,18 @@ class AgentLoop:
                             {"step": step + 1, "tool": t_name, "ok": bool(res.get("ok")), "summary": summary, "elapsed_ms": elapsed_ms},
                         )
 
-                    tool_traces.append(
-                        {
-                            "step": step + 1,
-                            "tool": t_name,
-                            "label": t_label,
-                            "plugin_id": t_plugin,
-                            "ok": bool(res.get("ok")),
-                            "brief": summary,
-                            "summary": summary,
-                            "elapsed_ms": elapsed_ms,
-                        }
-                    )
+                    trace_item = {
+                        "step": step + 1,
+                        "tool": t_name,
+                        "label": t_label,
+                        "plugin_id": t_plugin,
+                        "ok": bool(res.get("ok")),
+                        "brief": summary,
+                        "summary": summary,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                    tool_traces.append(trace_item)
+                    self._append_run_step(run_id, trace_item)
 
                     res_json = json.dumps(res, ensure_ascii=False, default=str)
                     if len(res_json) > 7000:
@@ -333,8 +453,18 @@ class AgentLoop:
                             "content": res_json,
                         }
                     )
+                if cancelled:
+                    break
             else:
                 final_reply = final_reply or "已完成全部工具步骤，请查看工作台与分析面板中的最新结果。"
+
+            if cancelled:
+                done_cnt = len(tool_traces)
+                final_reply = (
+                    f"已按你的要求中止本轮 AI 执行（已完成 {done_cnt} 个工具步骤，已生成的光路与仿真结果均已保留）。"
+                    if done_cnt > 0
+                    else "已中止本轮 AI 执行。"
+                )
 
             # Backward-compatible fallback if model emitted legacy JSON block
             if not ctx.ui_sync.get("bench_spec") and final_reply:
@@ -368,6 +498,8 @@ class AgentLoop:
             out = {
                 "mode": "llm_harness",
                 "model": (req.model or "").strip(),
+                "run_id": run_id,
+                "cancelled": cancelled,
                 "session_id": session_id,
                 "active_skills": active_skill_names,
                 "reply": clean_reply,
@@ -383,14 +515,23 @@ class AgentLoop:
                 "error": None,
             }
             self._finish_turn(session_id, out, ctx)
+            self._update_run(
+                run_id,
+                status="cancelled" if cancelled else "done",
+                phase="cancelled" if cancelled else "done",
+                current_tool=None,
+                current_label="已中止" if cancelled else "已完成",
+            )
             return out
         except Exception as exc:
             err_msg = diagnose_http_error(exc, endpoint, (req.model or "").strip())
             self.kernel.emit("on_error", {"stage": "loop", "session_id": session_id, "error": err_msg})
             fallback = self._run_offline_fallback(req, ctx, session_id, active_skill_names)
+            fallback["run_id"] = run_id
             fallback["reply"] = f"⚠ 模型调用失败：{err_msg}\n\n已切换本地规则引擎为你处理：\n\n" + fallback["reply"]
             fallback["error"] = err_msg
             self._finish_turn(session_id, fallback, ctx)
+            self._update_run(run_id, status="error", phase="error", current_tool=None, current_label=f"失败：{err_msg[:80]}")
             return fallback
 
     def _finish_turn(self, session_id: str, out: dict[str, Any], ctx: AgentRunContext) -> None:
