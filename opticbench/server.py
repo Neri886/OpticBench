@@ -24,7 +24,14 @@ from .credentials import AiCredentialStore
 from .engine import LensBenchMcpWorker, SimulationService
 from .errors import ERROR_CATALOG, read_recent_errors, record_error
 from .harness import OpticBenchHarness
-from .metrics import CustomMetricRecipe, MetricContext, get_default_registry
+from .metrics import (
+    CustomMetricRecipe,
+    MetricContext,
+    export_metric_rules_python,
+    get_default_registry,
+    get_metric_rule,
+    list_metric_rules,
+)
 from .metrics.custom_store import CustomMetricStore
 from .models import (
     AiChatRequest,
@@ -392,6 +399,35 @@ def api_plot_data_spot(req: PlotDataRequest) -> dict[str, Any]:
 @app.get("/api/metrics/packs")
 def api_list_metric_packs() -> dict[str, Any]:
     return {"packs": [p.model_dump() for p in metric_registry.list_packs()]}
+
+
+@app.get("/api/metrics/rules")
+def api_get_metric_rules(
+    metric_id: str | None = Query(None),
+    pack_id: str | None = Query(None),
+) -> dict[str, Any]:
+    if metric_id:
+        rule = get_metric_rule(metric_registry, metric_id)
+        if rule is None:
+            raise HTTPException(status_code=404, detail=f"未找到指标计算规则: {metric_id}")
+        return {"ok": True, "rule": rule}
+    rules = list_metric_rules(metric_registry, pack_id=pack_id)
+    return {"ok": True, "count": len(rules), "rules": rules}
+
+
+@app.get("/api/metrics/rules/export")
+def api_export_metric_rules(
+    metric_id: str | None = Query(None),
+    pack_id: str | None = Query(None),
+) -> PlainTextResponse:
+    mids = [metric_id] if metric_id else None
+    code = export_metric_rules_python(metric_registry, pack_id=pack_id, metric_ids=mids)
+    fname = f"metric_rule_{metric_id}.py" if metric_id else (f"metric_rules_{pack_id}.py" if pack_id else "opticbench_metric_rules.py")
+    return PlainTextResponse(
+        content=code,
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @app.post("/api/metrics/evaluate")

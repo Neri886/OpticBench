@@ -817,7 +817,12 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
     lines.append("GCAT " + " ".join(cat_list))
 
     # Fields & system flags (FTYP: type, telecentric, n_fields, n_waves, norm, -, afocal)
-    ftyp_map = {"angle": 0, "object_height": 1, "paraxial_image_height": 2}
+    ftyp_map = {
+        "angle": 0,
+        "object_height": 1,
+        "paraxial_image_height": 2,
+        "real_image_height": 3,
+    }
     ftyp = ftyp_map.get(src.field_type, 0)
     tele_flag = 1 if src.telecentric else 0
     afoc_flag = 1 if src.afocal_image else 0

@@ -208,12 +208,15 @@
           <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 select-none">
             <div class="flex items-center gap-2">
               <span class="text-sm font-semibold text-sky-300">通用光学成像评价指标</span>
-              <span id="generalMetricsBadge" class="badge bg-sky-950 text-sky-300 border border-sky-700/50">常规成像口径</span>
+              <span id="generalMetricsBadge" class="badge bg-sky-950 text-sky-300 border border-sky-700/50">常规成像口径 · 分波长</span>
             </div>
-            <span class="text-[11px] text-slate-400">实瞳波前 OPD · MTF · 场曲畸变 · 适用性门控（点击可折叠）</span>
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] text-slate-400">实瞳波前 OPD · MTF · 场曲畸变 · 点击卡片「规则」查看 Python 算法</span>
+              <button type="button" onclick="event.preventDefault(); event.stopPropagation(); exportMetricRules('general')" class="btn btn-ghost text-[11px] py-0.5 px-2" title="将全部通用指标的计算与读取规则导出为 Python 源码文件">⬇ 导出规则(.py)</button>
+            </div>
           </summary>
           <div id="generalMetricContainer" class="mt-3 space-y-2 text-xs">
-            <div class="text-slate-500">运行体检后自动展示通用成像详细指标（缺测不填零，非圆瞳系统自动门控）</div>
+            <div class="text-slate-500">运行体检后自动展示通用成像详细指标（支持分波长对比与规则检视，缺测不填零）</div>
           </div>
         </details>
 
@@ -230,6 +233,7 @@
             <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
               <span class="text-[11px] text-slate-400">专项指标按需展开与计算，避免占用主面板篇幅</span>
               <div class="flex flex-wrap items-center gap-1.5">
+                <button onclick="exportMetricRules()" class="btn btn-ghost text-xs" title="将通用 + 全部专项包指标的计算与读取规则导出为完整 .py 文件">⬇ 导出全部指标规则(.py)</button>
                 <button onclick="runBesselWaveLayer()" id="btnBesselWave" class="btn bg-cyan-700 hover:bg-cyan-600 text-white text-xs">🌊 计算贝塞尔波动层 (多 z 面 PSF)</button>
                 <button onclick="openConvertPackModal()" class="btn btn-emerald text-xs">📦 转为专项指标包</button>
                 <label class="btn btn-ghost text-xs cursor-pointer">
@@ -426,9 +430,22 @@
 
         <!-- Sweep Metric Selector & Plot -->
         <div id="sweepResultWrap" class="hidden space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="text-xs text-slate-400">当前查看指标：</span>
-            <div id="sweepMetricTabs" class="flex flex-wrap gap-1.5"></div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs text-slate-400">当前查看指标：</span>
+              <div id="sweepMetricTabs" class="flex flex-wrap gap-1.5"></div>
+            </div>
+            <div id="sweep2dControls" class="hidden flex flex-wrap items-center gap-2 text-xs">
+              <select id="sweep2dViewMode" class="inp text-xs py-1" onchange="plotSweepMetric(state.activeSweepMetric)" title="切换二维扫描可视化样式">
+                <option value="mesh3d" selected>🧊 3D 网格曲面 (Mesh 线框)</option>
+                <option value="surface3d">🎨 3D 着色曲面 (Surface)</option>
+                <option value="heatmap">🗺 2D 平面热力图</option>
+              </select>
+              <label class="inline-flex items-center gap-1 text-slate-300 cursor-pointer select-none" title="横纵轴显示相对当前名义参数的偏移量 Δ（如间距变化 Δ1 / Δ2）">
+                <input id="sweep2dDeltaAxis" type="checkbox" checked onchange="plotSweepMetric(state.activeSweepMetric)" />
+                <span>坐标显示相对偏移 Δ</span>
+              </label>
+            </div>
           </div>
           <div id="sweepPlot" class="w-full h-[380px] bg-slate-950 rounded-lg border border-slate-800"></div>
         </div>
@@ -1021,6 +1038,53 @@
       <div class="flex flex-wrap gap-2">
         <button onclick="doConvertPack('json')" class="btn btn-emerald text-xs">📦 转换安装并下载 .obpack.json</button>
         <button onclick="doConvertPack('py')" class="btn btn-primary text-xs">🐍 同时下载开源 .py 插件模板</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metric Rule Inspector Modal -->
+  <div id="metricRuleModal" class="hidden fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-700 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="font-semibold text-sm text-sky-300 truncate" id="metricRuleTitle">指标计算与读取规则</span>
+          <span id="metricRulePackBadge" class="badge bg-slate-800 text-slate-300 shrink-0"></span>
+        </div>
+        <button onclick="closeMetricRuleModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+      <div class="p-4 overflow-y-auto space-y-3 text-xs flex-1">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-sky-300">📐 数学定义 / 计算口径</div>
+            <div id="metricRuleFormula" class="text-slate-200 leading-relaxed break-words"></div>
+          </div>
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-emerald-300">🔌 底层引擎读取来源</div>
+            <div id="metricRuleSource" class="text-slate-200 leading-relaxed break-words"></div>
+          </div>
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-amber-300">🌈 多波长区分策略</div>
+            <div id="metricRuleWave" class="text-slate-200 leading-relaxed break-words"></div>
+          </div>
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-violet-300">🛡 适用边界与门控</div>
+            <div id="metricRuleApp" class="text-slate-200 leading-relaxed break-words"></div>
+          </div>
+        </div>
+        <div class="space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold text-slate-300">🐍 等价 Python 计算与读取规则代码</span>
+            <span id="metricRuleIdTag" class="font-mono text-[11px] text-slate-400"></span>
+          </div>
+          <pre id="metricRuleCode" class="p-3 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-sky-200 overflow-x-auto leading-relaxed font-mono"></pre>
+        </div>
+      </div>
+      <div class="p-3 border-t border-slate-700 bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap gap-2">
+          <button onclick="copyMetricRuleCode(this)" class="btn btn-ghost text-xs">📋 复制 Python 规则</button>
+          <button onclick="exportCurrentMetricRule()" class="btn btn-primary text-xs">⬇ 导出此指标规则 (.py)</button>
+        </div>
+        <button onclick="askAiToVerifyMetricRule()" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">✦ 让 AI 审阅并核验此规则</button>
       </div>
     </div>
   </div>

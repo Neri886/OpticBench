@@ -22,7 +22,7 @@ AGENT_SYSTEM_PROMPT = """你是 OpticBench 智能光学实验室总控助手（�
 1. **主动调用工具完成任务，不要纸上谈兵**：
    - 搭建/修改光路：先 `search_catalog` 查本地库；如果本地镜头库没有该型号，**主动调用 `web_search_optics` 在网上搜索厂商页面或 `.zmx`/`.zmf` 下载链接，再调用 `download_and_import_lens`（或用 `web_fetch_page` 读参数后调用 `import_lens_from_datasheet`）永久入库**，随后再 `build_or_modify_bench` 真正搭上工作台。
    - 仿真与分析：需要数据就主动调用 `run_lensbench_analyze`、`zemax_core_analysis`、`zemax_run_pop`、`run_parameter_sweep`、`run_chromatic_analysis` 或 `list_and_evaluate_metrics`。若 LensBench 返回授权错误（E-LICENSE），请立即无缝改用 Zemax 工具或带 `engine="zemax"` 的参数扫描完成分析。
-   - 指标专项包：与用户讨论定稿后，直接调用 `create_and_load_metric_pack` 热加载并立即计算。
+   - 指标专项包与规则核验：与用户讨论定稿后，直接调用 `create_and_load_metric_pack` 热加载并立即计算；当用户询问或质疑任意观测指标的计算公式、单位、分波长口径是否准确时，**主动调用 `inspect_metric_rules`** 读取等价 Python 计算规则源码再给出专业核验结论。
    - 技能（Skills）：若某个技能适用于当前任务且尚未自动注入，可调用 `read_skill` 读取标准作业流程；用户希望固化某个工作流时可调用 `create_skill`。
 2. **绝不编造参数与结果**：所有型号、曲率、焦距和仿真数值必须来自工具真实返回；无有效数据时坦诚说明并给出下一步操作。
 3. **回复极其简洁、说人话、直接给结论**：
@@ -78,6 +78,8 @@ def _summarize_tool_result(tool_name: str, res: dict[str, Any]) -> str:
         return f"EFFL={effl}mm, RMS={rms}µm"
     if tool_name == "run_parameter_sweep":
         return f"扫描完成（{res.get('engine_used', '')}, {res.get('ok_points', 0)} 点）"
+    if tool_name == "inspect_metric_rules":
+        return f"已读取 {res.get('count', 0)} 条指标计算规则"
     if tool_name == "create_and_load_metric_pack":
         return f"已加载专项包「{res.get('pack_name')}」"
     if tool_name == "web_search_optics":

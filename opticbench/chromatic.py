@@ -109,7 +109,7 @@ CHROMATIC_METRIC_CATALOG: list[dict[str, Any]] = [
         "unit": "µm",
         "group": "bessel",
         "default_on": False,
-        "description": "轴锥无衍射区中心 (Py=0.5 交轴点) 相对参考波长的轴向色移（复现原 untitled.m z0）",
+        "description": "轴锥无衍射区中心 (Py=0.5 交轴点) 相对参考波长的轴向色移",
     },
     {
         "id": "bessel_wd_mm",

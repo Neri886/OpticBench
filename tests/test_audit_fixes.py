@@ -442,6 +442,79 @@ def test_7_lensbench_breaker_and_ai_cancel() -> None:
     print("[PASS] Feature: LensBench fast-fail circuit breaker & AI live status/cancel verified.")
 
 
+def test_8_metric_rules_field_types_and_clean_copy() -> None:
+    from fastapi.testclient import TestClient
+    from opticbench.ai_tools import AgentRunContext, execute_optical_tool
+    from opticbench.compiler import compile_bench_to_zmx
+    from opticbench.zmf_parser import parse_zmx_as_system
+    from opticbench import server as srv
+
+    client = TestClient(srv.app)
+
+    # 1. Metric rules JSON & Python export endpoints cover general + bessel packs
+    r_all = client.get("/api/metrics/rules")
+    assert r_all.status_code == 200 and r_all.json()["count"] >= 30, r_all.text
+    r_one = client.get("/api/metrics/rules", params={"metric_id": "bessel_geo_span_mm"})
+    assert r_one.status_code == 200
+    rule = r_one.json()["rule"]
+    assert "z(py=1.0" in rule["formula"] or "0.001" in rule["formula"]
+    assert "def calc_bessel_geo_span_mm" in rule["python_code"]
+
+    r_exp = client.get("/api/metrics/rules/export", params={"pack_id": "general"})
+    assert r_exp.status_code == 200 and "def calc_effl_mm" in r_exp.text and "def calc_rms_spot_um" in r_exp.text
+
+    # 2. LLM tool `inspect_metric_rules` is mounted and returns readable Python rules
+    tools = {t["name"] for t in srv.harness.kernel.list_tools_meta()}
+    assert "inspect_metric_rules" in tools
+    ctx = AgentRunContext(spec=BenchSpec(), services=srv.agent_services)
+    t_res = execute_optical_tool("inspect_metric_rules", {"metric_ids": ["effl_mm", "bessel_geo_start_mm"]}, ctx)
+    assert t_res["ok"] is True and t_res["count"] == 2
+    assert all("python_code" in item for item in t_res["rules"])
+
+    # 3. No personal legacy script filenames (`untitled.m` / `analysis.m`) in user-facing metric metadata
+    packs_json = client.get("/api/metrics/packs").text.lower()
+    assert "untitled.m" not in packs_json and "analysis.m" not in packs_json
+
+    # 4. All 4 Zemax field types round-trip cleanly through ZMX export -> parse
+    for ftype, obj_d, expected_code in (
+        ("angle", "inf", "0"),
+        ("object_height", 100.0, "1"),
+        ("paraxial_image_height", "inf", "2"),
+        ("real_image_height", "inf", "3"),
+    ):
+        sp = BenchSpec(
+            title=f"FieldType-{ftype}",
+            source=SourceSpec(
+                wavelengths_um=[0.532],
+                primary_index=0,
+                aperture_type="EPD",
+                aperture_value=10.0,
+                object_distance_mm=obj_d,
+                field_type=ftype,  # type: ignore[arg-type]
+                fields=[FieldPoint(x=0.0, y=0.0), FieldPoint(x=0.0, y=2.5)],
+            ),
+            elements=[
+                ElementSpec(
+                    id="el1",
+                    name="Singlet",
+                    kind="stock_zmf",
+                    spacing_before_mm=10.0,
+                    surfaces=[
+                        SurfaceSegment(surf_type="standard", radius_mm=50.0, semi_dia_mm=12.7, thickness_after_mm=4.0, glass_after="N-BK7"),
+                        SurfaceSegment(surf_type="standard", radius_mm=None, semi_dia_mm=12.7),
+                    ],
+                )
+            ],
+        )
+        zmx = compile_bench_to_zmx(sp)
+        assert f"\nFTYP {expected_code} " in zmx, f"Expected FTYP {expected_code} for {ftype}"
+        parsed = parse_zmx_as_system(zmx, f"{ftype}.zmx")
+        parsed_ft = parsed["spec"]["source"]["field_type"]
+        assert parsed_ft == ftype, f"Expected {ftype}, got {parsed_ft}"
+
+    print("[PASS] Feature: Metric rules API/export/LLM tool, clean copy & 4 Zemax field types verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -449,6 +522,7 @@ def main() -> None:
     test_5_ssrf_redirect_stream_and_zip_bomb()
     test_6_zemax_integration_toggle()
     test_7_lensbench_breaker_and_ai_cancel()
+    test_8_metric_rules_field_types_and_clean_copy()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 

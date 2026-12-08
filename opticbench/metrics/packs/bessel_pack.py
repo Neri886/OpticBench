@@ -98,7 +98,7 @@ class BesselBeamPack(MetricPlugin):
             MetricSpec(
                 id="bessel_geo_chromatic_shift_um", pack=self.pack_id, name="多波长中心交点色差", unit="µm",
                 layer="geometric", default_on=True,
-                description="各波长在 py=0.5 处与光轴交点的最大轴向漂移（对应 untitled.m 中心位置色差）",
+                description="各波长在 py=0.5 处与光轴交点的最大轴向漂移峰谷值",
             ),
             MetricSpec(
                 id="bessel_legacy_sym_len_mm", pack=self.pack_id, name="对称公式跨度 2|z(1)-z(0.5)|", unit="mm",
@@ -132,10 +132,10 @@ class BesselBeamPack(MetricPlugin):
                 caveat="基于多面序列惠更斯积分（非 POP），高 NA/强中间挡光场景需 Zemax POP 复核",
             ),
             MetricSpec(
-                id="bessel_legacy_r1pct_um", pack=self.pack_id, name="旧口径 1% 峰值主瓣半径", unit="µm",
+                id="bessel_legacy_r1pct_um", pack=self.pack_id, name="1% 峰值截断主瓣半径", unit="µm",
                 layer="wave", default_on=False, is_legacy=True,
-                description="兼容旧脚本 analysis.m：中心主瓣右侧首次低于 1% 峰值的半径（分波长），仅作对照",
-                caveat="旧口径对照：受旁瓣与采样像素影响较大，推荐以 FWHM 和旁瓣峰比为主",
+                description="中心主瓣右侧强度首次低于 1% 峰值时的截断半径（按波长分别计算）",
+                caveat="截断半径对照口径：受旁瓣与采样像素影响较大，推荐以 FWHM 和旁瓣峰比为主",
             ),
         ]
 
