@@ -1385,6 +1385,10 @@ async function openMetricRuleModal(metricId) {
   if (!modal) return;
   document.getElementById("metricRuleTitle").textContent = `加载指标规则：${metricId} ...`;
   document.getElementById("metricRuleCode").textContent = "正在读取计算与读取规则...";
+  const symWrap = document.getElementById("metricRuleSymbolsWrap");
+  const symBody = document.getElementById("metricRuleSymbolsBody");
+  if (symWrap) symWrap.classList.add("hidden");
+  if (symBody) symBody.innerHTML = "";
   modal.classList.remove("hidden");
   try {
     const r = await fetch(`/api/metrics/rules?metric_id=${encodeURIComponent(metricId)}`);
@@ -1399,6 +1403,16 @@ async function openMetricRuleModal(metricId) {
     document.getElementById("metricRuleWave").textContent = rule.wavelength_policy || "—";
     document.getElementById("metricRuleApp").textContent = rule.applicability || "—";
     document.getElementById("metricRuleIdTag").textContent = `ID: ${rule.metric_id}`;
+    if (symWrap && symBody && Array.isArray(rule.symbols) && rule.symbols.length > 0) {
+      symBody.innerHTML = rule.symbols.map(s => `
+        <tr class="hover:bg-slate-900/50">
+          <td class="py-1.5 px-2.5 font-mono text-cyan-200 align-top break-words">${escapeHtml(s.symbol || "")}</td>
+          <td class="py-1.5 px-2.5 text-slate-200 align-top leading-relaxed">${escapeHtml(s.meaning || "")}</td>
+          <td class="py-1.5 px-2.5 font-mono text-slate-400 align-top whitespace-nowrap">${escapeHtml(s.unit || "无量纲")}</td>
+        </tr>
+      `).join("");
+      symWrap.classList.remove("hidden");
+    }
     document.getElementById("metricRuleCode").textContent = rule.python_code || "# 无代码";
   } catch (e) {
     _activeMetricRule = null;
