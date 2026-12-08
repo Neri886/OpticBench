@@ -284,6 +284,7 @@ class AiChatRequest(BaseModel):
     reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
     allow_auto_apply: bool = True
     session_id: str | None = None
+    run_id: str | None = None
     history: list[dict[str, str]] = Field(default_factory=list)
     last_analysis: dict[str, Any] | None = None
 

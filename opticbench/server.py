@@ -188,12 +188,15 @@ def _shutdown() -> None:
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
     z_cfg = app_settings.get_zemax_settings()
+    lb_tripped, lb_reason = worker.is_breaker_open()
     return {
         "ok": True,
         "app": "OpticBench",
         "instance_id": APP_INSTANCE_ID,
         "pid": os.getpid(),
         "engine_ready": worker._proc is not None and worker._proc.poll() is None,
+        "lensbench_breaker_open": lb_tripped,
+        "lensbench_breaker_reason": lb_reason,
         "zemax_enabled": zemax_service.enabled,
         "zemax_installed": bool(z_cfg.get("installed")),
         "zemax_detected_path": z_cfg.get("detected_path"),
@@ -604,6 +607,16 @@ def api_ai_chat(req: AiChatRequest) -> dict[str, Any]:
     except Exception as exc:
         err = record_error("OB-AI-500", f"{type(exc).__name__}: {exc}", exc=exc)
         raise HTTPException(status_code=400, detail=err["display"])
+
+
+@app.get("/api/ai/chat/status/{run_id}")
+def api_ai_chat_status(run_id: str) -> dict[str, Any]:
+    return harness.get_chat_run_status(run_id)
+
+
+@app.post("/api/ai/chat/cancel/{run_id}")
+def api_ai_chat_cancel(run_id: str) -> dict[str, Any]:
+    return harness.cancel_chat_run(run_id)
 
 
 @app.get("/api/errors/recent")

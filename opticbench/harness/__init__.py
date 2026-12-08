@@ -66,6 +66,12 @@ class OpticBenchHarness:
     def run_chat(self, req: Any) -> dict[str, Any]:
         return self.loop.run_turn(req)
 
+    def get_chat_run_status(self, run_id: str) -> dict[str, Any]:
+        return self.loop.get_run_status(run_id)
+
+    def cancel_chat_run(self, run_id: str) -> dict[str, Any]:
+        return self.loop.cancel_run(run_id)
+
     def status(self) -> dict[str, Any]:
         st = self.kernel.status()
         st["skills_dir"] = str(self.skill_manager.skills_dir)

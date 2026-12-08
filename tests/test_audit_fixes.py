@@ -328,12 +328,127 @@ def test_6_zemax_integration_toggle() -> None:
     print("[PASS] Feature: Zemax integration switch (auto-detect, API guard, Harness sync, sweep guard) verified.")
 
 
+def test_7_lensbench_breaker_and_ai_cancel() -> None:
+    from fastapi.testclient import TestClient
+    from opticbench.engine import LensBenchMcpWorker
+    from opticbench.ai_tools import AgentRunContext, execute_optical_tool
+    from opticbench.models import AiChatRequest
+    from opticbench import server as srv
+
+    # 1. LensBench circuit breaker fast-fails subsequent calls in milliseconds
+    with tempfile.TemporaryDirectory() as td:
+        missing_exe = Path(td) / "nonexistent_lb.exe"
+        w = LensBenchMcpWorker(workspace_root=Path(td), lb_exe=missing_exe, breaker_cooldown_s=30.0, init_timeout_s=2.0)
+        try:
+            w.call_tool_raw("paraxial", {})
+            assert False, "Expected missing lb.exe failure"
+        except RuntimeError as exc:
+            assert "未找到 LensBench" in str(exc)
+
+        tripped, reason = w.is_breaker_open()
+        assert tripped is True and "熔断" in reason
+
+        t0 = time.perf_counter()
+        for _ in range(10):
+            try:
+                w.call_tool_raw("paraxial", {})
+                assert False
+            except RuntimeError as exc:
+                assert "熔断" in str(exc)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.2, f"Breaker should fast-fail 10 calls in <0.2s, got {elapsed:.3f}s"
+
+        w.reset_breaker()
+        assert w.is_breaker_open()[0] is False
+
+    # 2. AI tools fast-fail immediately when worker breaker is open (no 280s avalanche!)
+    old_until = srv.worker._breaker_until
+    old_reason = srv.worker._breaker_reason
+    try:
+        srv.worker._breaker_until = time.monotonic() + 30.0
+        srv.worker._breaker_reason = "simulated offline timeout"
+        ctx = AgentRunContext(spec=BenchSpec(), services=srv.agent_services)
+        t0 = time.perf_counter()
+        for tname, targs in (
+            ("run_lensbench_analyze", {"include_plots": False}),
+            ("run_chromatic_analysis", {"wmin_nm": 405, "wmax_nm": 660, "step_nm": 5}),
+            ("list_and_evaluate_metrics", {"evaluate_now": True, "enable_wave_layer": True, "wave_z_planes": 9}),
+        ):
+            r = execute_optical_tool(tname, targs, ctx)
+            assert r.get("ok") is False and r.get("lensbench_breaker_open") is True, (tname, r)
+        assert (time.perf_counter() - t0) < 0.2, "Breaker-guarded AI tools must return immediately!"
+    finally:
+        srv.worker._breaker_until = old_until
+        srv.worker._breaker_reason = old_reason
+
+    # 3. Live AI status polling & cancel endpoint gracefully stop in-flight loop
+    client = TestClient(srv.app)
+    headers = {"X-OpticBench-Token": srv.SESSION_TOKEN}
+    run_id = "airun-test-cancel-01"
+    orig_chat = srv.harness.loop.adapter.chat_completion
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _fake_chat_completion(**kwargs):
+        entered.set()
+        release.wait(timeout=3.0)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {"name": "search_catalog", "arguments": '{"query": "axicon"}'},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    result_holder: list[dict] = []
+    srv.harness.loop.adapter.chat_completion = _fake_chat_completion  # type: ignore[method-assign]
+    try:
+        req = AiChatRequest(
+            message="测试取消",
+            spec=BenchSpec(),
+            api_base="http://127.0.0.1:11434/v1",
+            model="mock-model",
+            run_id=run_id,
+        )
+        t = threading.Thread(target=lambda: result_holder.append(srv.harness.run_chat(req)))
+        t.start()
+        assert entered.wait(timeout=3.0), "Mock model call should have started"
+
+        st_r = client.get(f"/api/ai/chat/status/{run_id}")
+        assert st_r.status_code == 200
+        st_j = st_r.json()
+        assert st_j["found"] is True and st_j["status"] == "running" and st_j["step"] == 1
+
+        c_r = client.post(f"/api/ai/chat/cancel/{run_id}", headers=headers)
+        assert c_r.status_code == 200 and c_r.json()["ok"] is True
+        release.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive() and len(result_holder) == 1
+        assert result_holder[0]["cancelled"] is True
+        assert "中止" in result_holder[0]["reply"]
+    finally:
+        srv.harness.loop.adapter.chat_completion = orig_chat  # type: ignore[method-assign]
+
+    print("[PASS] Feature: LensBench fast-fail circuit breaker & AI live status/cancel verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
     test_3_and_4_security_auth_dpapi_and_xss()
     test_5_ssrf_redirect_stream_and_zip_bomb()
     test_6_zemax_integration_toggle()
+    test_7_lensbench_breaker_and_ai_cancel()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 

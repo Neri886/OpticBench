@@ -60,6 +60,7 @@ class AgentRunContext:
     ui_sync: dict[str, Any] = field(default_factory=dict)
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
     last_proposal: dict[str, Any] | None = None
+    cancel_event: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +644,30 @@ def build_bench_spec_from_args(
     }
 
 
+def _lensbench_breaker_error_view(svc: AgentServices) -> dict[str, Any] | None:
+    worker = getattr(svc.sim_service, "worker", None)
+    if worker is None or not hasattr(worker, "is_breaker_open"):
+        return None
+    tripped, reason = worker.is_breaker_open()
+    if not tripped:
+        return None
+    z_on = bool(getattr(svc.zemax_service, "enabled", True))
+    return {
+        "ok": False,
+        "error": reason,
+        "lensbench_breaker_open": True,
+        "hint": (
+            "LensBench 引擎当前处于熔断冷却中（不可用）。请不要再重复调用依赖 LensBench 的工具"
+            "（run_lensbench_analyze / compare_air_vs_chamber / run_chromatic_analysis / list_and_evaluate_metrics 评估），"
+            + (
+                "请直接改用 zemax_core_analysis / zemax_run_pop / run_parameter_sweep(engine='zemax')，或基于已有 Zemax 结果直接总结回复用户。"
+                if z_on
+                else "请直接基于已有数据回复用户，并提醒检查 LensBench 登录或网络。"
+            )
+        ),
+    }
+
+
 def _ensure_zemax_connected_and_synced(ctx: AgentRunContext, mode: str = "standalone", sync: bool = True) -> dict[str, Any]:
     zsvc = ctx.services.zemax_service
     if not getattr(zsvc, "enabled", True):
@@ -718,91 +743,109 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             brief = f"{built['mode']} · {len(new_spec_obj.elements)} 个元件"
 
         elif name == "run_lensbench_analyze":
-            include_plots = bool(args.get("include_plots", True))
-            spot_mode = str(args.get("spot_mode", "scatter"))
-            opts = PlotOptions(spot_mode="psf" if spot_mode == "psf" else "scatter")
-            res = svc.sim_service.analyze_single(ctx.spec, include_plots=include_plots, options=opts)
-            errs = res.get("errors") or []
-            if errs and not res.get("paraxial"):
-                z_on = bool(getattr(svc.zemax_service, "enabled", True))
-                llm_view = {
-                    "ok": False,
-                    "error": errs[0],
-                    "hint": (
-                        "LensBench 当前不可用（可能登录凭证过期），建议立即改用 zemax_connect_and_sync 与 zemax_core_analysis / zemax_run_pop 继续完成仿真！"
-                        if z_on
-                        else "LensBench 当前不可用（可能登录凭证过期或未联网），且本机已关闭 Zemax 集成。请提示用户检查 LensBench 登录状态；如本机装有 OpticStudio，可在顶栏开启 Zemax 开关。"
-                    ),
-                }
+            bview = _lensbench_breaker_error_view(svc)
+            if bview is not None:
+                llm_view = bview
                 ok = False
-                brief = "LensBench 不可用"
+                brief = "LensBench 已熔断"
             else:
-                ctx.ui_sync["lensbench_analysis"] = res
-                metrics_compact = []
-                for m in (res.get("metric_results") or [])[:18]:
-                    if isinstance(m, dict) and m.get("value") is not None:
-                        metrics_compact.append({"name": m.get("name"), "value": m.get("value"), "unit": m.get("unit", "")})
-                llm_view = {
-                    "ok": True,
-                    "effl_mm": _extract_scalar_from_analysis("effl_mm", res),
-                    "bfl_mm": _extract_scalar_from_analysis("bfl_mm", res),
-                    "totr_mm": _extract_scalar_from_analysis("totr_mm", res),
-                    "rms_spot_um": _extract_scalar_from_analysis("rms_spot_um", res),
-                    "geo_spot_um": _extract_scalar_from_analysis("geo_spot_um", res),
-                    "strehl": _extract_scalar_from_analysis("strehl", res),
-                    "metrics": metrics_compact,
-                    "warnings": (res.get("warnings") or [])[:4],
-                }
-                brief = f"RMS={llm_view['rms_spot_um']}µm"
+                include_plots = bool(args.get("include_plots", True))
+                spot_mode = str(args.get("spot_mode", "scatter"))
+                opts = PlotOptions(spot_mode="psf" if spot_mode == "psf" else "scatter")
+                res = svc.sim_service.analyze_single(ctx.spec, include_plots=include_plots, options=opts)
+                errs = res.get("errors") or []
+                if errs and not res.get("paraxial"):
+                    z_on = bool(getattr(svc.zemax_service, "enabled", True))
+                    llm_view = {
+                        "ok": False,
+                        "error": errs[0],
+                        "hint": (
+                            "LensBench 当前不可用（已进入快速失败熔断冷却）。请不要再调用依赖 LensBench 的色差扫描或指标包评估工具，直接改用 zemax_connect_and_sync 与 zemax_core_analysis / zemax_run_pop 继续完成仿真！"
+                            if z_on
+                            else "LensBench 当前不可用（可能登录凭证过期或未联网），且本机已关闭 Zemax 集成。请提示用户检查 LensBench 登录状态；如本机装有 OpticStudio，可在顶栏开启 Zemax 开关。"
+                        ),
+                    }
+                    ok = False
+                    brief = "LensBench 不可用"
+                else:
+                    ctx.ui_sync["lensbench_analysis"] = res
+                    metrics_compact = []
+                    for m in (res.get("metric_results") or [])[:18]:
+                        if isinstance(m, dict) and m.get("value") is not None:
+                            metrics_compact.append({"name": m.get("name"), "value": m.get("value"), "unit": m.get("unit", "")})
+                    llm_view = {
+                        "ok": True,
+                        "effl_mm": _extract_scalar_from_analysis("effl_mm", res),
+                        "bfl_mm": _extract_scalar_from_analysis("bfl_mm", res),
+                        "totr_mm": _extract_scalar_from_analysis("totr_mm", res),
+                        "rms_spot_um": _extract_scalar_from_analysis("rms_spot_um", res),
+                        "geo_spot_um": _extract_scalar_from_analysis("geo_spot_um", res),
+                        "strehl": _extract_scalar_from_analysis("strehl", res),
+                        "metrics": metrics_compact,
+                        "warnings": (res.get("warnings") or [])[:4],
+                    }
+                    brief = f"RMS={llm_view['rms_spot_um']}µm"
 
         elif name == "compare_air_vs_chamber":
-            res = svc.sim_service.compare_air_vs_chamber(ctx.spec)
-            ctx.ui_sync["chamber_compare"] = res
-            llm_view = {
-                "ok": True,
-                "air": res.get("air", {}).get("summary"),
-                "chamber": res.get("chamber", {}).get("summary"),
-                "delta_chamber_minus_air": res.get("delta_chamber_minus_air"),
-            }
-            brief = "空气 vs 样品室完成"
+            bview = _lensbench_breaker_error_view(svc)
+            if bview is not None:
+                llm_view = bview
+                ok = False
+                brief = "LensBench 已熔断"
+            else:
+                res = svc.sim_service.compare_air_vs_chamber(ctx.spec)
+                ctx.ui_sync["chamber_compare"] = res
+                llm_view = {
+                    "ok": True,
+                    "air": res.get("air", {}).get("summary"),
+                    "chamber": res.get("chamber", {}).get("summary"),
+                    "delta_chamber_minus_air": res.get("delta_chamber_minus_air"),
+                }
+                brief = "空气 vs 样品室完成"
 
         elif name == "run_chromatic_analysis":
-            wmin = float(args.get("wmin_nm", 405.0))
-            wmax = float(args.get("wmax_nm", 660.0))
-            step = float(args.get("step_nm", 5.0))
-            # Clamp point count gently so interactive agent loop stays responsive
-            if (wmax - wmin) / max(step, 0.2) > 260:
-                step = round((wmax - wmin) / 255.0, 2)
-            req = ChromaticRequest(
-                spec=ctx.spec,
-                wmin_nm=wmin,
-                wmax_nm=wmax,
-                step_nm=step,
-                ref_nm=float(args["ref_nm"]) if args.get("ref_nm") is not None else None,
-                metrics=args.get("metrics") or ["axial_focal_shift_um", "rms_spot_um", "bessel_center_shift_um"],
-            )
-            jdir = svc.jobs_root / f"aichrom-{uuid.uuid4().hex[:8]}"
-            cres = run_chromatic_analysis(req, svc.sim_service.worker, jdir)
-            ctx.ui_sync["chromatic_result"] = cres
-            summaries = {}
-            for mid, arr in (cres.get("curves") or {}).items():
-                vals = [v for v in arr if isinstance(v, (int, float)) and math.isfinite(v)]
-                if vals:
-                    summaries[mid] = {
-                        "min": round(min(vals), 4),
-                        "max": round(max(vals), 4),
-                        "pv": round(max(vals) - min(vals), 4),
-                    }
-            llm_view = {
-                "ok": True,
-                "range_nm": [wmin, wmax],
-                "step_nm": step,
-                "num_waves": len(cres.get("wavelengths_nm") or []),
-                "dl_dof_um": cres.get("dl_dof_um"),
-                "metric_summaries": summaries,
-                "warnings": (cres.get("warnings") or [])[:4],
-            }
-            brief = f"{wmin:g}-{wmax:g}nm ({len(cres.get('wavelengths_nm') or [])}点)"
+            bview = _lensbench_breaker_error_view(svc)
+            if bview is not None:
+                llm_view = bview
+                ok = False
+                brief = "LensBench 已熔断"
+            else:
+                wmin = float(args.get("wmin_nm", 405.0))
+                wmax = float(args.get("wmax_nm", 660.0))
+                step = float(args.get("step_nm", 5.0))
+                # Clamp point count gently so interactive agent loop stays responsive
+                if (wmax - wmin) / max(step, 0.2) > 260:
+                    step = round((wmax - wmin) / 255.0, 2)
+                req = ChromaticRequest(
+                    spec=ctx.spec,
+                    wmin_nm=wmin,
+                    wmax_nm=wmax,
+                    step_nm=step,
+                    ref_nm=float(args["ref_nm"]) if args.get("ref_nm") is not None else None,
+                    metrics=args.get("metrics") or ["axial_focal_shift_um", "rms_spot_um", "bessel_center_shift_um"],
+                )
+                jdir = svc.jobs_root / f"aichrom-{uuid.uuid4().hex[:8]}"
+                cres = run_chromatic_analysis(req, svc.sim_service.worker, jdir)
+                ctx.ui_sync["chromatic_result"] = cres
+                summaries = {}
+                for mid, arr in (cres.get("curves") or {}).items():
+                    vals = [v for v in arr if isinstance(v, (int, float)) and math.isfinite(v)]
+                    if vals:
+                        summaries[mid] = {
+                            "min": round(min(vals), 4),
+                            "max": round(max(vals), 4),
+                            "pv": round(max(vals) - min(vals), 4),
+                        }
+                llm_view = {
+                    "ok": True,
+                    "range_nm": [wmin, wmax],
+                    "step_nm": step,
+                    "num_waves": len(cres.get("wavelengths_nm") or []),
+                    "dl_dof_um": cres.get("dl_dof_um"),
+                    "metric_summaries": summaries,
+                    "warnings": (cres.get("warnings") or [])[:4],
+                }
+                brief = f"{wmin:g}-{wmax:g}nm ({len(cres.get('wavelengths_nm') or [])}点)"
 
         elif name == "run_parameter_sweep":
             target = str(args["target"])
@@ -827,6 +870,9 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             jid = job["job_id"]
             deadline = time.time() + 90.0
             while time.time() < deadline:
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    svc.sim_service.cancel_job(jid)
+                    raise RuntimeError("用户已中止本轮 AI 执行，参数扫描已取消。")
                 st = svc.sim_service.get_job(jid)
                 if st and st.get("status") in ("done", "failed", "error", "cancelled"):
                     break
@@ -863,31 +909,40 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             ]
             eval_out = None
             if bool(args.get("evaluate_now", True)):
-                compiled = compile_bench(ctx.spec)
-                mctx = MetricContext(
-                    spec=ctx.spec,
-                    compiled=compiled,
-                    worker=svc.sim_service.worker,
-                    job_dir=svc.jobs_root / f"aimet-{uuid.uuid4().hex[:8]}",
-                    enable_wave_layer=bool(args.get("enable_wave_layer", False)),
-                    wave_z_planes=max(3, min(11, int(args.get("wave_z_planes", 7)))),
-                )
-                raw_res = svc.registry.evaluate(mctx, pack_ids=args.get("pack_ids"))
-                dumped = [r.model_dump() for r in raw_res]
-                ctx.ui_sync["metric_results"] = dumped
-                eval_out = [
-                    {
-                        "pack": r["pack_id"],
-                        "name": r["name"],
-                        "value": r["value"],
-                        "unit": r.get("unit", ""),
-                        "status": r.get("status"),
-                        "note": r.get("note", ""),
-                    }
-                    for r in dumped
-                ]
-            llm_view = {"ok": True, "installed_packs": packs, "evaluation": eval_out}
-            brief = f"{len(packs)} 个包" + (f" · 已算 {len(eval_out or [])} 项" if eval_out is not None else "")
+                bview = _lensbench_breaker_error_view(svc)
+                if bview is not None:
+                    llm_view = {**bview, "installed_packs": packs, "evaluation": None}
+                    ok = False
+                    brief = "LensBench 已熔断（跳过指标评估）"
+                else:
+                    compiled = compile_bench(ctx.spec)
+                    mctx = MetricContext(
+                        spec=ctx.spec,
+                        compiled=compiled,
+                        worker=svc.sim_service.worker,
+                        job_dir=svc.jobs_root / f"aimet-{uuid.uuid4().hex[:8]}",
+                        enable_wave_layer=bool(args.get("enable_wave_layer", False)),
+                        wave_z_planes=max(3, min(11, int(args.get("wave_z_planes", 7)))),
+                    )
+                    raw_res = svc.registry.evaluate(mctx, pack_ids=args.get("pack_ids"))
+                    dumped = [r.model_dump() for r in raw_res]
+                    ctx.ui_sync["metric_results"] = dumped
+                    eval_out = [
+                        {
+                            "pack": r["pack_id"],
+                            "name": r["name"],
+                            "value": r["value"],
+                            "unit": r.get("unit", ""),
+                            "status": r.get("status"),
+                            "note": r.get("note", ""),
+                        }
+                        for r in dumped
+                    ]
+                    llm_view = {"ok": True, "installed_packs": packs, "evaluation": eval_out}
+                    brief = f"{len(packs)} 个包 · 已算 {len(eval_out or [])} 项"
+            else:
+                llm_view = {"ok": True, "installed_packs": packs, "evaluation": None}
+                brief = f"{len(packs)} 个包"
 
         elif name == "create_and_load_metric_pack":
             pack_id = str(args["pack_id"]).strip()
@@ -1035,6 +1090,12 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             jid = job["job_id"]
             deadline = time.time() + 120.0
             while time.time() < deadline:
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    try:
+                        svc.zemax_service.cancel_pop_job(jid)
+                    except Exception:
+                        pass
+                    raise RuntimeError("用户已中止本轮 AI 执行，POP 传播已取消。")
                 st = svc.zemax_service.get_pop_job(jid)
                 if st.get("status") in ("done", "error", "cancelled"):
                     break

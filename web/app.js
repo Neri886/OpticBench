@@ -515,9 +515,15 @@ async function pollHealth() {
     if (d.engine_ready) {
       dot.className = "w-2 h-2 rounded-full bg-emerald-400";
       txt.textContent = `LensBench ${d.server_info?.version || ""} 就绪`;
+      txt.title = "";
+    } else if (d.lensbench_breaker_open) {
+      dot.className = "w-2 h-2 rounded-full bg-rose-500";
+      txt.textContent = "LensBench 离线（已熔断）";
+      txt.title = d.lensbench_breaker_reason || "LensBench 当前不可用，将自动快速失败避免卡顿";
     } else {
       dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       txt.textContent = "LensBench 后台预热中...";
+      txt.title = "";
     }
     if (typeof d.zemax_enabled === "boolean") {
       applyZemaxFeatureUI({
@@ -2707,11 +2713,58 @@ async function applyAiUiSync(uiSync, replyDiv) {
   return { syncedZemax, syncedBench };
 }
 
+let _activeAiRun = null;
+
+async function cancelAiChat() {
+  if (!_activeAiRun) return;
+  const run = _activeAiRun;
+  run.cancelledByUser = true;
+  const btnStop = document.getElementById("btnAiStop");
+  if (btnStop) {
+    btnStop.disabled = true;
+    btnStop.textContent = "停止中...";
+  }
+  try {
+    await fetch(`/api/ai/chat/cancel/${encodeURIComponent(run.runId)}`, { method: "POST" });
+  } catch (e) {}
+  // Give backend up to 2.5s to return partial results gracefully; otherwise abort fetch to unlock UI
+  setTimeout(() => {
+    if (_activeAiRun === run && run.controller) {
+      try { run.controller.abort(); } catch (e) {}
+    }
+  }, 2500);
+}
+
+function _renderAiPendingStatus(pendingDiv, st) {
+  if (!pendingDiv || !st || !st.found) return;
+  const elapsed = typeof st.elapsed_s === "number" ? `${st.elapsed_s.toFixed(0)}s` : "";
+  const label = st.current_label || "AI 正在处理中...";
+  const head = `<div class="flex items-center justify-between gap-2 text-slate-200 not-italic font-medium">
+    <span>⏳ ${escapeHtml(label)}</span>
+    <span class="text-[11px] text-slate-400 font-mono">${escapeHtml(elapsed)}</span>
+  </div>`;
+  const steps = Array.isArray(st.steps_done) ? st.steps_done : [];
+  let body = "";
+  if (steps.length) {
+    const rows = steps.slice(-6).map(t => {
+      const mark = t.ok ? `<span class="text-emerald-400">✓</span>` : `<span class="text-rose-400">✗</span>`;
+      const ms = typeof t.elapsed_ms === "number" ? (t.elapsed_ms >= 1000 ? `${(t.elapsed_ms / 1000).toFixed(1)}s` : `${t.elapsed_ms}ms`) : "";
+      return `<div class="text-[11px] text-slate-400 flex items-center justify-between gap-2">
+        <span class="truncate">${mark} ${escapeHtml(t.label || t.tool)} · ${escapeHtml(t.brief || t.summary || "")}</span>
+        <span class="shrink-0 font-mono text-[10px] text-slate-500">${escapeHtml(ms)}</span>
+      </div>`;
+    }).join("");
+    body = `<div class="mt-1.5 pt-1.5 border-t border-slate-700/60 space-y-0.5 not-italic">${rows}</div>`;
+  }
+  pendingDiv.innerHTML = head + body;
+}
+
 async function sendAiChat() {
   const inp = document.getElementById("aiInput");
   const btnSend = document.getElementById("btnAiSend");
+  const btnStop = document.getElementById("btnAiStop");
   const msg = inp.value.trim();
-  if (!msg) return;
+  if (!msg || _activeAiRun) return;
   inp.value = "";
   autoResizeAiInput(inp);
 
@@ -2726,7 +2779,30 @@ async function sendAiChat() {
   pendingDiv.textContent = "⏳ AI 正在思考并调用光学工具执行...";
   box.appendChild(pendingDiv);
   box.scrollTop = box.scrollHeight;
+
+  const runId = `airun-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const controller = new AbortController();
+  const runState = { runId, controller, cancelledByUser: false, timer: null };
+  _activeAiRun = runState;
+
   btnSend.disabled = true;
+  if (btnStop) {
+    btnStop.disabled = false;
+    btnStop.textContent = "■ 停止";
+    btnStop.classList.remove("hidden");
+  }
+
+  runState.timer = setInterval(async () => {
+    if (_activeAiRun !== runState) return;
+    try {
+      const sr = await fetch(`/api/ai/chat/status/${encodeURIComponent(runId)}`);
+      if (sr.ok) {
+        const st = await sr.json();
+        _renderAiPendingStatus(pendingDiv, st);
+        box.scrollTop = box.scrollHeight;
+      }
+    } catch (e) {}
+  }, 900);
 
   const autoApply = !!(document.getElementById("aiAutoApplyBuild")?.checked);
   let r, d;
@@ -2734,6 +2810,7 @@ async function sendAiChat() {
     r = await fetch("/api/ai/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         message: msg,
         spec: state.spec,
@@ -2743,6 +2820,7 @@ async function sendAiChat() {
         reasoning_effort: getAiReasoningEffort(),
         allow_auto_apply: autoApply,
         session_id: window._aiSessionId || null,
+        run_id: runId,
         history: aiChatHistory.slice(-8),
         last_analysis: state.lastAnalysis ? {
           spec_sha256: state.lastAnalysis.spec_sha256,
@@ -2755,9 +2833,20 @@ async function sendAiChat() {
     d = await r.json();
   } catch (e) {
     r = { ok: false };
-    d = { detail: `网络或后端请求失败: ${e.message}` };
+    if (runState.cancelledByUser || e.name === "AbortError") {
+      d = { detail: "已手动中止本轮 AI 执行。" };
+    } else {
+      d = { detail: `网络或后端请求失败: ${e.message}` };
+    }
   } finally {
+    if (runState.timer) clearInterval(runState.timer);
+    if (_activeAiRun === runState) _activeAiRun = null;
     btnSend.disabled = false;
+    if (btnStop) {
+      btnStop.classList.add("hidden");
+      btnStop.disabled = false;
+      btnStop.textContent = "■ 停止";
+    }
     pendingDiv.remove();
   }
 
