@@ -41,42 +41,81 @@ _MODEL_LINK_RE = re.compile(
 )
 
 
-def _validate_public_url(url: str) -> str:
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_forbidden_ip(ip_obj.ipv4_mapped):
+            return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
+    """Validate URL scheme/host and resolve DNS once, returning (url, host, port, pinned_public_ip)."""
     u = (url or "").strip()
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"仅允许公开的 http/https 链接，收到: {url}")
     host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal", ".localhost")):
+    if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError("出于安全策略，禁止抓取本机或内网地址。")
-
-    def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-        return bool(
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-            or ip_obj.is_unspecified
-        )
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
 
     try:
         ip = ipaddress.ip_address(host)
         if _is_forbidden_ip(ip):
             raise ValueError("出于安全策略，禁止抓取私网或保留 IP 地址。")
+        return u, host, port, str(ip)
     except ValueError as exc:
         if "禁止抓取" in str(exc):
             raise
-        # Domain name — check ALL resolved IPs
-        try:
-            infos = socket.getaddrinfo(host, None)
-            for info in infos:
-                ip = ipaddress.ip_address(info[4][0])
-                if _is_forbidden_ip(ip):
-                    raise ValueError("出于安全策略，域名解析到内网/保留地址，已拦截。")
-        except OSError:
-            pass
+
+    # Domain name — resolve once, validate EVERY returned IP, and pin the verified address
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"无法解析目标域名 {host}，已拦截外联请求。") from exc
+    if not infos:
+        raise ValueError(f"域名 {host} 未返回任何可用地址，已拦截。")
+    pinned_ip: str | None = None
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if _is_forbidden_ip(ip):
+            raise ValueError("出于安全策略，域名解析到内网/保留地址，已拦截。")
+        if pinned_ip is None:
+            pinned_ip = str(ip)
+    assert pinned_ip is not None
+    return u, host, port, pinned_ip
+
+
+def _validate_public_url(url: str) -> str:
+    u, _, _, _ = _resolve_and_validate_public_url(url)
     return u
+
+
+def _build_pinned_request(url: str, host: str, port: int, pinned_ip: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Rewrite request target to connect directly to `pinned_ip` while preserving Host & TLS SNI."""
+    parsed = urlparse(url)
+    default_port = 443 if parsed.scheme == "https" else 80
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{port}" if port != default_port else ip_host
+    path = parsed.path or "/"
+    pinned_url = f"{parsed.scheme}://{pinned_netloc}{path}"
+    if parsed.query:
+        pinned_url += f"?{parsed.query}"
+
+    host_header = f"{host}:{port}" if port != default_port else host
+    req_headers = {**_DEFAULT_HEADERS, "Host": host_header}
+    extensions: dict[str, Any] = {}
+    if parsed.scheme == "https":
+        extensions["sni_hostname"] = host
+    return pinned_url, req_headers, extensions
 
 
 def _safe_stream_get(
@@ -87,14 +126,17 @@ def _safe_stream_get(
     max_redirects: int = 5,
     client: httpx.Client | None = None,
 ) -> tuple[str, str, str, bytes]:
-    """Fetch a public URL with hop-by-hop SSRF redirect validation and strict streaming byte cap."""
-    current = _validate_public_url(url)
+    """Fetch a public URL with DNS-pinned SSRF protection, hop-by-hop redirect checks & streaming byte cap."""
+    current = (url or "").strip()
     own_client = client is None
     cli = client or httpx.Client(timeout=timeout_s, headers=_DEFAULT_HEADERS, follow_redirects=False)
     try:
         for _ in range(max_redirects + 1):
-            current = _validate_public_url(current)
-            with cli.stream("GET", current, headers=_DEFAULT_HEADERS, follow_redirects=False) as r:
+            current, host, port, pinned_ip = _resolve_and_validate_public_url(current)
+            pinned_url, req_headers, extensions = _build_pinned_request(current, host, port, pinned_ip)
+            req = cli.build_request("GET", pinned_url, headers=req_headers, extensions=extensions)
+            r = cli.send(req, stream=True, follow_redirects=False)
+            try:
                 if r.status_code in (301, 302, 303, 307, 308):
                     loc = r.headers.get("location")
                     if not loc:
@@ -114,7 +156,9 @@ def _safe_stream_get(
                         raise ValueError(f"远程文件流式读取超过上限（{max_bytes // (1024 * 1024)} MB），已中止。")
                 ct = (r.headers.get("content-type") or "").lower()
                 enc = r.encoding or "utf-8"
-                return str(r.url), ct, enc, bytes(buf)
+                return current, ct, enc, bytes(buf)
+            finally:
+                r.close()
         raise ValueError(f"重定向次数超过上限（{max_redirects} 跳），已中止。")
     finally:
         if own_client:

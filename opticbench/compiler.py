@@ -835,8 +835,9 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
 
     # Wavelengths
     lines.append(f"PWAV {src.primary_index + 1}")
-    for i, w in enumerate(src.wavelengths_um, start=1):
-        lines.append(f"WAVM {i} {w:.8g} 1")
+    wave_weights = src.effective_wavelength_weights()
+    for i, (w, wt) in enumerate(zip(src.wavelengths_um, wave_weights), start=1):
+        lines.append(f"WAVM {i} {w:.8g} {wt:.8g}")
 
     # Build sequential surface list mirroring compile_bench()
     raw_surfs: list[dict[str, Any]] = []

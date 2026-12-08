@@ -14,6 +14,7 @@ class FieldPoint(BaseModel):
 
 class SourceSpec(BaseModel):
     wavelengths_um: list[float] = Field(default_factory=lambda: [0.532], min_length=1)
+    wavelength_weights: list[float] | None = None
     primary_index: int = Field(default=0, ge=0)
     aperture_type: Literal["EPD", "NA", "FNO", "float"] = "EPD"
     aperture_value: float = Field(default=12.7, gt=0)
@@ -24,12 +25,25 @@ class SourceSpec(BaseModel):
     telecentric: bool = False
     afocal_image: bool = False
 
+    def effective_wavelength_weights(self) -> list[float]:
+        if self.wavelength_weights and len(self.wavelength_weights) == len(self.wavelengths_um):
+            return [float(w) for w in self.wavelength_weights]
+        return [1.0] * len(self.wavelengths_um)
+
     @model_validator(mode="after")
     def validate_optical_consistency(self) -> "SourceSpec":
         if self.primary_index >= len(self.wavelengths_um):
             raise ValueError(
                 f"primary_index ({self.primary_index}) 超出波长列表长度 ({len(self.wavelengths_um)})"
             )
+        if self.wavelength_weights is not None:
+            if len(self.wavelength_weights) != len(self.wavelengths_um):
+                raise ValueError(
+                    f"wavelength_weights 长度 ({len(self.wavelength_weights)}) 必须与 wavelengths_um ({len(self.wavelengths_um)}) 一致"
+                )
+            for wt in self.wavelength_weights:
+                if wt <= 0:
+                    raise ValueError(f"波长权重 {wt} 必须大于 0")
         for w in self.wavelengths_um:
             if w <= 0.1 or w > 20.0:
                 raise ValueError(f"波长 {w} µm 超出合理光学范围 (0.1–20 µm)")

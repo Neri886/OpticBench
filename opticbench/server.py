@@ -10,9 +10,9 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -90,13 +90,19 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str = "�
 
 
 app = FastAPI(title="OpticBench — 实验室可视化光路搭台与自动化仿真平台", version="0.2.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-OpticBench-Token"],
-)
+
+
+def _canonical_origin(scheme: str, host: str) -> tuple[str, str]:
+    sch = (scheme or "http").lower()
+    raw = (host or "").strip().lower()
+    parsed = urlparse(f"{sch}://{raw}")
+    hostname = (parsed.hostname or "").lower()
+    port = parsed.port
+    default_port = 80 if sch == "http" else (443 if sch == "https" else None)
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    netloc = f"{hostname}:{port}" if (port is not None and port != default_port) else hostname
+    return sch, netloc
 
 
 @app.middleware("http")
@@ -106,8 +112,17 @@ async def _local_security_middleware(request: Request, call_next):
         return JSONResponse(status_code=403, content={"detail": "禁止非本机回环 Host 访问。"})
 
     origin = (request.headers.get("origin") or "").strip()
-    if origin and not _LOOPBACK_ORIGIN_RE.match(origin):
-        return JSONResponse(status_code=403, content={"detail": "禁止跨站 Origin 访问本地 OpticBench 接口。"})
+    if origin:
+        if not _LOOPBACK_ORIGIN_RE.match(origin):
+            return JSONResponse(status_code=403, content={"detail": "禁止跨站 Origin 访问本地 OpticBench 接口。"})
+        parsed_origin = urlparse(origin)
+        orig_pair = _canonical_origin(parsed_origin.scheme, parsed_origin.netloc)
+        req_pair = _canonical_origin(request.url.scheme, host or request.url.netloc)
+        if orig_pair != req_pair:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "禁止跨端口或非当前实例精确来源访问本地 OpticBench 接口。"},
+            )
 
     path = request.url.path
     method = request.method.upper()
@@ -122,7 +137,10 @@ async def _local_security_middleware(request: Request, call_next):
                     status_code=403,
                     content={"detail": "缺少或无效的本地会话令牌（X-OpticBench-Token），请刷新 OpticBench 页面后重试。"},
                 )
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
 
 
 catalog_db = CatalogDB(DATA_DIR / "catalog.sqlite")
@@ -220,16 +238,22 @@ def api_health() -> dict[str, Any]:
 
 
 @app.get("/api/settings/zemax")
-def api_get_zemax_settings(refresh: bool = False) -> dict[str, Any]:
-    cfg = app_settings.refresh_detection() if refresh else app_settings.get_zemax_settings()
-    if refresh:
-        return _apply_zemax_settings(cfg)
+def api_get_zemax_settings() -> dict[str, Any]:
+    """Strictly read-only Zemax integration status (never mutates runtime state)."""
+    cfg = app_settings.get_zemax_settings()
     return {
         "ok": True,
         **cfg,
         "zemax_status": zemax_service.status(),
         "tools_total": harness.kernel.status().get("tools_total", 0),
     }
+
+
+@app.post("/api/settings/zemax/refresh")
+def api_refresh_zemax_settings() -> dict[str, Any]:
+    """Re-detect local Zemax installation and sync runtime state (requires POST + session token)."""
+    cfg = app_settings.refresh_detection()
+    return _apply_zemax_settings(cfg)
 
 
 @app.post("/api/settings/zemax")

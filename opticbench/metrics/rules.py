@@ -541,40 +541,50 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
 
     # ---------------- Bessel Beam Pack Metrics (13) ----------------
     "bessel_geo_start_mm": {
-        "formula": "d₀(λ) = z_cross(py=0.001, λ) - z_last_vertex，其中 z_cross = z_exit - y_exit × (N / M)（保留正负号，胶合锥镜可为负值）",
-        "data_source": "LensBench `ray(hx=0, hy=0, px=0, py=0.0)` 锚定末面顶点 + 各波长 `ray(py=0.001, wave=λ)`",
+        "formula": "d₀(λ) = z_cross(py=0.001, λ) - z_last_vertex（若 py=0.001 丢失则回退对称估算 z(1.0)-2[z(1.0)-z(0.5)]，仍不足则取有效环带首点；保留正负号）",
+        "data_source": "LensBench `ray(hx=0, hy=0, px=0, py=0.0)` 锚定末面顶点 + 各波长 `ray(py=0.001/0.5/1.0, wave=λ)`",
         "wavelength_policy": "对全部工作波长分别追迹并输出 d₀(λ)，主值显示主波长。",
         "applicability": "仅适用于含轴锥面 (oddasph a1≠0) 且非无焦系统。",
         "symbols": [
             _sym("py = 0.001", "归一化光瞳子午坐标（紧贴光轴 0.1% 孔径处的近轴光线，直测交汇区理论起点）", "无量纲 [-1, 1]"),
-            _sym("y, z", "py=0.001 光线从最后一个光学面出射时的全局子午高度 y 与轴向坐标 z", "mm"),
+            _sym("y, z", "光线从最后一个光学面出射时的全局子午高度 y 与轴向坐标 z", "mm"),
             _sym("M, N", "该光线离开末光学面后的方向余弦（y 向分量 M，光轴 z 向分量 N）", "无量纲"),
             _sym("z_axis_global", "出射光线直线延长后与光轴 (y=0) 的交点全局 z 坐标：z - y × (N / M)", "mm"),
             _sym("z_last_vertex", "最后一个光学面顶点在全局坐标系中的 z 坐标（由轴上光线 py=0 锚定）", "mm"),
+            _sym("z_050 / z_100 / ring_crossings", "近轴光线缺失时的三级回退输入：中环交点 z(0.5)、边缘交点 z(1.0) 与各有效环带交点字典 {py: z_mm}", "mm"),
             _sym("d₀(λ)", "相对末光学面顶点的几何交汇起始工作距（正值=实像空间起焦，负值=虚交点在末面之前）", "mm"),
         ],
         "python_code": textwrap.dedent("""\
             def calc_bessel_geo_start_mm(
-                exit_row_py001: dict,  # 近轴光线 py=0.001 在末光学面出射行 {"y","z","M","N"}
-                z_last_vertex: float,  # 末光学面顶点的全局轴向坐标 z (mm)，由 py=0 轴上光线确定
-            ) -> float:
-                \"\"\"近轴直测几何交汇起始工作距 d₀ (mm)，相对末面顶点并保留正负号。
+                exit_row_py001: dict | None,                 # 近轴光线 py=0.001 末面出射行 {"y","z","M","N"}（缺失时传 None）
+                z_last_vertex: float,                        # 末光学面顶点的全局轴向坐标 z (mm)，由 py=0 轴上光线确定
+                z_050: float | None = None,                  # 回退输入：中环光线 py=0.5 相对末面顶点的交点 (mm)
+                z_100: float | None = None,                  # 回退输入：边缘光线 py=1.0 相对末面顶点的交点 (mm)
+                ring_crossings: dict[float, float] | None = None,  # 回退输入：其余有效环带交点字典 {py: z_mm}
+            ) -> float | None:
+                \"\"\"近轴直测几何交汇起始工作距 d₀ (mm)，含与程序完全一致的三级回退逻辑，保留正负号。
 
-                说明：
-                  - 胶合消色差锥镜或负光焦度组合可能使近轴光线虚拟起点落在末面左侧，此时返回负值。
+                回退顺序（与 BesselBeamPack.evaluate 严格一致）：
+                  1. 首选近轴直测：z_cross(py=0.001) - z_last_vertex；
+                  2. 若 py=0.001 缺失但 z(0.5) 与 z(1.0) 有效：对称回退 z(1.0) - 2*(z(1.0) - z(0.5))；
+                  3. 若上述均不足但至少有 2 个有效环带：取最小归一化光瞳 py 对应的交点。
                 \"\"\"
-                y = float(exit_row_py001["y"])  # 末面出射点高度 (mm)
-                z = float(exit_row_py001["z"])  # 末面出射点全局轴向坐标 (mm)
-                M = float(exit_row_py001["M"])  # 出射光线 y 方向余弦
-                N = float(exit_row_py001["N"])  # 出射光线 z 方向余弦
-                # 求直线 (y, z) + t*(M, N) 与光轴 y=0 的交点全局 z 坐标
-                z_axis_global = z - y * (N / M)
-                # 转换为相对最后一个光学面顶点的有符号工作距 (mm)
-                return z_axis_global - z_last_vertex
+                if exit_row_py001 is not None and abs(float(exit_row_py001["M"])) > 1e-11:
+                    y = float(exit_row_py001["y"])  # 末面出射点高度 (mm)
+                    z = float(exit_row_py001["z"])  # 末面出射点全局轴向坐标 (mm)
+                    M = float(exit_row_py001["M"])  # 出射光线 y 方向余弦
+                    N = float(exit_row_py001["N"])  # 出射光线 z 方向余弦
+                    z_axis_global = z - y * (N / M)  # 与光轴 y=0 的全局交点
+                    return z_axis_global - z_last_vertex
+                if z_050 is not None and z_100 is not None:
+                    return z_100 - 2.0 * (z_100 - z_050)
+                if ring_crossings and len(ring_crossings) >= 2:
+                    return [v for _, v in sorted(ring_crossings.items())][0]
+                return None
         """),
     },
     "bessel_geo_end_mm": {
-        "formula": "z_end(λ) = z_cross(py=1.0, λ) - z_last_vertex（最外边缘光线与光轴交点相对末面顶点距离，mm）",
+        "formula": "z_end(λ) = z_cross(py=1.0, λ) - z_last_vertex（若 py=1.0 缺失则回退最大有效环带交点，mm）",
         "data_source": "LensBench 各波长边缘光线 `ray(hx=0, hy=0, px=0, py=1.0, wave=λ)`",
         "wavelength_policy": "对全部工作波长分别追迹并输出 z_end(λ)，主值显示主波长。",
         "applicability": "仅适用于含轴锥面且非无焦系统。",
@@ -583,40 +593,61 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
             _sym("y, z", "py=1.0 边缘光线在末光学面出射点处的全局高度 y 与轴向坐标 z", "mm"),
             _sym("M, N", "边缘光线离开末光学面后的方向余弦（y 向分量 M，光轴 z 向分量 N）", "无量纲"),
             _sym("z_last_vertex", "最后一个光学面顶点的全局轴向坐标 z", "mm"),
+            _sym("ring_crossings", "边缘光线丢失时的回退输入：各有效环带相对末面顶点的交点字典 {py: z_mm}", "mm"),
             _sym("z_end(λ)", "边缘光线与光轴交点相对末面顶点的距离（交汇区末端位置）", "mm"),
         ],
         "python_code": textwrap.dedent("""\
             def calc_bessel_geo_end_mm(
-                exit_row_py100: dict,  # 最外边缘光线 py=1.0 在末光学面出射行 {"y","z","M","N"}
-                z_last_vertex: float,  # 末光学面顶点的全局轴向坐标 z (mm)
-            ) -> float:
-                \"\"\"计算几何轴向交汇区末端位置 z_end (mm)，即 100% 边缘光线与光轴交点距末面顶点的距离。\"\"\"
-                y = float(exit_row_py100["y"])  # 边缘光线末面出射高度 (mm)
-                z = float(exit_row_py100["z"])  # 边缘光线末面全局轴向坐标 (mm)
-                M = float(exit_row_py100["M"])  # 出射方向 y 余弦
-                N = float(exit_row_py100["N"])  # 出射方向 z 余弦
-                # 边缘光线与光轴交点全局坐标减去末面顶点坐标
-                return (z - y * (N / M)) - z_last_vertex
+                exit_row_py100: dict | None,                 # 最外边缘光线 py=1.0 末面出射行 {"y","z","M","N"}（缺失时传 None）
+                z_last_vertex: float,                        # 末光学面顶点的全局轴向坐标 z (mm)
+                ring_crossings: dict[float, float] | None = None,  # 回退输入：有效环带交点字典 {py: z_mm}
+            ) -> float | None:
+                \"\"\"计算几何轴向交汇区末端位置 z_end (mm)，与程序运行回退逻辑严格一致。\"\"\"
+                if exit_row_py100 is not None and abs(float(exit_row_py100["M"])) > 1e-11:
+                    y = float(exit_row_py100["y"])  # 边缘光线末面出射高度 (mm)
+                    z = float(exit_row_py100["z"])  # 边缘光线末面全局轴向坐标 (mm)
+                    M = float(exit_row_py100["M"])  # 出射方向 y 余弦
+                    N = float(exit_row_py100["N"])  # 出射方向 z 余弦
+                    return (z - y * (N / M)) - z_last_vertex
+                if ring_crossings and len(ring_crossings) >= 2:
+                    return [v for _, v in sorted(ring_crossings.items())][-1]
+                return None
         """),
     },
     "bessel_geo_span_mm": {
-        "formula": "L(λ) = |z_cross(py=1.0, λ) - z_cross(py=0.001, λ)|（近轴直测全跨度，若 py=0.001 丢失则回退 2|z(1.0)-z(0.5)|）",
-        "data_source": "LensBench 各波长 `ray(py=0.001, wave=λ)` 与 `ray(py=1.0, wave=λ)`",
+        "formula": "L(λ) = |z(1.0) - z(0.001)|（近轴直测；若 py=0.001 丢失则回退 2|z(1.0)-z(0.5)|；若仍不足且 ≥2 环带有效则回退环带包络 |z_max_py - z_min_py|）",
+        "data_source": "LensBench 各波长 `ray(py=0.001/0.5/1.0, wave=λ)` 与环带追迹序列",
         "wavelength_policy": "对全部工作波长分别计算 L(λ)，主值显示主波长。",
         "applicability": "仅适用于含轴锥面且非无焦系统。",
         "symbols": [
-            _sym("z_001", "近轴光线 py=0.001 与光轴交点相对末面顶点的位置 d₀(λ)", "mm"),
-            _sym("z_100", "最外边缘光线 py=1.0 与光轴交点相对末面顶点的位置 z_end(λ)", "mm"),
-            _sym("L(λ)", "完整光瞳从近轴 (0.1%) 到边缘 (100%) 的几何轴向交汇区总跨度", "mm"),
+            _sym("z_001", "近轴光线 py=0.001 与光轴交点相对末面顶点的位置 d₀(λ)（缺失时为 None）", "mm"),
+            _sym("z_100", "最外边缘光线 py=1.0 与光轴交点相对末面顶点的位置 z_end(λ)（缺失时为 None）", "mm"),
+            _sym("z_050", "回退输入：中环光线 py=0.5 相对末面顶点的交点位置（py=0.001 缺失时启用对称回退）", "mm"),
+            _sym("ring_crossings", "回退输入：各有效环带交点字典 {py: z_mm}（前两级缺失且 ≥2 环带有效时启用包络回退）", "mm"),
+            _sym("L(λ)", "完整光瞳几何轴向交汇区总跨度（与程序运行时三层回退结果逐比特一致）", "mm"),
         ],
         "python_code": textwrap.dedent("""\
             def calc_bessel_geo_span_mm(
-                z_001: float,  # 近轴光线 py=0.001 与光轴交点位置 d₀(λ) (mm)
-                z_100: float,  # 边缘光线 py=1.0 与光轴交点位置 z_end(λ) (mm)
-            ) -> float:
-                \"\"\"计算完整光瞳 (py=0.001 → 1.0) 的几何轴向交汇区总跨度 L(λ) (mm)。\"\"\"
-                # 取绝对值以兼容正序（z_100 > z_001）或反序交汇系统
-                return abs(z_100 - z_001)
+                z_001: float | None,                         # 近轴光线 py=0.001 交点位置 d₀(λ) (mm)，缺失可传 None
+                z_100: float | None,                         # 边缘光线 py=1.0 交点位置 z_end(λ) (mm)，缺失可传 None
+                z_050: float | None = None,                  # 回退输入：中环光线 py=0.5 交点位置 (mm)
+                ring_crossings: dict[float, float] | None = None,  # 回退输入：其余有效环带交点字典 {py: z_mm}
+            ) -> float | None:
+                \"\"\"计算几何轴向交汇区总跨度 L(λ) (mm)，与 BesselBeamPack 运行逻辑完全一致。
+
+                三级口径：
+                  1. 首选近轴直测：|z_100 - z_001|；
+                  2. py=0.001 缺失时对称回退：2 * |z_100 - z_050|；
+                  3. 上述缺失但至少有 2 条有效环带时：环带首尾包络 |z_last_ring - z_first_ring|。
+                \"\"\"
+                if z_001 is not None and z_100 is not None:
+                    return abs(z_100 - z_001)
+                if z_050 is not None and z_100 is not None:
+                    return 2.0 * abs(z_100 - z_050)
+                if ring_crossings and len(ring_crossings) >= 2:
+                    ordered = [v for _, v in sorted(ring_crossings.items())]
+                    return abs(ordered[-1] - ordered[0])
+                return None
         """),
     },
     "bessel_geo_overlap_span_mm": {

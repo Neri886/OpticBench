@@ -138,6 +138,7 @@ class AgentLoop:
                 "started_at": now,
                 "updated_at": now,
                 "cancel_event": ev,
+                "active_http_client": None,
             }
         return ev
 
@@ -160,28 +161,45 @@ class AgentLoop:
             r = self._runs.get(run_id)
             if r is None:
                 return {"found": False, "run_id": run_id, "status": "unknown"}
-            out = {k: v for k, v in r.items() if k != "cancel_event"}
+            out = {k: v for k, v in r.items() if k not in ("cancel_event", "active_http_client")}
             out["found"] = True
             out["elapsed_s"] = round(max(0.0, time.time() - float(r.get("started_at", time.time()))), 1)
             return out
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
+        active_client = None
+        already_finished = False
         with self._runs_lock:
             r = self._runs.get(run_id)
             if r is None:
                 return {"ok": False, "found": False, "run_id": run_id}
-            ev = r.get("cancel_event")
-            if isinstance(ev, threading.Event):
-                ev.set()
-            if r.get("status") == "running":
+            # Completed/already-cancelled runs MUST be a strict no-op (never affect other jobs!)
+            if r.get("status") != "running":
+                already_finished = True
+            else:
+                ev = r.get("cancel_event")
+                if isinstance(ev, threading.Event):
+                    ev.set()
+                active_client = r.get("active_http_client")
                 r["phase"] = "cancelling"
                 r["current_label"] = "正在停止本轮任务..."
                 r["updated_at"] = time.time()
-        # Immediately abort any wedged lb.exe subprocess so wait breaks right away
+
+        if already_finished:
+            return {"ok": True, "already_finished": True, **self.get_run_status(run_id)}
+
+        # Abort only the HTTP transport owned by this run_id (if currently awaiting LLM response)
+        if active_client is not None:
+            try:
+                active_client.close()
+            except Exception:
+                pass
+
+        # Abort LensBench subprocess ONLY if the active RPC is owned by this exact run_id
         try:
             worker = getattr(getattr(self.kernel.services, "sim_service", None), "worker", None)
             if worker is not None and hasattr(worker, "abort_inflight"):
-                worker.abort_inflight()
+                worker.abort_inflight(owner_id=run_id)
         except Exception:
             pass
         return {"ok": True, **self.get_run_status(run_id)}
@@ -344,17 +362,30 @@ class AgentLoop:
                     "before_model_call",
                     {"session_id": session_id, "step": step + 1, "tool_count": len(tools_schema)},
                 )
-                data = self.adapter.chat_completion(
-                    endpoint=endpoint,
-                    headers=headers,
-                    model=(req.model or "").strip(),
-                    messages=messages,
-                    tools=tools_schema,
-                    tool_choice="none" if is_final_step else "auto",
-                    reasoning_effort=req.reasoning_effort,
-                    temperature=0.2,
-                    timeout=95.0,
-                )
+                def _bind_http_client(cli: Any) -> None:
+                    with self._runs_lock:
+                        rr = self._runs.get(run_id)
+                        if rr is not None:
+                            rr["active_http_client"] = cli
+
+                try:
+                    data = self.adapter.chat_completion(
+                        endpoint=endpoint,
+                        headers=headers,
+                        model=(req.model or "").strip(),
+                        messages=messages,
+                        tools=tools_schema,
+                        tool_choice="none" if is_final_step else "auto",
+                        reasoning_effort=req.reasoning_effort,
+                        temperature=0.2,
+                        timeout=95.0,
+                        on_client_ready=_bind_http_client,
+                    )
+                except Exception:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        break
+                    raise
                 self.kernel.emit(
                     "after_model_call",
                     {"session_id": session_id, "step": step + 1},
@@ -420,7 +451,12 @@ class AgentLoop:
                         )
 
                     t0_tool = time.perf_counter()
-                    res = self.kernel.execute_tool(t_name, t_args, ctx)
+                    worker = getattr(getattr(self.kernel.services, "sim_service", None), "worker", None)
+                    if worker is not None and hasattr(worker, "track_owner"):
+                        with worker.track_owner(run_id):
+                            res = self.kernel.execute_tool(t_name, t_args, ctx)
+                    else:
+                        res = self.kernel.execute_tool(t_name, t_args, ctx)
                     elapsed_ms = int((time.perf_counter() - t0_tool) * 1000)
                     summary = _summarize_tool_result(t_name, res)
 
@@ -463,9 +499,9 @@ class AgentLoop:
             if cancelled:
                 done_cnt = len(tool_traces)
                 final_reply = (
-                    f"已按你的要求中止本轮 AI 执行（已完成 {done_cnt} 个工具步骤，已生成的光路与仿真结果均已保留）。"
+                    f"已按你的要求中止本轮 AI 执行（已完成 {done_cnt} 个工具步骤，已生成的光路与仿真结果均已保留；如模型请求已发出，实际计费以上游服务商为准）。"
                     if done_cnt > 0
-                    else "已中止本轮 AI 执行。"
+                    else "已中止本轮 AI 本地等待（如模型请求已发出，实际计费以上游服务商为准）。"
                 )
 
             # Backward-compatible fallback if model emitted legacy JSON block

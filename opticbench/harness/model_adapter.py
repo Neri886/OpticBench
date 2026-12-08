@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -81,6 +81,7 @@ class OpenAICompatibleAdapter:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         timeout: float = 95.0,
+        on_client_ready: Callable[[httpx.Client | None], None] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
@@ -105,9 +106,15 @@ class OpenAICompatibleAdapter:
 
         def _send(body: dict[str, Any]) -> dict[str, Any]:
             with httpx.Client(timeout=timeout) as client:
-                r = client.post(endpoint, headers=headers, json=body)
-                r.raise_for_status()
-                return r.json()
+                if on_client_ready is not None:
+                    on_client_ready(client)
+                try:
+                    r = client.post(endpoint, headers=headers, json=body)
+                    r.raise_for_status()
+                    return r.json()
+                finally:
+                    if on_client_ready is not None:
+                        on_client_ready(None)
 
         try:
             return _send(payload)
