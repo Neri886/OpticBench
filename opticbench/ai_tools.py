@@ -427,6 +427,7 @@ def build_bench_spec_from_args(
         src_data = new_spec.source.model_dump()
         for k in (
             "wavelengths_um",
+            "wavelength_weights",
             "primary_index",
             "aperture_type",
             "aperture_value",
@@ -441,6 +442,11 @@ def build_bench_spec_from_args(
             src_data["fields"] = [
                 FieldPoint(**f).model_dump() if isinstance(f, dict) else {"x": 0.0, "y": float(f), "weight": 1.0}
                 for f in src_patch["fields"]
+            ]
+        if src_data.get("wavelength_weights") is not None and len(src_data["wavelength_weights"]) != len(src_data["wavelengths_um"]):
+            old_w = list(src_data["wavelength_weights"])
+            src_data["wavelength_weights"] = [
+                old_w[i] if i < len(old_w) else 1.0 for i in range(len(src_data["wavelengths_um"]))
             ]
         if src_data["primary_index"] >= len(src_data["wavelengths_um"]):
             src_data["primary_index"] = 0

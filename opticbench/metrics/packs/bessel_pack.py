@@ -54,6 +54,31 @@ def _format_per_wave_list(
     return out
 
 
+def compute_bessel_geo_interval(
+    z_001: float | None,
+    z_100: float | None,
+    z_050: float | None = None,
+    ring_crossings: dict[float, float] | None = None,
+) -> tuple[float | None, float | None, float | None, str]:
+    """Canonical Bessel geometric intersection zone solver shared by runtime & exported rules.
+
+    Returns (z_start_mm, z_end_mm, span_mm, method).
+    Fallback cascade:
+      1. Direct paraxial: z(0.001) -> z(1.0)
+      2. Symmetric fallback (when py=0.001 misses): z_start = z(1.0) - 2*(z(1.0)-z(0.5)), span = 2*|z(1.0)-z(0.5)|
+      3. Ring envelope fallback (when >=2 arbitrary rings succeed): min_py -> max_py
+    """
+    if z_001 is not None and z_100 is not None:
+        return z_001, z_100, abs(z_100 - z_001), "direct_py_0.001"
+    if z_050 is not None and z_100 is not None:
+        z_start = z_100 - 2.0 * (z_100 - z_050)
+        return z_start, z_100, 2.0 * abs(z_100 - z_050), "symmetric_fallback"
+    if ring_crossings and len(ring_crossings) >= 2:
+        ordered = [v for _, v in sorted(ring_crossings.items())]
+        return ordered[0], ordered[-1], abs(ordered[-1] - ordered[0]), "ring_envelope_fallback"
+    return None, None, None, "insufficient_rays"
+
+
 class BesselBeamPack(MetricPlugin):
     pack_id = "bessel_beam"
     pack_name = "贝塞尔 / 无衍射光束专项包"
@@ -246,28 +271,11 @@ class BesselBeamPack(MetricPlugin):
                 sym_len_by_w[w] = None
                 sym_start_by_w[w] = None
 
-            # Primary convention: direct paraxial measurement z(0.001) -> z(1.0)
-            if z001 is not None and z100 is not None:
-                z_start = z001
-                z_end = z100
-                span = abs(z_end - z_start)
-                method_by_w[w] = "direct_py_0.001"
-            elif z050 is not None and z100 is not None:
-                z_start = z100 - 2.0 * (z100 - z050)
-                z_end = z100
-                span = 2.0 * abs(z100 - z050)
-                method_by_w[w] = "symmetric_fallback"
-            elif len(zc) >= 2:
-                ordered = [v for _, v in sorted(zc.items())]
-                z_start = ordered[0]
-                z_end = ordered[-1]
-                span = abs(z_end - z_start)
-                method_by_w[w] = "ring_envelope_fallback"
-            else:
-                z_start = None
-                z_end = None
-                span = None
-                method_by_w[w] = "insufficient_rays"
+            # Primary convention + canonical fallback cascade (shared with exported rules)
+            z_start, z_end, span, method = compute_bessel_geo_interval(
+                z001, z100, z050, ring_crossings=zc
+            )
+            method_by_w[w] = method
 
             start_by_w[w] = z_start
             end_by_w[w] = z_end

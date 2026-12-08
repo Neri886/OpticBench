@@ -15,6 +15,26 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+
+def _normalize_api_base(url: str | None) -> str:
+    """Canonicalize an OpenAI-compatible base URL for strict credential binding."""
+    s = (url or "").strip()
+    if not s:
+        return ""
+    parsed = urlparse(s)
+    if parsed.scheme and parsed.netloc:
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        default_port = 80 if scheme == "http" else (443 if scheme == "https" else None)
+        netloc = f"{host}:{port}" if (port is not None and port != default_port) else host
+        if ":" in host and not host.startswith("["):
+            netloc = f"[{host}]:{port}" if (port is not None and port != default_port) else f"[{host}]"
+        path = (parsed.path or "").rstrip("/")
+        return f"{scheme}://{netloc}{path}"
+    return s.rstrip("/").lower()
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -129,12 +149,29 @@ class AiCredentialStore:
         api_key: str | None,
         model: str | None,
     ) -> tuple[str, str, str]:
-        """Merge request overrides with stored OS-protected credentials cleanly."""
+        """Merge request overrides with stored OS-protected credentials cleanly.
+
+        Security invariant: a stored API key is strictly bound to its stored `api_base`.
+        If the caller specifies a different `api_base` and leaves `api_key` empty,
+        we NEVER forward the old provider's secret to the new endpoint.
+        """
         with self._lock:
             raw = self._read_raw()
-        eff_base = (api_base or "").strip() or str(raw.get("api_base") or "").strip()
+        stored_base = str(raw.get("api_base") or "").strip()
+        req_base = (api_base or "").strip()
+        eff_base = req_base or stored_base
         eff_model = (model or "").strip() or str(raw.get("model") or "").strip()
-        eff_key = (api_key or "").strip() or self.get_plaintext_key()
+
+        req_key = (api_key or "").strip()
+        if req_key:
+            eff_key = req_key
+        elif not req_base:
+            eff_key = self.get_plaintext_key()
+        else:
+            same_base = bool(stored_base) and (
+                _normalize_api_base(req_base) == _normalize_api_base(stored_base)
+            )
+            eff_key = self.get_plaintext_key() if same_base else ""
         return eff_base, eff_key, eff_model
 
     def save_config(
@@ -148,8 +185,10 @@ class AiCredentialStore:
     ) -> dict[str, Any]:
         with self._lock:
             raw = self._read_raw()
+            new_base = (api_base or "").strip()
+            old_base = str(raw.get("api_base") or "").strip()
             new_data: dict[str, Any] = {
-                "api_base": (api_base or "").strip(),
+                "api_base": new_base,
                 "model": (model or "").strip(),
                 "reasoning_effort": (reasoning_effort or "auto").strip(),
             }
@@ -157,7 +196,10 @@ class AiCredentialStore:
                 enc = _dpapi_protect(api_key.strip().encode("utf-8"))
                 new_data["api_key_dpapi_b64"] = base64.b64encode(enc).decode("ascii")
             elif keep_existing_key and raw.get("api_key_dpapi_b64"):
-                new_data["api_key_dpapi_b64"] = raw["api_key_dpapi_b64"]
+                # Only preserve the stored secret when the normalized service base URL is unchanged
+                same_base = _normalize_api_base(new_base) == _normalize_api_base(old_base)
+                if same_base:
+                    new_data["api_key_dpapi_b64"] = raw["api_key_dpapi_b64"]
 
             self.store_path.parent.mkdir(parents=True, exist_ok=True)
             self.store_path.write_text(json.dumps(new_data, ensure_ascii=False, indent=2), encoding="utf-8")

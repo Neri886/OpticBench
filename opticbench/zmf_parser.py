@@ -808,13 +808,17 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
         # Only strip trailing Zemax 24-slot 0.55um padding when FTYP was absent
         while len(wavm) > 1 and abs(wavm[-1][1] - 0.55) < 1e-6:
             wavm.pop()
-    waves = []
-    for _, w, _ in wavm:
+    waves: list[float] = []
+    wave_weights: list[float] = []
+    for _, w, wt in wavm:
         wr = round(w, 6)
+        wtr = round(float(wt), 6) if (wt is not None and float(wt) > 0) else 1.0
         if wr not in waves:
             waves.append(wr)
+            wave_weights.append(wtr)
     if not waves:
         waves = [0.532]
+        wave_weights = [1.0]
     p_idx = min(max(raw["pwav"] - 1, 0), len(waves) - 1)
 
     obj_disz = surfs[0]["disz"]
@@ -828,12 +832,20 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
     else:
         field_type = "angle"
 
+    # Linear field types (object/image heights) use the ZMX file's UNIT; convert to mm.
+    field_unit_scale = unit_scale if field_type != "angle" else 1.0
     fields: list[FieldPoint] = []
     for i in range(min(n_fields, max(len(raw["xfln"]), len(raw["yfln"])))):
         fx = raw["xfln"][i] if i < len(raw["xfln"]) else 0.0
         fy = raw["yfln"][i] if i < len(raw["yfln"]) else 0.0
         fw = raw["fwgn"][i] if i < len(raw["fwgn"]) else 1.0
-        fields.append(FieldPoint(x=fx, y=fy, weight=fw if fw > 0 else 1.0))
+        fields.append(
+            FieldPoint(
+                x=round(fx * field_unit_scale, 6),
+                y=round(fy * field_unit_scale, 6),
+                weight=fw if fw > 0 else 1.0,
+            )
+        )
     if not fields:
         fields = [FieldPoint(x=0.0, y=0.0, weight=1.0)]
 
@@ -856,6 +868,7 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
 
     source = SourceSpec(
         wavelengths_um=waves,
+        wavelength_weights=wave_weights,
         primary_index=p_idx,
         aperture_type=parsed_ap_type,  # type: ignore[arg-type]
         aperture_value=ap_val,

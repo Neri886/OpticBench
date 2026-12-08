@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -62,6 +63,19 @@ class LensBenchMcpWorker:
         self._init_timeout_s = max(2.0, float(init_timeout_s if init_timeout_s is not None else default_init_t))
         self._breaker_until: float = 0.0
         self._breaker_reason: str = ""
+        self._owner_local = threading.local()
+        self._active_owner: str | None = None
+        self._active_owner_lock = threading.Lock()
+
+    @contextmanager
+    def track_owner(self, owner_id: str | None):
+        """Tag LensBench calls issued by this thread so cancellation only aborts matching work."""
+        prev = getattr(self._owner_local, "owner_id", None)
+        self._owner_local.owner_id = owner_id
+        try:
+            yield
+        finally:
+            self._owner_local.owner_id = prev
 
     def warmup_status(self) -> dict[str, Any]:
         warming = self._warming
@@ -222,11 +236,17 @@ class LensBenchMcpWorker:
             self._ensure_alive_locked()
             return {"ok": True, "serverInfo": self.server_info, "started_at": self.started_at}
 
-    def abort_inflight(self) -> None:
-        """Force-terminate any wedged lb.exe tool call without interrupting normal initial cold warmup."""
+    def abort_inflight(self, owner_id: str | None = None) -> bool:
+        """Terminate a wedged lb.exe call ONLY if it belongs to `owner_id` (and not during cold warmup)."""
         if self._warming:
-            return
-        proc = self._proc
+            return False
+        with self._active_owner_lock:
+            cur_owner = self._active_owner
+            if owner_id is not None and cur_owner != owner_id:
+                return False
+            if owner_id is None and cur_owner is not None:
+                return False
+            proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -234,21 +254,30 @@ class LensBenchMcpWorker:
                     proc.wait(timeout=1.5)
                 except Exception:
                     proc.kill()
+                return True
             except Exception:
-                pass
+                return False
+        return False
 
     def close(self) -> None:
         with self._lock:
             self._stop_locked()
 
     def call_tool_raw(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 25.0) -> dict[str, Any]:
+        caller_owner = getattr(self._owner_local, "owner_id", None)
         with self._lock:
             self._ensure_alive_locked()
-            resp = self._rpc_locked(
-                "tools/call",
-                {"name": name, "arguments": arguments or {}},
-                timeout=timeout,
-            )
+            with self._active_owner_lock:
+                self._active_owner = caller_owner
+            try:
+                resp = self._rpc_locked(
+                    "tools/call",
+                    {"name": name, "arguments": arguments or {}},
+                    timeout=timeout,
+                )
+            finally:
+                with self._active_owner_lock:
+                    self._active_owner = None
             if "error" in resp:
                 raise RuntimeError(f"MCP error ({name}): {resp['error']}")
             return resp.get("result", {})

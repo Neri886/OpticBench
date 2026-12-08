@@ -850,6 +850,10 @@ function updateSourceWaves(str) {
   const arr = str.split(/[,;\s]+/).map(Number).filter(v => !Number.isNaN(v) && v > 0);
   if (arr.length > 0) {
     state.spec.source.wavelengths_um = arr;
+    if (Array.isArray(state.spec.source.wavelength_weights)) {
+      const oldW = state.spec.source.wavelength_weights;
+      state.spec.source.wavelength_weights = arr.map((_, i) => (i < oldW.length && oldW[i] > 0 ? oldW[i] : 1.0));
+    }
     state.spec.source.primary_index = Math.min(state.spec.source.primary_index, arr.length - 1);
   }
 }
@@ -1548,21 +1552,41 @@ function renderMetricPacksPanel() {
     const names = specialPacks.map(p => p.name.replace(/专项评价包|专项包/g, "").trim()).slice(0, 3).join(" / ");
     specBadge.textContent = `共 ${specialPacks.length} 个专项包${names ? " · " + names : ""}（点击展开）`;
   }
-  specWrap.innerHTML = specialPacks.map(pack => {
+  specWrap.textContent = "";
+  specialPacks.forEach(pack => {
     const kindBadge = pack.kind === "builtin" ? "内置专项包" : (pack.kind === "imported_pack" ? "已导入专项包" : "我的自定义/AI");
-    return `
-      <div class="border border-slate-800 rounded-lg p-2.5 space-y-2 bg-slate-950/60">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span class="font-semibold text-slate-100">${pack.name}</span>
-            <span class="badge bg-violet-950 text-violet-300 border border-violet-700/50">${kindBadge} v${pack.version}</span>
-          </div>
-          <span class="text-[11px] text-slate-400">${pack.description || ""}</span>
-        </div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">${_renderPackCardsHtml(pack, resById)}</div>
-      </div>
-    `;
-  }).join("");
+    const box = document.createElement("div");
+    box.className = "border border-slate-800 rounded-lg p-2.5 space-y-2 bg-slate-950/60";
+
+    const head = document.createElement("div");
+    head.className = "flex flex-wrap items-center justify-between gap-2";
+
+    const left = document.createElement("div");
+    left.className = "flex items-center gap-2";
+    const nameEl = document.createElement("span");
+    nameEl.className = "font-semibold text-slate-100";
+    nameEl.textContent = String(pack.name || "");
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "badge bg-violet-950 text-violet-300 border border-violet-700/50";
+    badgeEl.textContent = `${kindBadge} v${String(pack.version || "")}`;
+    left.appendChild(nameEl);
+    left.appendChild(badgeEl);
+
+    const descEl = document.createElement("span");
+    descEl.className = "text-[11px] text-slate-400";
+    descEl.textContent = String(pack.description || "");
+
+    head.appendChild(left);
+    head.appendChild(descEl);
+
+    const grid = document.createElement("div");
+    grid.className = "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2";
+    grid.innerHTML = _renderPackCardsHtml(pack, resById);
+
+    box.appendChild(head);
+    box.appendChild(grid);
+    specWrap.appendChild(box);
+  });
 }
 
 async function runBesselWaveLayer() {
@@ -2605,7 +2629,7 @@ async function loadAiConfig() {
   const legacyEffort = localStorage.getItem("ob_ai_reasoning_effort") || "auto";
   if (legacyKey || legacyBase || legacyModel) {
     try {
-      await fetch("/api/ai/config", {
+      const mr = await fetch("/api/ai/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2616,10 +2640,12 @@ async function loadAiConfig() {
           reasoning_effort: legacyEffort,
         }),
       });
+      if (mr.ok) {
+        localStorage.removeItem("ob_ai_key");
+        localStorage.removeItem("ob_ai_base");
+        localStorage.removeItem("ob_ai_model");
+      }
     } catch (e) {}
-    localStorage.removeItem("ob_ai_key");
-    localStorage.removeItem("ob_ai_base");
-    localStorage.removeItem("ob_ai_model");
   }
 
   try {
@@ -2770,10 +2796,10 @@ async function testAiConfig(saveOnSuccess = false) {
         _aiStoredConfig = await sr.json();
         document.getElementById("aiApiKey").value = "";
         document.getElementById("aiApiKey").placeholder = _aiStoredConfig.has_api_key
-          ? `已通过本机加密存储 (${_aiStoredConfig.key_masked})，留空则沿用`
+          ? `已通过本机加密存储 (${_aiStoredConfig.key_masked})，同服务留空可沿用`
           : "API Key (sk-...，本地 Ollama 可留空)";
+        localStorage.removeItem("ob_ai_key");
       }
-      localStorage.removeItem("ob_ai_key");
     }
     return true;
   } catch (e) {

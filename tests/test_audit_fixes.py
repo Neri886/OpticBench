@@ -527,6 +527,216 @@ def test_8_metric_rules_field_types_and_clean_copy() -> None:
     print("[PASS] Feature: Metric rules API/export/LLM tool, clean copy & 4 Zemax field types verified.")
 
 
+def test_9_codex_v3_re_audit_fixes() -> None:
+    import socket
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from opticbench.compiler import compile_bench_to_zmx
+    from opticbench.zmf_parser import parse_zmx_as_system
+    from opticbench.metrics.packs.bessel_pack import compute_bessel_geo_interval
+    from opticbench import server as srv
+
+    # 1. Prescription fidelity: spectral weights round-trip & non-MM linear field unit scaling
+    sp_wt = BenchSpec(
+        title="SpectralWeights-Roundtrip",
+        source=SourceSpec(
+            wavelengths_um=[0.48613, 0.58756, 0.65627],
+            wavelength_weights=[0.25, 1.0, 0.5],
+            primary_index=1,
+            aperture_type="EPD",
+            aperture_value=12.0,
+            object_distance_mm="inf",
+            field_type="angle",
+            fields=[FieldPoint(x=0.0, y=0.0), FieldPoint(x=0.0, y=5.0)],
+        ),
+        elements=[
+            ElementSpec(
+                id="e1",
+                name="Singlet",
+                kind="stock_zmf",
+                spacing_before_mm=10.0,
+                surfaces=[
+                    SurfaceSegment(surf_type="standard", radius_mm=50.0, semi_dia_mm=12.7, thickness_after_mm=4.0, glass_after="N-BK7"),
+                    SurfaceSegment(surf_type="standard", radius_mm=None, semi_dia_mm=12.7),
+                ],
+            )
+        ],
+    )
+    zmx_wt = compile_bench_to_zmx(sp_wt)
+    assert "WAVM 1 0.48613 0.25" in zmx_wt and "WAVM 3 0.65627 0.5" in zmx_wt, zmx_wt
+    parsed_wt = parse_zmx_as_system(zmx_wt, "wt.zmx")
+    assert parsed_wt["spec"]["source"]["wavelength_weights"] == [0.25, 1.0, 0.5]
+
+    # CM-unit ZMX with object height 2 cm -> must import as 20.0 mm (NOT 2.0 mm!)
+    zmx_cm = "\n".join([
+        "VERS 190513 80 12345",
+        "MODE SEQ",
+        "NAME CM_ObjHeight_Test",
+        "UNIT CM W X W CM MR AF",
+        "ENPD 1.0",
+        "FTYP 1 0 2 2 0 0 0",
+        "XFLN 0 0.5",
+        "YFLN 0 2",
+        "FWGN 1 0.8",
+        "PWAV 1",
+        "WAVM 1 0.55 0.25",
+        "WAVM 2 0.65 1.0",
+        "SURF 0",
+        "  TYPE STANDARD",
+        "  DISZ 10",
+        "SURF 1",
+        "  TYPE STANDARD",
+        "  STOP",
+        "  CURV 0.2",
+        "  DISZ 0.4",
+        "  GLAS N-BK7",
+        "  DIAM 1.27",
+        "SURF 2",
+        "  TYPE STANDARD",
+        "  CURV 0",
+        "  DISZ 5",
+        "  DIAM 1.27",
+        "SURF 3",
+        "  TYPE STANDARD",
+        "  DISZ 0",
+    ])
+    parsed_cm = parse_zmx_as_system(zmx_cm, "cm_obj.zmx")
+    cm_src = parsed_cm["spec"]["source"]
+    assert cm_src["field_type"] == "object_height"
+    assert abs(cm_src["object_distance_mm"] - 100.0) < 1e-4
+    assert abs(cm_src["fields"][1]["x"] - 5.0) < 1e-4 and abs(cm_src["fields"][1]["y"] - 20.0) < 1e-4
+    assert cm_src["wavelength_weights"] == [0.25, 1.0]
+
+    # Angle fields in CM-unit file must stay in degrees (NOT scaled by 10!)
+    zmx_cm_ang = zmx_cm.replace("FTYP 1 0 2 2 0 0 0", "FTYP 0 0 2 2 0 0 0").replace("DISZ 10", "DISZ INFINITY")
+    parsed_cm_ang = parse_zmx_as_system(zmx_cm_ang, "cm_ang.zmx")
+    assert parsed_cm_ang["spec"]["source"]["field_type"] == "angle"
+    assert abs(parsed_cm_ang["spec"]["source"]["fields"][1]["y"] - 2.0) < 1e-4
+
+    # 2. Credential binding: changing api_base MUST NOT leak or carry over old provider key
+    tmp_store = AiCredentialStore(Path(tempfile.mkdtemp(prefix="ob_cred_bind_")) / "creds.dpapi.json")
+    tmp_store.save_config(api_base="https://api.deepseek.com/v1", model="deepseek-chat", api_key="sk-ds-only-999999")
+    # Different provider with empty key -> eff_key MUST be empty!
+    b_diff, k_diff, _ = tmp_store.resolve_runtime_credentials("https://api.openai.com/v1", "", "gpt-4o")
+    assert b_diff == "https://api.openai.com/v1" and k_diff == "", f"Key leaked across providers: {k_diff!r}"
+    # Same provider (ignoring trailing slash & host case) -> key reused safely
+    _, k_same, _ = tmp_store.resolve_runtime_credentials("HTTPS://API.DEEPSEEK.COM/v1/", "", "deepseek-chat")
+    assert k_same == "sk-ds-only-999999"
+    # save_config with new api_base + keep_existing_key=True MUST drop old key
+    pub_new = tmp_store.save_config(
+        api_base="https://api.openai.com/v1",
+        model="gpt-4o",
+        api_key=None,
+        keep_existing_key=True,
+    )
+    assert pub_new["has_api_key"] is False and tmp_store.get_plaintext_key() == ""
+
+    # 3. AI cancel isolation: completed run cancel & unrelated run cancel NEVER kill another job's worker
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    loop = srv.harness.loop
+    orig_proc = srv.worker._proc
+    orig_owner = srv.worker._active_owner
+    orig_warming = srv.worker._warming
+    fake_sweep_proc = _FakeProc()
+    try:
+        srv.worker._proc = fake_sweep_proc  # type: ignore[assignment]
+        srv.worker._warming = False
+        srv.worker._active_owner = "independent-sweep-job"
+
+        # Case A: completed AI run cancelled -> strict no-op, sweep worker untouched
+        loop._register_run("airun-done-1")
+        loop._update_run("airun-done-1", status="done", phase="done")
+        c_done = loop.cancel_run("airun-done-1")
+        assert c_done["ok"] is True and c_done.get("already_finished") is True
+        assert fake_sweep_proc.terminated is False, "Completed run cancel must NOT kill active sweep worker!"
+
+        # Case B: running AI run NOT owning worker -> sweep worker untouched
+        loop._register_run("airun-running-other")
+        c_other = loop.cancel_run("airun-running-other")
+        assert c_other["ok"] is True
+        assert fake_sweep_proc.terminated is False, "Unrelated AI cancel must NOT kill sweep worker!"
+
+        # Case C: running AI run THAT OWNS worker -> terminates its own wedged proc cleanly
+        srv.worker._active_owner = "airun-owner-1"
+        loop._register_run("airun-owner-1")
+        c_own = loop.cancel_run("airun-owner-1")
+        assert c_own["ok"] is True
+        assert fake_sweep_proc.terminated is True, "Owner cancel should abort its own inflight worker!"
+    finally:
+        srv.worker._proc = orig_proc
+        srv.worker._active_owner = orig_owner
+        srv.worker._warming = orig_warming
+
+    # 4. Local security boundary: exact-port Origin check, no wildcard loopback CORS, POST-only Zemax refresh & DNS pinning
+    client = TestClient(srv.app)
+    r_xport = client.get(
+        "/api/health",
+        headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:9999"},
+    )
+    assert r_xport.status_code == 403, f"Cross-port loopback Origin must be blocked, got {r_xport.status_code}"
+    r_same = client.get(
+        "/api/health",
+        headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_same.status_code == 200
+    assert "access-control-allow-origin" not in {k.lower() for k in r_same.headers.keys()}
+    assert r_same.headers.get("x-frame-options") == "DENY"
+
+    # Zemax refresh requires POST + token (GET is strictly read-only)
+    r_ref_no_tok = client.post("/api/settings/zemax/refresh")
+    assert r_ref_no_tok.status_code == 403
+    r_ref_ok = client.post("/api/settings/zemax/refresh", headers={"X-OpticBench-Token": srv.SESSION_TOKEN})
+    assert r_ref_ok.status_code == 200 and r_ref_ok.json()["ok"] is True
+
+    # DNS pinning: outbound stream connects to verified IP with preserved Host & TLS SNI
+    captured_reqs: list[httpx.Request] = []
+
+    def _dns_pin_handler(request: httpx.Request) -> httpx.Response:
+        captured_reqs.append(request)
+        return httpx.Response(200, content=b"NAME PinnedOK\n", headers={"Content-Type": "text/plain"})
+
+    fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    with patch("opticbench.web_catalog.socket.getaddrinfo", return_value=fake_addrinfo):
+        with httpx.Client(transport=httpx.MockTransport(_dns_pin_handler), follow_redirects=False) as pin_cli:
+            final_u, _, _, body = _safe_stream_get("https://optics.example/lens.zmx", max_bytes=4096, client=pin_cli)
+    assert final_u == "https://optics.example/lens.zmx" and body == b"NAME PinnedOK\n"
+    assert len(captured_reqs) == 1
+    assert captured_reqs[0].url.host == "93.184.216.34", f"Expected pinned IP connection, got {captured_reqs[0].url}"
+    assert captured_reqs[0].headers.get("host") == "optics.example"
+    assert captured_reqs[0].extensions.get("sni_hostname") == "optics.example"
+
+    # 5. Exported Python metric rules execute cleanly and match runtime calculations numerically (including fallbacks!)
+    exp_py = client.get("/api/metrics/rules/export").text
+    ns: dict = {}
+    exec(compile(exp_py, "exported_rules.py", "exec"), ns)
+    for z001, z100, z050, rings in (
+        (10.0, 30.0, 20.0, {0.001: 10.0, 0.5: 20.0, 1.0: 30.0}),
+        (None, 30.0, 20.0, {0.5: 20.0, 1.0: 30.0}),
+        (None, None, None, {0.2: 12.0, 0.8: 27.5}),
+        (None, None, None, {0.5: 20.0}),
+    ):
+        _, _, rt_span, _ = compute_bessel_geo_interval(z001, z100, z050, ring_crossings=rings)
+        exp_span = ns["calc_bessel_geo_span_mm"](z001, z100, z050, ring_crossings=rings)
+        assert rt_span == exp_span, f"Mismatch for {(z001, z100, z050, rings)}: runtime={rt_span} vs exported={exp_span}"
+
+    print("[PASS] Codex v3 Re-Audit: All 5 findings (fidelity, key binding, cancel isolation, security/DNS pin, rule parity) verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -535,6 +745,7 @@ def main() -> None:
     test_6_zemax_integration_toggle()
     test_7_lensbench_breaker_and_ai_cancel()
     test_8_metric_rules_field_types_and_clean_copy()
+    test_9_codex_v3_re_audit_fixes()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 
