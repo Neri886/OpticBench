@@ -515,7 +515,12 @@ async function pollHealth() {
     if (d.engine_ready) {
       dot.className = "w-2 h-2 rounded-full bg-emerald-400";
       txt.textContent = `LensBench ${d.server_info?.version || ""} 就绪`;
-      txt.title = "";
+      txt.title = "LensBench 常驻引擎已就绪（后续分析毫秒级响应）";
+    } else if (d.engine_warming) {
+      dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
+      const secs = Math.round(Number(d.engine_warmup_elapsed_s || 0));
+      txt.textContent = secs > 0 ? `LensBench 冷启动预热中 (${secs}s)` : "LensBench 冷启动预热中...";
+      txt.title = "LensBench 0.4+ 首次冷启动约需 30~45 秒，就绪后常驻内存不再等待";
     } else if (d.lensbench_breaker_open) {
       dot.className = "w-2 h-2 rounded-full bg-rose-500";
       txt.textContent = "LensBench 离线（已熔断）";

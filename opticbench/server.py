@@ -189,12 +189,16 @@ def _shutdown() -> None:
 def api_health() -> dict[str, Any]:
     z_cfg = app_settings.get_zemax_settings()
     lb_tripped, lb_reason = worker.is_breaker_open()
+    w_stat = worker.warmup_status()
+    engine_ready = worker._proc is not None and worker._proc.poll() is None and not w_stat["warming"]
     return {
         "ok": True,
         "app": "OpticBench",
         "instance_id": APP_INSTANCE_ID,
         "pid": os.getpid(),
-        "engine_ready": worker._proc is not None and worker._proc.poll() is None,
+        "engine_ready": engine_ready,
+        "engine_warming": w_stat["warming"],
+        "engine_warmup_elapsed_s": w_stat["elapsed_s"],
         "lensbench_breaker_open": lb_tripped,
         "lensbench_breaker_reason": lb_reason,
         "zemax_enabled": zemax_service.enabled,
