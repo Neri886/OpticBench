@@ -519,6 +519,15 @@ async function pollHealth() {
       dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       txt.textContent = "LensBench 后台预热中...";
     }
+    if (typeof d.zemax_enabled === "boolean") {
+      applyZemaxFeatureUI({
+        enabled: d.zemax_enabled,
+        installed: !!d.zemax_installed,
+        detected_path: d.zemax_detected_path || null,
+        env_override: d.zemax_env_override ?? null,
+        source: d.zemax_source || "auto",
+      });
+    }
     const zDot = document.getElementById("zemaxTabDot");
     if (zDot) {
       zDot.className = d.zemax_connected
@@ -2666,7 +2675,7 @@ async function applyAiUiSync(uiSync, replyDiv) {
   // Quick navigation pills when AI updated Zemax / specialized pack
   const navBar = document.createElement("div");
   navBar.className = "flex flex-wrap gap-1.5 pt-1";
-  if (syncedZemax) {
+  if (syncedZemax && zemaxState.enabled) {
     const btnZ = document.createElement("button");
     btnZ.className = "btn bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] py-1 px-2";
     btnZ.textContent = "↗ 切到 Zemax 深度仿真面板查看结果";
@@ -2985,6 +2994,11 @@ function applyAiSweepProposal(sw) {
 // Zemax OpticStudio (ZOS-API) Dual-Tab Deep Simulation Panel
 // ============================================================================
 const zemaxState = {
+  enabled: true,
+  installed: true,
+  detectedPath: null,
+  envOverride: null,
+  source: "auto",
   activeTab: "bench",
   status: { connected: false, mode: "disconnected" },
   coreResult: null,
@@ -2995,9 +3009,99 @@ const zemaxState = {
   popSliceIndex: 0,
 };
 
+function applyZemaxFeatureUI(cfg) {
+  if (!cfg) return;
+  const enabled = !!cfg.enabled;
+  const installed = !!cfg.installed;
+  const envOverride = cfg.env_override ?? null;
+  zemaxState.enabled = enabled;
+  zemaxState.installed = installed;
+  zemaxState.detectedPath = cfg.detected_path || null;
+  zemaxState.envOverride = envOverride;
+  zemaxState.source = cfg.source || "auto";
+
+  const chk = document.getElementById("zemaxEnabledToggle");
+  const wrap = document.getElementById("zemaxSwitchWrap");
+  const lbl = document.getElementById("zemaxSwitchLabel");
+  const tabBtn = document.getElementById("mainTabBtnZemax");
+  if (chk) {
+    chk.checked = enabled;
+    chk.disabled = envOverride !== null;
+  }
+  if (lbl) {
+    lbl.textContent = enabled ? "Zemax 开" : "Zemax 关";
+  }
+  if (wrap) {
+    wrap.className = enabled
+      ? "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-950/60 border border-indigo-600/70 text-xs text-indigo-200 cursor-pointer select-none hover:border-indigo-400 transition"
+      : "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-400 cursor-pointer select-none hover:border-slate-500 transition";
+    const detectDesc = installed
+      ? `本机已检测到 OpticStudio${cfg.detected_path ? ` (${cfg.detected_path})` : ""}`
+      : "未检测到本机 Zemax OpticStudio";
+    const envDesc = envOverride !== null ? " · 已由环境变量 OPTICBENCH_ENABLE_ZEMAX 锁定" : "";
+    wrap.title = `${enabled ? "Zemax 集成已开启" : "Zemax 集成已关闭（已隐藏 Zemax 页签与 AI 工具，扫描仅用 LensBench）"} · ${detectDesc}${envDesc}`;
+  }
+  if (tabBtn) {
+    tabBtn.classList.toggle("hidden", !enabled);
+  }
+  if (!enabled && zemaxState.activeTab === "zemax") {
+    switchMainTab("bench");
+  }
+
+  // Sync Section 4 sweep engine dropdown
+  const engSel = document.getElementById("sweepEngine");
+  const optAuto = document.getElementById("optSweepAuto");
+  const optZ = document.getElementById("optSweepZemax");
+  if (optZ) {
+    optZ.disabled = !enabled;
+    optZ.hidden = !enabled;
+  }
+  if (optAuto) {
+    optAuto.textContent = enabled ? "引擎: 自动 (LB优先→Zemax)" : "引擎: LensBench（Zemax 已关闭）";
+  }
+  if (engSel && !enabled && engSel.value === "zemax") {
+    engSel.value = "lensbench";
+  }
+
+  // Gentle notice inside Zemax tab if user forced it ON without local install
+  const connSub = document.getElementById("zemaxConnSub");
+  if (connSub && enabled && !installed && !zemaxState.status?.connected) {
+    connSub.textContent = "未自动检测到本机 OpticStudio（可检查 ZEMAX_DIR 环境变量，或关闭顶栏「Zemax」开关）";
+  }
+}
+
+async function toggleZemaxIntegration(enabled) {
+  const chk = document.getElementById("zemaxEnabledToggle");
+  if (chk) chk.disabled = true;
+  try {
+    const r = await fetch("/api/settings/zemax", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !!enabled }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    applyZemaxFeatureUI(d);
+    if (d.zemax_status) updateZemaxStatusUI(d.zemax_status);
+    // Refresh Harness extensions list if modal is open
+    const extModal = document.getElementById("harnessExtModal");
+    if (extModal && !extModal.classList.contains("hidden")) {
+      loadHarnessPlugins();
+    }
+  } catch (e) {
+    if (chk) chk.checked = zemaxState.enabled;
+    alert("切换 Zemax 开关失败：" + e.message);
+  } finally {
+    if (chk) chk.disabled = zemaxState.envOverride !== null;
+  }
+}
+
 const ZEMAX_SPOT_SYMBOLS = ["cross-thin-open", "square-open", "triangle-up-open", "diamond-open", "x-thin-open", "circle-open"];
 
 function switchMainTab(tab) {
+  if (tab === "zemax" && !zemaxState.enabled) {
+    tab = "bench";
+  }
   zemaxState.activeTab = tab;
   const isZ = tab === "zemax";
   document.getElementById("viewBench").classList.toggle("hidden", isZ);
@@ -4006,6 +4110,9 @@ async function toggleHarnessPlugin(pluginId, enabled) {
     body: JSON.stringify({ enabled }),
   });
   await loadHarnessPlugins();
+  if (pluginId === "zemax-zosapi-plugin") {
+    await pollHealth();
+  }
 }
 
 async function reloadHarnessPlugins() {

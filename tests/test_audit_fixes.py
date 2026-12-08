@@ -233,12 +233,108 @@ def test_5_ssrf_redirect_stream_and_zip_bomb() -> None:
     print("[PASS] Audit #5: Hop-by-hop SSRF redirect block, streaming byte cap & ZIP bomb guard verified.")
 
 
+def test_6_zemax_integration_toggle() -> None:
+    import os
+    from fastapi.testclient import TestClient
+    from opticbench.settings import AppSettingsStore
+    from opticbench import server as srv
+
+    # 1. Unit test AppSettingsStore auto-detect, persistence & env override
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "app_settings.json"
+        store_no_z = AppSettingsStore(
+            cfg_path,
+            detector=lambda: {"installed": False, "detected_path": None, "reason": "not installed"},
+        )
+        st0 = store_no_z.get_zemax_settings()
+        assert st0["enabled"] is False and st0["source"] == "auto" and st0["installed"] is False
+
+        # Manual override to True persists across reload
+        st1 = store_no_z.set_zemax_enabled(True)
+        assert st1["enabled"] is True and st1["source"] == "user"
+        store_reload = AppSettingsStore(
+            cfg_path,
+            detector=lambda: {"installed": False, "detected_path": None, "reason": "not installed"},
+        )
+        assert store_reload.get_zemax_settings()["enabled"] is True
+
+        # Env override wins over both auto and user setting
+        old_env = os.environ.get("OPTICBENCH_ENABLE_ZEMAX")
+        try:
+            os.environ["OPTICBENCH_ENABLE_ZEMAX"] = "0"
+            st_env = store_reload.get_zemax_settings()
+            assert st_env["enabled"] is False and st_env["source"] == "env"
+        finally:
+            if old_env is None:
+                os.environ.pop("OPTICBENCH_ENABLE_ZEMAX", None)
+            else:
+                os.environ["OPTICBENCH_ENABLE_ZEMAX"] = old_env
+
+        # Resetting to None falls back to auto-detect (False here)
+        st_auto = store_reload.set_zemax_enabled(None)
+        assert st_auto["enabled"] is False and st_auto["source"] == "auto"
+
+    # 2. End-to-end FastAPI + ZemaxService + HarnessKernel + Sweep guard test
+    client = TestClient(srv.app)
+    tok = srv.SESSION_TOKEN
+    headers = {"X-OpticBench-Token": tok}
+    orig_user_override = srv.app_settings.get_zemax_settings().get("user_override")
+    try:
+        # Turn Zemax OFF via API
+        r_off = client.post("/api/settings/zemax", json={"enabled": False}, headers=headers)
+        assert r_off.status_code == 200, r_off.text
+        d_off = r_off.json()
+        assert d_off["enabled"] is False
+        assert d_off["zemax_status"]["mode"] == "disabled"
+
+        # Health endpoint reflects disabled state
+        r_h = client.get("/api/health")
+        assert r_h.status_code == 200 and r_h.json()["zemax_enabled"] is False
+
+        # Zemax API endpoints are cleanly blocked with OB-ZMX-403 (HTTP 400)
+        r_conn = client.post("/api/zemax/connect", json={"mode": "standalone"}, headers=headers)
+        assert r_conn.status_code == 400 and "OB-ZMX-403" in r_conn.text, r_conn.text
+
+        # Harness unmounted zemax-zosapi-plugin -> 3 Zemax tools disappear
+        tools_off = {t["name"] for t in srv.harness.kernel.list_tools_meta()}
+        assert "zemax_core_analysis" not in tools_off
+        assert "zemax_run_pop" not in tools_off
+        assert "zemax_connect_and_sync" not in tools_off
+
+        # Sweep service refuses explicit Zemax engine when switch is OFF
+        assert srv.sim_service._is_zemax_enabled() is False
+        try:
+            srv.sim_service._ensure_zemax_ready_for_sweep()
+            assert False, "Sweep should reject Zemax when switch is OFF!"
+        except RuntimeError as exc:
+            assert "已关闭" in str(exc)
+
+        # Turn Zemax back ON via Harness plugin toggle (bidirectional sync!)
+        r_plug = client.post(
+            "/api/harness/plugins/zemax-zosapi-plugin/toggle",
+            json={"enabled": True},
+            headers=headers,
+        )
+        assert r_plug.status_code == 200, r_plug.text
+        assert r_plug.json()["zemax_enabled"] is True
+        assert srv.zemax_service.enabled is True
+        tools_on = {t["name"] for t in srv.harness.kernel.list_tools_meta()}
+        assert {"zemax_connect_and_sync", "zemax_core_analysis", "zemax_run_pop"} <= tools_on
+    finally:
+        # Restore original user override cleanly
+        cfg_restore = srv.app_settings.set_zemax_enabled(orig_user_override)
+        srv._apply_zemax_settings(cfg_restore)
+
+    print("[PASS] Feature: Zemax integration switch (auto-detect, API guard, Harness sync, sweep guard) verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
     test_3_and_4_security_auth_dpapi_and_xss()
     test_5_ssrf_redirect_stream_and_zip_bomb()
-    print("\nALL 9 CODEX AUDIT REGRESSION CHECKS PASSED!")
+    test_6_zemax_integration_toggle()
+    print("\nALL REGRESSION CHECKS PASSED!")
 
 
 if __name__ == "__main__":

@@ -36,7 +36,15 @@ class ZemaxService:
     - Background stderr drain + queue-based bounded timeouts on handshake, RPC, and disconnect.
     """
 
-    def __init__(self, sim_service: SimulationService, jobs_root: Path) -> None:
+    def __init__(
+        self,
+        sim_service: SimulationService,
+        jobs_root: Path,
+        *,
+        enabled: bool = True,
+        installed: bool = False,
+        detected_path: str | None = None,
+    ) -> None:
         self.sim_service = sim_service
         self.jobs_root = Path(jobs_root) / "zemax"
         self.jobs_root.mkdir(parents=True, exist_ok=True)
@@ -44,8 +52,14 @@ class ZemaxService:
         self._proc: subprocess.Popen[str] | None = None
         self._out_q: queue.Queue[str | None] | None = None
         self._stderr_ring: collections.deque[str] = collections.deque(maxlen=60)
+        self._enabled: bool = bool(enabled)
+        self._installed: bool = bool(installed)
+        self._detected_path: str | None = detected_path
         self._connected: bool = False
-        self._last_info: dict[str, Any] = {"connected": False, "mode": "disconnected"}
+        self._last_info: dict[str, Any] = {
+            "connected": False,
+            "mode": "disconnected" if self._enabled else "disabled",
+        }
         self._last_synced_zmx: Path | None = None
         self._last_synced_spec: BenchSpec | None = None
         self._active_spec_sha: str | None = None
@@ -53,6 +67,51 @@ class ZemaxService:
         self._pop_jobs: dict[str, dict[str, Any]] = {}
         self._pop_lock = threading.Lock()
         atexit.register(self.disconnect)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(
+        self,
+        enabled: bool,
+        *,
+        installed: bool | None = None,
+        detected_path: str | None = None,
+    ) -> dict[str, Any]:
+        if installed is not None:
+            self._installed = bool(installed)
+        if detected_path is not None or installed is False:
+            self._detected_path = detected_path
+        target = bool(enabled)
+        if not target:
+            self._enabled = False
+            self.disconnect()
+            self._last_info = {"connected": False, "mode": "disabled"}
+        else:
+            self._enabled = True
+            if not self._connected:
+                self._last_info = {"connected": False, "mode": "disconnected"}
+        return self.status()
+
+    def _require_enabled(self, action: str = "Zemax 操作") -> None:
+        if not self._enabled:
+            err = record_error(
+                "OB-ZMX-403",
+                f"Zemax 集成开关当前已关闭，无法执行{action}。",
+                hint="若本机已安装 OpticStudio，请在顶部导航栏打开「Zemax」开关后重试；否则可直接使用 LensBench 引擎。",
+            )
+            raise RuntimeError(err["display"])
+
+    def _decorate_status(self, info: dict[str, Any]) -> dict[str, Any]:
+        out = dict(info)
+        out["enabled"] = self._enabled
+        out["installed"] = self._installed
+        out["detected_path"] = self._detected_path
+        if not self._enabled:
+            out["connected"] = False
+            out["mode"] = "disabled"
+        return out
 
     def _is_proc_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -215,32 +274,37 @@ class ZemaxService:
                 return msg.get("result") or {}
 
     def status(self) -> dict[str, Any]:
+        if not self._enabled:
+            self._connected = False
+            self._last_info = {"connected": False, "mode": "disabled"}
+            return self._decorate_status(self._last_info)
         if not self._is_proc_alive():
             self._connected = False
             self._last_info = {"connected": False, "mode": "disconnected"}
-            return dict(self._last_info)
+            return self._decorate_status(self._last_info)
         # Non-blocking cached info if worker is busy running a POP job
         if self._lock.acquire(blocking=False):
             try:
                 info = self._rpc_locked("ping", timeout_s=8.0)
                 self._connected = bool(info.get("connected"))
                 self._last_info = info
-                return dict(info)
+                return self._decorate_status(info)
             except Exception:
-                return dict(self._last_info)
+                return self._decorate_status(self._last_info)
             finally:
                 self._lock.release()
-        busy = dict(self._last_info)
+        busy = self._decorate_status(self._last_info)
         busy["busy"] = True
         return busy
 
     def connect(self, mode: str = "standalone") -> dict[str, Any]:
+        self._require_enabled("连接 OpticStudio")
         with self._lock:
             self._spawn_worker_locked(handshake_timeout_s=25.0)
             info = self._rpc_locked("connect", {"mode": mode}, timeout_s=60.0)
             self._connected = bool(info.get("connected"))
             self._last_info = info
-            return dict(info)
+            return self._decorate_status(info)
 
     def disconnect(self) -> dict[str, Any]:
         # Bounded lock acquire so disconnect() NEVER hangs forever if a worker RPC is wedged!
@@ -255,7 +319,7 @@ class ZemaxService:
             else:
                 # Worker is wedged inside another thread's RPC -> terminate process directly to unblock it
                 self._kill_proc_now()
-            return dict(self._last_info)
+            return self._decorate_status(self._last_info)
         finally:
             if acquired:
                 self._lock.release()
@@ -297,12 +361,14 @@ class ZemaxService:
 
     def sync_bench(self, spec: BenchSpec) -> dict[str, Any]:
         """Export current BenchSpec to a unique .zmx and load into the connected Zemax instance."""
+        self._require_enabled("同步光路到 Zemax")
         with self._lock:
             info, spec_sha = self._sync_bench_locked(spec)
             info["spec_sha256"] = spec_sha
-            return info
+            return self._decorate_status(info)
 
     def load_uploaded_file(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+        self._require_enabled("加载镜头文件到 Zemax")
         safe_name = Path(filename or "uploaded.zmx").name
         suffix = Path(safe_name).suffix.lower()
         if suffix not in (".zmx", ".zos"):
@@ -317,9 +383,10 @@ class ZemaxService:
             self._last_synced_zmx = out_path
             self._last_synced_spec = None
             self._active_spec_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
-            return dict(info)
+            return self._decorate_status(info)
 
     def open_in_gui(self) -> dict[str, Any]:
+        self._require_enabled("在 OpticStudio 中打开光路")
         target = self._last_synced_zmx
         if target is None or not target.exists():
             raise RuntimeError("尚未同步或加载任何 .zmx 文件，请先点击「同步当前光路」或上传 .zmx。")
@@ -328,6 +395,7 @@ class ZemaxService:
         return {"ok": True, "path": str(target)}
 
     def run_core_analysis(self, req: ZemaxCoreRequest) -> dict[str, Any]:
+        self._require_enabled("Zemax 核心像质分析")
         t0 = time.perf_counter()
         # Hold ONE atomic lock across sync + core_analysis so concurrent callers can NEVER cross-contaminate!
         with self._lock:
@@ -459,6 +527,7 @@ class ZemaxService:
 
     # --- Asynchronous POP Job Runner ---
     def start_pop_job(self, req: ZemaxPopRequest) -> dict[str, Any]:
+        self._require_enabled("Zemax POP 物理光学传播")
         if not self._connected:
             raise RuntimeError("请先点击「连接 Zemax 引擎」。")
         job_id = f"zpop-{uuid.uuid4().hex[:10]}"

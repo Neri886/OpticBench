@@ -91,6 +91,8 @@
 
 ## 5. Zemax OpticStudio 深度仿真与 POP Z-Scan
 
+> **无 Zemax 电脑也能正常使用**：OpticBench 启动时会自动检测本机是否安装了 Zemax OpticStudio（检查 `ZEMAX_DIR`、注册表 `ZemaxRoot` 及常见安装目录）。若未检测到，将自动关闭 Zemax 集成并隐藏顶部 Zemax 页签、扫描回退和 AI Zemax 工具，不产生任何报错。你随时可以通过顶部导航栏的 **「Zemax 开/关」** 开关手动切换（状态保存在 `data/app_settings.json`，也可通过环境变量 `OPTICBENCH_ENABLE_ZEMAX=0` 或 `1` 强制锁定）。
+
 点击顶部导航栏切换至 **「Zemax 深度仿真」**（与工作台共享同一套光路）：
 
 1. **按需连接与光路同步**
@@ -166,5 +168,6 @@
 | `OB-SWEEP-500` | 自动化扫描内部未预期异常 | 凭 `#追踪号` 查看 `data/opticbench_errors.jsonl` 堆栈 |
 | `OB-LB-201` / `500` | LensBench 引擎不可用或运行异常 | 检查 `lb.exe` 路径与登录态，或改用 Zemax 深度仿真面板 |
 | `OB-ZMX-201` / `500` | Zemax ZOS-API 连接或计算异常 | 检查 `pythonnet` 安装及 OpticStudio 进程状态，尝试断开重连 |
+| `OB-ZMX-403` | Zemax 集成开关已关闭 | 如本机已安装 OpticStudio，请在顶部导航栏打开「Zemax」开关；否则请使用 LensBench 引擎 |
 | `OB-AI-500` | AI 助手请求或执行异常 | 检查「⚙ API」配置测试结果，或查看 `data/sessions/` 日志 |
 | `OB-WEB-400` | 联网检索或在线模型导入失败 | 确认 URL 为公开可访问的 `.zmx`/`.zmf`/`.zip` 或厂商页；国内建议配置 `TAVILY_API_KEY` |

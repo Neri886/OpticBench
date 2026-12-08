@@ -46,8 +46,10 @@ from .models import (
     ZemaxConnectRequest,
     ZemaxCoreRequest,
     ZemaxPopRequest,
+    ZemaxSettingUpdateRequest,
 )
 from .plotting import compute_layout_data, compute_spot_data
+from .settings import AppSettingsStore
 from .web_catalog import download_and_import_lens, web_search_optics
 from .zemax_service import ZemaxService
 from .zmf_parser import parse_zmx_as_system
@@ -118,11 +120,19 @@ async def _local_security_middleware(request: Request, call_next):
 
 catalog_db = CatalogDB(DATA_DIR / "catalog.sqlite")
 credential_store = AiCredentialStore(DATA_DIR / "ai_credentials.dpapi.json")
+app_settings = AppSettingsStore(DATA_DIR / "app_settings.json")
+_initial_zemax_cfg = app_settings.get_zemax_settings()
 metric_registry = get_default_registry(DATA_DIR)
 worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
 sim_service = SimulationService(worker=worker, jobs_root=JOBS_DIR, registry=metric_registry)
 chromatic_service = ChromaticService(worker=worker, jobs_root=JOBS_DIR)
-zemax_service = ZemaxService(sim_service=sim_service, jobs_root=JOBS_DIR)
+zemax_service = ZemaxService(
+    sim_service=sim_service,
+    jobs_root=JOBS_DIR,
+    enabled=_initial_zemax_cfg["enabled"],
+    installed=_initial_zemax_cfg["installed"],
+    detected_path=_initial_zemax_cfg["detected_path"],
+)
 sim_service.set_zemax_service(zemax_service)
 agent_services = AgentServices(
     catalog=catalog_db,
@@ -133,6 +143,21 @@ agent_services = AgentServices(
     jobs_root=JOBS_DIR,
 )
 harness = OpticBenchHarness(services=agent_services, root_dir=ROOT_DIR, data_dir=DATA_DIR)
+
+
+def _apply_zemax_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    z_status = zemax_service.set_enabled(
+        bool(cfg["enabled"]),
+        installed=bool(cfg["installed"]),
+        detected_path=cfg.get("detected_path"),
+    )
+    harness.sync_zemax_plugin(bool(cfg["enabled"]), persist=False)
+    return {
+        "ok": True,
+        **cfg,
+        "zemax_status": z_status,
+        "tools_total": harness.kernel.status().get("tools_total", 0),
+    }
 
 
 @app.on_event("startup")
@@ -162,16 +187,43 @@ def _shutdown() -> None:
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
+    z_cfg = app_settings.get_zemax_settings()
     return {
         "ok": True,
         "app": "OpticBench",
         "instance_id": APP_INSTANCE_ID,
         "pid": os.getpid(),
         "engine_ready": worker._proc is not None and worker._proc.poll() is None,
-        "zemax_connected": zemax_service._connected,
+        "zemax_enabled": zemax_service.enabled,
+        "zemax_installed": bool(z_cfg.get("installed")),
+        "zemax_detected_path": z_cfg.get("detected_path"),
+        "zemax_source": z_cfg.get("source"),
+        "zemax_env_override": z_cfg.get("env_override"),
+        "zemax_connected": zemax_service.enabled and zemax_service._connected,
         "server_info": worker.server_info,
         "catalog": catalog_db.stats(),
     }
+
+
+@app.get("/api/settings/zemax")
+def api_get_zemax_settings(refresh: bool = False) -> dict[str, Any]:
+    cfg = app_settings.refresh_detection() if refresh else app_settings.get_zemax_settings()
+    if refresh:
+        return _apply_zemax_settings(cfg)
+    return {
+        "ok": True,
+        **cfg,
+        "zemax_status": zemax_service.status(),
+        "tools_total": harness.kernel.status().get("tools_total", 0),
+    }
+
+
+@app.post("/api/settings/zemax")
+def api_update_zemax_settings(req: ZemaxSettingUpdateRequest) -> dict[str, Any]:
+    if req.refresh_detect:
+        app_settings.refresh_detection()
+    cfg = app_settings.set_zemax_enabled(req.enabled)
+    return _apply_zemax_settings(cfg)
 
 
 @app.post("/api/engine/warmup")
@@ -587,6 +639,19 @@ def api_harness_plugins_reload() -> dict[str, Any]:
 @app.post("/api/harness/plugins/{plugin_id}/toggle")
 def api_harness_plugin_toggle(plugin_id: str, req: HarnessToggleRequest) -> dict[str, Any]:
     try:
+        if plugin_id == "zemax-zosapi-plugin":
+            cfg = app_settings.set_zemax_enabled(req.enabled)
+            _apply_zemax_settings(cfg)
+            meta = next(
+                (p for p in harness.kernel.list_plugins() if p["id"] == plugin_id),
+                {"id": plugin_id, "enabled": cfg["enabled"]},
+            )
+            return {
+                "ok": True,
+                "plugin": meta,
+                "tools": harness.kernel.list_tools_meta(),
+                "zemax_enabled": cfg["enabled"],
+            }
         meta = harness.toggle_plugin(plugin_id, req.enabled)
         return {"ok": True, "plugin": meta, "tools": harness.kernel.list_tools_meta()}
     except KeyError as exc:
@@ -850,7 +915,8 @@ def api_zemax_connect(req: ZemaxConnectRequest) -> dict[str, Any]:
     try:
         return zemax_service.connect(mode=req.mode)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        code = 400 if "OB-ZMX-403" in str(exc) else 500
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.post("/api/zemax/disconnect")
@@ -863,7 +929,8 @@ def api_zemax_sync_bench(spec: BenchSpec) -> dict[str, Any]:
     try:
         return zemax_service.sync_bench(spec)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        code = 400 if "OB-ZMX-403" in str(exc) else 500
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.post("/api/zemax/load-file")
@@ -890,7 +957,8 @@ def api_zemax_core_analysis(req: ZemaxCoreRequest) -> dict[str, Any]:
     try:
         return zemax_service.run_core_analysis(req)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        code = 400 if "OB-ZMX-403" in str(exc) else 500
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.post("/api/zemax/pop")
@@ -898,7 +966,8 @@ def api_zemax_start_pop(req: ZemaxPopRequest) -> dict[str, Any]:
     try:
         return zemax_service.start_pop_job(req)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        code = 400 if "OB-ZMX-403" in str(exc) else 500
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.get("/api/zemax/pop/{job_id}")

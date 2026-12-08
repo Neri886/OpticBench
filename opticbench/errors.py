@@ -24,6 +24,7 @@ ERROR_CATALOG: dict[str, str] = {
     "OB-LB-201": "LensBench 引擎未就绪、授权过期或离线",
     "OB-LB-500": "LensBench 仿真执行异常",
     "OB-ZMX-201": "Zemax OpticStudio 连接或初始化失败",
+    "OB-ZMX-403": "Zemax 集成开关已关闭",
     "OB-ZMX-500": "Zemax 核心分析或 POP 计算异常",
     "OB-AI-500": "AI 助手执行异常",
     "OB-WEB-400": "联网光学搜索或模型导入失败",

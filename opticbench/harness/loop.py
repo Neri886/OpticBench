@@ -189,10 +189,21 @@ class AgentLoop:
             system_parts.append(
                 f"## 当前已激活技能：`{sk.name}`\n说明：{sk.description}\n\n{sk.body}"
             )
+        z_enabled = bool(getattr(services.zemax_service, "enabled", True))
+        if z_enabled:
+            z_line = (
+                f"\n当前 Zemax 集成：已开启（连接状态："
+                f"{'已连接' if services.zemax_service.status().get('connected') else '未连接，调用 Zemax 工具可自动连接'}）"
+            )
+        else:
+            z_line = (
+                "\n当前 Zemax 集成：已关闭（用户未开启或本机未安装 OpticStudio）。"
+                "请仅使用 LensBench 引擎与本地/联网光学元件库工具，不要尝试调用任何 Zemax 工具，也不要建议用户切换到 Zemax 面板。"
+            )
         system_parts.append(
             "当前工作台状态摘要："
             + json.dumps(bench_summary, ensure_ascii=False)
-            + f"\n当前 Zemax 连接状态：{'已连接' if services.zemax_service.status().get('connected') else '未连接（调用 Zemax 工具可自动连接）'}"
+            + z_line
             + f"\n已挂载插件数：{self.kernel.status().get('plugins_loaded', 0)}，可用工具数：{self.kernel.status().get('tools_total', 0)}"
         )
 
@@ -480,7 +491,10 @@ class AgentLoop:
                     if chosen
                     else "已为你搭建 2° 参数化轴锥镜光路。"
                 )
-                reply_lines.append("- 下一步建议：直接切换「Zemax 深度仿真」运行 POP 轴向 Z-Scan，查看无衍射贝塞尔焦深与主瓣宽度。")
+                if getattr(ctx.services.zemax_service, "enabled", True):
+                    reply_lines.append("- 下一步建议：直接切换「Zemax 深度仿真」运行 POP 轴向 Z-Scan，查看无衍射贝塞尔焦深与主瓣宽度。")
+                else:
+                    reply_lines.append("- 下一步建议：点击顶部「▶ 运行体检」查看几何光斑与专项指标（如需 POP 物理光学传播，可在顶栏开启 Zemax 开关）。")
             else:
                 reply_lines.append(f"本地元件库现有轴锥镜匹配 {len(items)} 款（含 88 款标准/消色差轴锥镜）：")
                 for it in items[:4]:

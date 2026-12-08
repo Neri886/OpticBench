@@ -36,6 +36,19 @@ class OpticBenchHarness:
 
         mount_builtin_plugins(self.kernel, self.data_dir)
         self.plugin_loader.discover_and_load(self.kernel)
+        zemax_svc = getattr(services, "zemax_service", None)
+        if zemax_svc is not None and not getattr(zemax_svc, "enabled", True):
+            self.sync_zemax_plugin(False, persist=False)
+
+    def sync_zemax_plugin(self, enabled: bool, *, persist: bool = False) -> dict[str, Any] | None:
+        """Mount or unmount the built-in Zemax ZOS-API plugin in lockstep with the global switch."""
+        try:
+            meta = self.kernel.toggle_plugin("zemax-zosapi-plugin", bool(enabled))
+        except KeyError:
+            return None
+        if persist:
+            self.plugin_loader.save_disabled_plugins(self.kernel.get_disabled_plugins())
+        return meta.to_dict()
 
     def reload_plugins(self) -> list[dict[str, Any]]:
         return self.plugin_loader.discover_and_load(self.kernel)
