@@ -164,14 +164,25 @@ function getPlotOptions() {
   };
 }
 
+const FIELD_TYPE_META = {
+  angle: { label: "物方视场角", short: "视场角", unit: "°", zemax: "Angle (deg)" },
+  object_height: { label: "物高", short: "物高", unit: "mm", zemax: "Object Height (mm)" },
+  paraxial_image_height: { label: "近轴像高", short: "近轴像高", unit: "mm", zemax: "Paraxial Image Height (mm)" },
+  real_image_height: { label: "实际像高", short: "实际像高", unit: "mm", zemax: "Real Image Height (mm)" },
+};
+
+function getFieldTypeInfo(ft) {
+  return FIELD_TYPE_META[ft] || FIELD_TYPE_META.angle;
+}
+
 function syncSpotFieldSelector() {
   const fields = state.spec?.source?.fields;
   if (!fields) return;
-  const isAngle = String(state.spec.source.object_distance_mm).toLowerCase() === "inf";
-  const unit = isAngle ? "°" : "mm";
+  const fInfo = getFieldTypeInfo(state.spec?.source?.field_type);
+  const unit = fInfo.unit;
   const html = fields.map((f, i) => {
     const coord = f.x ? `(${f.x}, ${f.y})${unit}` : `${f.y}${unit}`;
-    return `<option value="${i}">视场 ${i + 1}: ${coord}</option>`;
+    return `<option value="${i}">视场 ${i + 1} (${fInfo.short}): ${coord}</option>`;
   }).join("");
   ["optSpotField", "chromField"].forEach(id => {
     const sel = document.getElementById(id);
@@ -180,6 +191,15 @@ function syncSpotFieldSelector() {
     sel.innerHTML = html;
     sel.value = String(Math.min(prev, Math.max(0, fields.length - 1)));
   });
+}
+
+function updateSourceFieldType(newType) {
+  state.spec.source.field_type = newType;
+  if (newType === "object_height" && String(state.spec.source.object_distance_mm).toLowerCase() === "inf") {
+    state.spec.source.object_distance_mm = 100;
+    showWarnings(["已切换为「物高 (mm)」视场：无穷远物距不支持物高视场，已自动将物距设为 100 mm（可自行修改）。"]);
+  }
+  renderBench();
 }
 
 function rerenderLayoutAspect() {
@@ -627,12 +647,18 @@ function renderBench() {
       <div class="grid grid-cols-2 gap-1.5">
         <div>
           <label class="text-[11px] text-slate-400">物距 (mm 或 inf)</label>
-          <input class="inp w-full" value="${src.object_distance_mm}" onchange="state.spec.source.object_distance_mm = this.value.trim().toLowerCase()==='inf' ? 'inf' : Number(this.value)" />
+          <input class="inp w-full" value="${src.object_distance_mm}" onchange="state.spec.source.object_distance_mm = this.value.trim().toLowerCase()==='inf' ? 'inf' : Number(this.value); renderBench()" />
         </div>
         <div>
-          <label class="text-[11px] text-slate-400">视场 Y (逗号分隔)</label>
-          <input class="inp w-full" value="${src.fields.map(f => f.y).join(", ")}" onchange="updateSourceFields(this.value)" />
+          <label class="text-[11px] text-slate-400">视场类型 (Zemax)</label>
+          <select class="inp w-full" onchange="updateSourceFieldType(this.value)" title="Zemax 视场定义方式：物方视场角(°)、物高(mm)、近轴像高(mm)、实际像高(mm)">
+            ${Object.entries(FIELD_TYPE_META).map(([k, info]) => `<option value="${k}" ${(src.field_type || "angle") === k ? "selected" : ""}>${info.short} (${info.unit})</option>`).join("")}
+          </select>
         </div>
+      </div>
+      <div>
+        <label class="text-[11px] text-slate-400">${getFieldTypeInfo(src.field_type).label} Y (${getFieldTypeInfo(src.field_type).unit}，逗号分隔多视场)</label>
+        <input class="inp w-full" value="${src.fields.map(f => f.y).join(", ")}" onchange="updateSourceFields(this.value)" />
       </div>
       <div class="flex items-center gap-3 pt-1 text-[11px] text-slate-300">
         <label class="flex items-center gap-1 cursor-pointer">
@@ -1352,6 +1378,72 @@ async function loadMetricPacks() {
   }
 }
 
+let _activeMetricRule = null;
+
+async function openMetricRuleModal(metricId) {
+  const modal = document.getElementById("metricRuleModal");
+  if (!modal) return;
+  document.getElementById("metricRuleTitle").textContent = `加载指标规则：${metricId} ...`;
+  document.getElementById("metricRuleCode").textContent = "正在读取计算与读取规则...";
+  modal.classList.remove("hidden");
+  try {
+    const r = await fetch(`/api/metrics/rules?metric_id=${encodeURIComponent(metricId)}`);
+    const d = await r.json();
+    if (!r.ok || !d.rule) throw new Error(d.detail || "未找到规则");
+    const rule = d.rule;
+    _activeMetricRule = rule;
+    document.getElementById("metricRuleTitle").textContent = `${rule.name} (${rule.unit || "无量纲"})`;
+    document.getElementById("metricRulePackBadge").textContent = rule.pack_name || rule.pack;
+    document.getElementById("metricRuleFormula").textContent = rule.formula || "—";
+    document.getElementById("metricRuleSource").textContent = rule.data_source || "—";
+    document.getElementById("metricRuleWave").textContent = rule.wavelength_policy || "—";
+    document.getElementById("metricRuleApp").textContent = rule.applicability || "—";
+    document.getElementById("metricRuleIdTag").textContent = `ID: ${rule.metric_id}`;
+    document.getElementById("metricRuleCode").textContent = rule.python_code || "# 无代码";
+  } catch (e) {
+    _activeMetricRule = null;
+    document.getElementById("metricRuleCode").textContent = `读取失败: ${e.message}`;
+  }
+}
+
+function closeMetricRuleModal() {
+  document.getElementById("metricRuleModal")?.classList.add("hidden");
+}
+
+function copyMetricRuleCode(btn) {
+  if (!_activeMetricRule?.python_code) return;
+  copyTextSafe(_activeMetricRule.python_code, btn);
+}
+
+function exportMetricRules(packId, metricId) {
+  const params = new URLSearchParams();
+  if (packId) params.set("pack_id", packId);
+  if (metricId) params.set("metric_id", metricId);
+  const qs = params.toString();
+  window.open(`/api/metrics/rules/export${qs ? "?" + qs : ""}`, "_blank");
+}
+
+function exportCurrentMetricRule() {
+  if (!_activeMetricRule) return;
+  exportMetricRules(null, _activeMetricRule.metric_id);
+}
+
+function askAiToVerifyMetricRule() {
+  if (!_activeMetricRule) return;
+  const r = _activeMetricRule;
+  closeMetricRuleModal();
+  const drawer = document.getElementById("aiDrawer");
+  if (drawer && drawer.classList.contains("hidden")) {
+    toggleAiDrawer();
+  }
+  const inp = document.getElementById("aiInput");
+  if (inp) {
+    inp.value = `请调用工具读取指标「${r.name}」(${r.metric_id}) 的计算与读取规则源码，结合当前光路判断这个指标的定义、单位、分波长口径和底层取数逻辑是否准确，有没有潜在偏差？`;
+    autoResizeAiInput(inp);
+    inp.focus();
+  }
+}
+
 function _renderPackCardsHtml(pack, resById) {
   return (pack.metrics || []).map(m => {
     const r = resById[m.id];
@@ -1361,10 +1453,15 @@ function _renderPackCardsHtml(pack, resById) {
     let waveBreakHtml = "";
     let subHtml = `<span class="text-slate-500">${escapeHtml(m.description || "")}</span>`;
     if (status === "ok" && r.value !== null && r.value !== undefined) {
-      const pWaveTag = (Array.isArray(qual.per_wavelength) && qual.per_wavelength.length >= 2 && m.id !== "bessel_geo_overlap_span_mm" && m.id !== "bessel_geo_chromatic_shift_um" && qual.primary_wave_nm)
-        ? `<span class="ml-1 text-[10px] font-normal text-slate-400">(@${escapeHtml(String(qual.primary_wave_nm))}nm)</span>`
-        : "";
-      valHtml = `<span class="text-sky-200 font-bold text-sm">${fmtNum(r.value, 4)} <span class="text-[11px] font-normal text-slate-400">${escapeHtml(m.unit || "")}</span>${pWaveTag}</span>`;
+      let mainModeTag = "";
+      if (Array.isArray(qual.per_wavelength) && qual.per_wavelength.length >= 2 && m.id !== "bessel_geo_overlap_span_mm" && m.id !== "bessel_geo_chromatic_shift_um" && m.id !== "focal_shift_um") {
+        if (qual.value_mode === "polychromatic") {
+          mainModeTag = `<span class="ml-1 text-[10px] font-normal text-slate-400">(复色)</span>`;
+        } else if (qual.primary_wave_nm) {
+          mainModeTag = `<span class="ml-1 text-[10px] font-normal text-slate-400">(@${escapeHtml(String(qual.primary_wave_nm))}nm)</span>`;
+        }
+      }
+      valHtml = `<span class="text-sky-200 font-bold text-sm">${fmtNum(r.value, 4)} <span class="text-[11px] font-normal text-slate-400">${escapeHtml(m.unit || "")}</span>${mainModeTag}</span>`;
 
       if (m.id === "bessel_geo_overlap_span_mm" && qual.overlap_start_mm !== null && qual.overlap_start_mm !== undefined && qual.overlap_end_mm !== null && qual.overlap_end_mm !== undefined) {
         const ratioTxt = qual.overlap_ratio_pct !== null && qual.overlap_ratio_pct !== undefined ? ` · 重叠率 ${qual.overlap_ratio_pct}%` : "";
@@ -1389,6 +1486,7 @@ function _renderPackCardsHtml(pack, resById) {
       valHtml = `<span class="badge bg-red-950 text-red-300">缺测</span>`;
       subHtml = `<span class="text-red-300/80">${escapeHtml(r.reason || "")}</span>`;
     }
+    const ruleBtn = `<button type="button" onclick="openMetricRuleModal('${escapeHtml(m.id)}')" class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-700 text-slate-300 hover:text-white border border-slate-700 transition" title="查看/导出该指标的计算公式、底层读取路径与 Python 规则代码">规则</button>`;
     const delBtn = pack.kind === "user_custom"
       ? `<button onclick="deleteCustomMetric('${escapeHtml(m.id)}')" class="text-slate-500 hover:text-red-400 ml-1" title="删除自定义指标">✕</button>`
       : "";
@@ -1397,10 +1495,10 @@ function _renderPackCardsHtml(pack, resById) {
         <div class="flex items-start justify-between gap-1">
           <div class="font-medium text-slate-200 leading-tight">
             ${escapeHtml(m.name)}
-            ${m.is_legacy ? '<span class="badge bg-amber-900/70 text-amber-200 ml-1">旧口径对照</span>' : ""}
+            ${m.is_legacy ? '<span class="badge bg-amber-900/70 text-amber-200 ml-1">对照</span>' : ""}
             ${m.layer === "wave" ? '<span class="badge bg-cyan-900/70 text-cyan-200 ml-1">波动层</span>' : ""}
           </div>
-          ${delBtn}
+          <div class="flex items-center gap-0.5 shrink-0">${ruleBtn}${delBtn}</div>
         </div>
         <div>${valHtml}</div>
         ${waveBreakHtml}
@@ -2215,6 +2313,54 @@ function renderSweepResult(res) {
   plotSweepMetric(state.activeSweepMetric);
 }
 
+function _build3dWireframeMeshTraces(xArr, yArr, zGrid, xTitle, yTitle, zTitle) {
+  // Replicate MATLAB mesh(X, Y, Z, 'FaceAlpha', 0): colored wireframe grid lines in 3D space
+  const lx = [], ly = [], lz = [];
+  const ny = yArr.length, nx = xArr.length;
+  // Lines along X for each constant Y row
+  for (let j = 0; j < ny; j++) {
+    const row = zGrid[j] || [];
+    for (let i = 0; i < nx; i++) {
+      lx.push(xArr[i]);
+      ly.push(yArr[j]);
+      lz.push(row[i] ?? null);
+    }
+    lx.push(null); ly.push(null); lz.push(null);
+  }
+  // Lines along Y for each constant X column
+  for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) {
+      const row = zGrid[j] || [];
+      lx.push(xArr[i]);
+      ly.push(yArr[j]);
+      lz.push(row[i] ?? null);
+    }
+    lx.push(null); ly.push(null); lz.push(null);
+  }
+  const finiteZ = lz.filter(v => typeof v === "number" && Number.isFinite(v));
+  const cmin = finiteZ.length ? Math.min(...finiteZ) : 0;
+  const cmax = finiteZ.length ? Math.max(...finiteZ) : 1;
+  return [
+    {
+      type: "scatter3d",
+      mode: "lines",
+      x: lx,
+      y: ly,
+      z: lz,
+      line: {
+        width: 2.6,
+        color: lz.map(v => (typeof v === "number" ? v : cmin)),
+        colorscale: "Viridis",
+        cmin,
+        cmax,
+        colorbar: { title: zTitle, len: 0.78, thickness: 14 },
+      },
+      hovertemplate: `${escapeHtml(xTitle)}: %{x:.4g}<br>${escapeHtml(yTitle)}: %{y:.4g}<br>${escapeHtml(zTitle)}: %{z:.4g}<extra></extra>`,
+      showlegend: false,
+    },
+  ];
+}
+
 function plotSweepMetric(mKey) {
   const res = state.lastSweepJob?.result;
   if (!res) return;
@@ -2224,14 +2370,19 @@ function plotSweepMetric(mKey) {
     if (b) b.className = `btn text-xs py-1 px-2.5 ${k === mKey ? "btn-primary" : "btn-ghost"}`;
   });
   const label = METRIC_META[mKey]?.label || mKey;
-  const xLabel = `${res.axis1.element_id || res.axis1.target}.${res.axis1.param}`;
+  const xBaseLabel = `${res.axis1.element_id || res.axis1.target}.${res.axis1.param}`;
+  const ctrl2d = document.getElementById("sweep2dControls");
+  const plotEl = document.getElementById("sweepPlot");
+  if (ctrl2d) ctrl2d.classList.toggle("hidden", res.mode !== "2d");
+
   const layoutBase = {
     paper_bgcolor: "#020617",
     plot_bgcolor: "#0f172a",
     font: { color: "#e2e8f0", size: 12 },
-    margin: { t: 40, r: 30, b: 50, l: 65 },
+    margin: { t: 42, r: 30, b: 50, l: 65 },
   };
   if (res.mode === "1d") {
+    if (plotEl) plotEl.style.height = "380px";
     Plotly.newPlot("sweepPlot", [{
       x: res.x,
       y: res.metrics[mKey],
@@ -2241,25 +2392,82 @@ function plotSweepMetric(mKey) {
       marker: { size: 6 },
     }], {
       ...layoutBase,
-      title: `${label} 随 ${xLabel} 变化`,
-      xaxis: { title: xLabel, gridcolor: "#1e293b" },
+      title: `${label} 随 ${xBaseLabel} 变化`,
+      xaxis: { title: xBaseLabel, gridcolor: "#1e293b" },
       yaxis: { title: label, gridcolor: "#1e293b" },
     }, PLOTLY_CONFIG);
   } else {
-    const yLabel = `${res.axis2.element_id || res.axis2.target}.${res.axis2.param}`;
-    Plotly.newPlot("sweepPlot", [{
-      x: res.x,
-      y: res.y,
-      z: res.metrics[mKey],
-      type: "heatmap",
-      colorscale: "Viridis",
-      colorbar: { title: label },
-    }], {
-      ...layoutBase,
-      title: `${label} 二维敏感度热图`,
-      xaxis: { title: xLabel },
-      yaxis: { title: yLabel },
-    }, PLOTLY_CONFIG);
+    const yBaseLabel = `${res.axis2.element_id || res.axis2.target}.${res.axis2.param}`;
+    const viewMode = document.getElementById("sweep2dViewMode")?.value || "mesh3d";
+    const useDelta = !!document.getElementById("sweep2dDeltaAxis")?.checked;
+    const hasNomX = typeof res.nominal_x === "number" && Number.isFinite(res.nominal_x);
+    const hasNomY = typeof res.nominal_y === "number" && Number.isFinite(res.nominal_y);
+    const xVals = (useDelta && hasNomX) ? res.x.map(v => Number((v - res.nominal_x).toFixed(5))) : res.x;
+    const yVals = (useDelta && hasNomY) ? res.y.map(v => Number((v - res.nominal_y).toFixed(5))) : res.y;
+    const xTitle = (useDelta && hasNomX) ? `Δ ${xBaseLabel} (名义 ${res.nominal_x})` : xBaseLabel;
+    const yTitle = (useDelta && hasNomY) ? `Δ ${yBaseLabel} (名义 ${res.nominal_y})` : yBaseLabel;
+    const zGrid = res.metrics[mKey];
+
+    if (viewMode === "heatmap") {
+      if (plotEl) plotEl.style.height = "400px";
+      Plotly.newPlot("sweepPlot", [{
+        x: xVals,
+        y: yVals,
+        z: zGrid,
+        type: "heatmap",
+        colorscale: "Viridis",
+        colorbar: { title: label },
+      }], {
+        ...layoutBase,
+        title: `${label} 二维敏感度热图`,
+        xaxis: { title: xTitle },
+        yaxis: { title: yTitle },
+      }, PLOTLY_CONFIG);
+    } else if (viewMode === "surface3d") {
+      if (plotEl) plotEl.style.height = "500px";
+      Plotly.newPlot("sweepPlot", [{
+        type: "surface",
+        x: xVals,
+        y: yVals,
+        z: zGrid,
+        colorscale: "Viridis",
+        colorbar: { title: label, len: 0.78, thickness: 14 },
+        contours: {
+          x: { show: true, color: "rgba(226,232,240,0.45)", width: 1.5 },
+          y: { show: true, color: "rgba(226,232,240,0.45)", width: 1.5 },
+          z: { show: false },
+        },
+        hovertemplate: `${escapeHtml(xTitle)}: %{x:.4g}<br>${escapeHtml(yTitle)}: %{y:.4g}<br>${escapeHtml(label)}: %{z:.4g}<extra></extra>`,
+      }], {
+        ...layoutBase,
+        margin: { t: 44, r: 20, b: 18, l: 20 },
+        title: `${label} 三维曲面变化`,
+        scene: {
+          xaxis: { title: xTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          yaxis: { title: yTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          zaxis: { title: label, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          // Equivalent to MATLAB view(45, 30)
+          camera: { eye: { x: 1.55, y: -1.55, z: 1.05 } },
+          aspectmode: "cube",
+        },
+      }, PLOTLY_CONFIG);
+    } else {
+      // Default: 3D wireframe mesh (MATLAB mesh(X, Y, Z, 'FaceAlpha', 0) + view(45, 30))
+      if (plotEl) plotEl.style.height = "500px";
+      const traces = _build3dWireframeMeshTraces(xVals, yVals, zGrid, xTitle, yTitle, label);
+      Plotly.newPlot("sweepPlot", traces, {
+        ...layoutBase,
+        margin: { t: 44, r: 20, b: 18, l: 20 },
+        title: `${label} 三维网格曲面（Mesh 透明线框）`,
+        scene: {
+          xaxis: { title: xTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          yaxis: { title: yTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          zaxis: { title: label, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          camera: { eye: { x: 1.55, y: -1.55, z: 1.05 } },
+          aspectmode: "cube",
+        },
+      }, PLOTLY_CONFIG);
+    }
   }
 }
 

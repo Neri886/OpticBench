@@ -9,6 +9,7 @@ from .base import (
     MetricSpec,
 )
 from .registry import MetricRegistry, get_default_registry
+from .rules import export_metric_rules_python, get_metric_rule, list_metric_rules
 
 __all__ = [
     "CustomMetricRecipe",
@@ -19,4 +20,7 @@ __all__ = [
     "MetricSpec",
     "MetricRegistry",
     "get_default_registry",
+    "get_metric_rule",
+    "list_metric_rules",
+    "export_metric_rules_python",
 ]

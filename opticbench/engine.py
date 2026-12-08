@@ -505,6 +505,54 @@ def _extract_scalar_from_analysis(
     return None
 
 
+def read_axis_value(spec: BenchSpec, axis: SweepAxis) -> float | None:
+    """Read current nominal scalar value for `axis` from `spec` (for Δ offset display)."""
+    try:
+        if axis.target == "source":
+            if axis.param == "wavelength_um":
+                return float(spec.source.wavelengths_um[spec.source.primary_index])
+            if axis.param == "aperture_value":
+                return float(spec.source.aperture_value)
+            if axis.param == "object_distance_mm" and isinstance(spec.source.object_distance_mm, (int, float)):
+                return float(spec.source.object_distance_mm)
+        elif axis.target == "image_plane" and axis.param == "distance_mm":
+            return float(spec.image_plane.distance_mm)
+        elif axis.target == "chamber":
+            ch = spec.image_plane.chamber
+            m = {
+                "air_gap_before_mm": ch.air_gap_before_mm,
+                "wall.thickness_mm": ch.wall.thickness_mm,
+                "wall.tilt_x_deg": ch.wall.tilt_x_deg,
+                "wall.tilt_y_deg": ch.wall.tilt_y_deg,
+                "custom_medium_nd": ch.custom_medium_nd,
+                "depth_in_medium_mm": ch.depth_in_medium_mm,
+            }
+            if axis.param in m:
+                return float(m[axis.param])
+        elif axis.target == "element":
+            el = next((e for e in spec.elements if e.id == axis.element_id), None)
+            if el is None:
+                return None
+            if axis.param == "spacing_before_mm":
+                return float(el.spacing_before_mm)
+            pose_map = {
+                "pose.dx_mm": el.pose.dx_mm,
+                "pose.dy_mm": el.pose.dy_mm,
+                "pose.tx_deg": el.pose.tx_deg,
+                "pose.ty_deg": el.pose.ty_deg,
+                "pose.tz_deg": el.pose.tz_deg,
+            }
+            if axis.param in pose_map:
+                return float(pose_map[axis.param])
+            if axis.param.startswith("params."):
+                pk = axis.param.split(".", 1)[1]
+                if pk in el.params and isinstance(el.params[pk], (int, float)):
+                    return float(el.params[pk])
+    except Exception:
+        return None
+    return None
+
+
 def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpec:
     """Return a mutated copy of BenchSpec with a single sweep axis set to `value`."""
     s = copy.deepcopy(spec)
@@ -1114,6 +1162,7 @@ class SimulationService:
                     "mode": "1d",
                     "engine_used": active_engine,
                     "axis1": req.axis1.model_dump(),
+                    "nominal_x": read_axis_value(base_spec, req.axis1),
                     "x": vals1,
                     "metrics": series,
                     "ok_points": ok_points,
@@ -1188,6 +1237,8 @@ class SimulationService:
                     "engine_used": active_engine,
                     "axis1": req.axis1.model_dump(),
                     "axis2": req.axis2.model_dump(),
+                    "nominal_x": read_axis_value(base_spec, req.axis1),
+                    "nominal_y": read_axis_value(base_spec, req.axis2),
                     "x": vals1,
                     "y": vals2,
                     "metrics": grids,

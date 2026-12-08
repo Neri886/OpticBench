@@ -18,7 +18,7 @@ class SourceSpec(BaseModel):
     aperture_type: Literal["EPD", "NA", "FNO", "float"] = "EPD"
     aperture_value: float = Field(default=12.7, gt=0)
     object_distance_mm: float | Literal["inf"] = "inf"
-    field_type: Literal["angle", "object_height"] = "angle"
+    field_type: Literal["angle", "object_height", "paraxial_image_height", "real_image_height"] = "angle"
     fields: list[FieldPoint] = Field(default_factory=lambda: [FieldPoint(x=0.0, y=0.0)])
     ray_aim: Literal["off", "real", "robust", "real_stop"] = "off"
     telecentric: bool = False

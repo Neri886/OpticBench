@@ -30,9 +30,10 @@ _CORE_GROUPS: dict[str, dict[str, Any]] = {
     },
     "metric-packs-plugin": {
         "name": "光学指标专项包插件",
-        "description": "查看专项指标包、实时创建并热加载 .obpack.json 专项包、执行指标评估。",
+        "description": "查看专项指标包、读取各指标计算与读取规则（Python 源码）供审计校验、实时创建并热加载 .obpack.json 专项包。",
         "tools": {
             "list_and_evaluate_metrics",
+            "inspect_metric_rules",
             "create_and_load_metric_pack",
         },
     },

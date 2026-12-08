@@ -21,7 +21,12 @@ from .catalog import CatalogDB
 from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService, run_chromatic_analysis
 from .compiler import compile_bench, compile_bench_to_zmx
 from .engine import SimulationService, _extract_scalar_from_analysis
-from .metrics import CustomMetricRecipe, MetricContext, MetricRegistry
+from .metrics import (
+    CustomMetricRecipe,
+    MetricContext,
+    MetricRegistry,
+    list_metric_rules,
+)
 from .metrics.custom_store import CustomMetricStore, validate_recipe_safety
 from .models import (
     BenchSpec,
@@ -74,6 +79,7 @@ TOOL_CATALOG_META: list[dict[str, str]] = [
     {"name": "run_chromatic_analysis", "label": "色差光谱曲线分析", "category": "仿真"},
     {"name": "run_parameter_sweep", "label": "1D/2D 参数敏感度扫描", "category": "仿真"},
     {"name": "list_and_evaluate_metrics", "label": "查询/运行评价指标包", "category": "指标包"},
+    {"name": "inspect_metric_rules", "label": "读取指标计算规则与源码", "category": "指标包"},
     {"name": "create_and_load_metric_pack", "label": "创建并热加载专项指标包", "category": "指标包"},
     {"name": "zemax_connect_and_sync", "label": "连接 Zemax 并同步光路", "category": "Zemax"},
     {"name": "zemax_core_analysis", "label": "Zemax 原生核心复核", "category": "Zemax"},
@@ -263,6 +269,27 @@ def get_openai_tool_schemas() -> list[dict[str, Any]]:
                         "pack_ids": {"type": "array", "items": {"type": "string"}, "description": "要运行的评价包 ID 列表，留空表示全部适用包"},
                         "enable_wave_layer": {"type": "boolean", "default": False, "description": "是否开启贝塞尔多平面波动层计算"},
                         "wave_z_planes": {"type": "integer", "default": 7},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "inspect_metric_rules",
+                "description": "读取指定观测指标（包括通用光学指标、贝塞尔等专项包指标和自定义指标）的精确数学定义、底层数据读取路径、分波长策略、适用边界及等价 Python 实现代码，用于审计或向用户核验该指标计算是否准确。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "metric_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "要查阅的指标 ID 列表（如 ['bessel_geo_span_mm', 'rms_spot_um']）；留空时按 pack_id 返回",
+                        },
+                        "pack_id": {
+                            "type": "string",
+                            "description": "可选按评价包过滤（如 'general' 或 'bessel_beam'）",
+                        },
                     },
                 },
             },
@@ -963,6 +990,22 @@ def execute_optical_tool(name: str, args: dict[str, Any], ctx: AgentRunContext) 
             else:
                 llm_view = {"ok": True, "installed_packs": packs, "evaluation": None}
                 brief = f"{len(packs)} 个包"
+
+        elif name == "inspect_metric_rules":
+            mids = args.get("metric_ids")
+            pid = args.get("pack_id")
+            rules = list_metric_rules(
+                svc.registry,
+                pack_id=str(pid).strip() if pid else None,
+                metric_ids=[str(x) for x in mids] if isinstance(mids, list) and mids else None,
+            )
+            llm_view = {
+                "ok": True,
+                "count": len(rules),
+                "rules": rules[:12],
+                "note": "如规则较多仅返回前 12 条，可传 metric_ids 精准读取单条规则源码。",
+            }
+            brief = f"已读取 {len(rules)} 条指标规则"
 
         elif name == "create_and_load_metric_pack":
             pack_id = str(args["pack_id"]).strip()

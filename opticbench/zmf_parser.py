@@ -823,6 +823,8 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
         field_type = "object_height"
     elif field_code == 2:
         field_type = "paraxial_image_height"
+    elif field_code == 3:
+        field_type = "real_image_height"
     else:
         field_type = "angle"
 
