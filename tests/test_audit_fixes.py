@@ -451,25 +451,37 @@ def test_8_metric_rules_field_types_and_clean_copy() -> None:
 
     client = TestClient(srv.app)
 
-    # 1. Metric rules JSON & Python export endpoints cover general + bessel packs
+    # 1. Metric rules JSON & Python export endpoints cover general + bessel packs with symbol glossary
     r_all = client.get("/api/metrics/rules")
     assert r_all.status_code == 200 and r_all.json()["count"] >= 30, r_all.text
+    for item in r_all.json()["rules"]:
+        syms = item.get("symbols") or []
+        assert len(syms) >= 2, f"Metric {item['metric_id']} missing symbol glossary"
+        for s in syms:
+            assert s.get("symbol") and s.get("meaning") and s.get("unit"), (item["metric_id"], s)
+        assert "#" in item["python_code"] or '"""' in item["python_code"], f"Metric {item['metric_id']} code lacks annotations"
+
     r_one = client.get("/api/metrics/rules", params={"metric_id": "bessel_geo_span_mm"})
     assert r_one.status_code == 200
     rule = r_one.json()["rule"]
     assert "z(py=1.0" in rule["formula"] or "0.001" in rule["formula"]
     assert "def calc_bessel_geo_span_mm" in rule["python_code"]
+    assert any("z_001" in s["symbol"] for s in rule["symbols"])
+
+    r_exp_all = client.get("/api/metrics/rules/export")
+    assert r_exp_all.status_code == 200 and "# 变量与物理量释义:" in r_exp_all.text
+    compile(r_exp_all.text, "opticbench_metric_rules_export.py", "exec")
 
     r_exp = client.get("/api/metrics/rules/export", params={"pack_id": "general"})
     assert r_exp.status_code == 200 and "def calc_effl_mm" in r_exp.text and "def calc_rms_spot_um" in r_exp.text
 
-    # 2. LLM tool `inspect_metric_rules` is mounted and returns readable Python rules
+    # 2. LLM tool `inspect_metric_rules` is mounted and returns readable Python rules + symbol glossary
     tools = {t["name"] for t in srv.harness.kernel.list_tools_meta()}
     assert "inspect_metric_rules" in tools
     ctx = AgentRunContext(spec=BenchSpec(), services=srv.agent_services)
     t_res = execute_optical_tool("inspect_metric_rules", {"metric_ids": ["effl_mm", "bessel_geo_start_mm"]}, ctx)
     assert t_res["ok"] is True and t_res["count"] == 2
-    assert all("python_code" in item for item in t_res["rules"])
+    assert all("python_code" in item and len(item.get("symbols") or []) >= 2 for item in t_res["rules"])
 
     # 3. No personal legacy script filenames (`untitled.m` / `analysis.m`) in user-facing metric metadata
     packs_json = client.get("/api/metrics/packs").text.lower()

@@ -1071,9 +1071,24 @@
             <div id="metricRuleApp" class="text-slate-200 leading-relaxed break-words"></div>
           </div>
         </div>
+        <div id="metricRuleSymbolsWrap" class="hidden space-y-1.5">
+          <div class="text-[11px] font-semibold text-cyan-300">🏷 符号与物理量释义（逐项对应公式与下方代码）</div>
+          <div class="border border-slate-800 rounded-lg overflow-hidden bg-slate-950/70">
+            <table class="w-full text-[11px] border-collapse">
+              <thead>
+                <tr class="bg-slate-900/90 text-slate-400 border-b border-slate-800">
+                  <th class="text-left py-1.5 px-2.5 font-medium w-[28%]">符号 / 变量名</th>
+                  <th class="text-left py-1.5 px-2.5 font-medium">物理含义与来源</th>
+                  <th class="text-left py-1.5 px-2.5 font-medium w-[16%]">单位</th>
+                </tr>
+              </thead>
+              <tbody id="metricRuleSymbolsBody" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
         <div class="space-y-1">
           <div class="flex items-center justify-between">
-            <span class="text-[11px] font-semibold text-slate-300">🐍 等价 Python 计算与读取规则代码</span>
+            <span class="text-[11px] font-semibold text-slate-300">🐍 等价 Python 计算与读取规则代码（含逐行中文标注）</span>
             <span id="metricRuleIdTag" class="font-mono text-[11px] text-slate-400"></span>
           </div>
           <pre id="metricRuleCode" class="p-3 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-sky-200 overflow-x-auto leading-relaxed font-mono"></pre>
