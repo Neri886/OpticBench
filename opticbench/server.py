@@ -57,6 +57,7 @@ from .models import (
 )
 from .plotting import compute_layout_data, compute_spot_data
 from .settings import AppSettingsStore
+from .updater import UpdateManager, schedule_app_restart
 from .web_catalog import download_and_import_lens, web_search_optics
 from .zemax_service import ZemaxService
 from .zmf_parser import parse_zmx_as_system
@@ -168,6 +169,7 @@ agent_services = AgentServices(
     jobs_root=JOBS_DIR,
 )
 harness = OpticBenchHarness(services=agent_services, root_dir=ROOT_DIR, data_dir=DATA_DIR)
+update_manager = UpdateManager(root_dir=ROOT_DIR, app_version="0.2.0")
 
 
 def _apply_zemax_settings(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -262,6 +264,39 @@ def api_update_zemax_settings(req: ZemaxSettingUpdateRequest) -> dict[str, Any]:
         app_settings.refresh_detection()
     cfg = app_settings.set_zemax_enabled(req.enabled)
     return _apply_zemax_settings(cfg)
+
+
+@app.get("/api/system/update/status")
+def api_system_update_status() -> dict[str, Any]:
+    """Read-only local version info and cached update check summary."""
+    return update_manager.get_status()
+
+
+@app.post("/api/system/update/check")
+def api_system_update_check() -> dict[str, Any]:
+    """Fetch origin and check for new commits (requires POST + local session token)."""
+    return update_manager.check_for_updates()
+
+
+@app.post("/api/system/update/apply")
+def api_system_update_apply(install_deps: bool = True) -> dict[str, Any]:
+    """Safely fast-forward pull from origin (requires POST + local session token)."""
+    return update_manager.apply_update(install_deps=install_deps)
+
+
+@app.post("/api/system/restart")
+def api_system_restart() -> dict[str, Any]:
+    """Schedule a clean detached restart so updated Python code takes effect (requires POST + token)."""
+    def _cleanup() -> None:
+        try:
+            zemax_service.disconnect()
+        except Exception:
+            pass
+        try:
+            worker.close()
+        except Exception:
+            pass
+    return schedule_app_restart(ROOT_DIR, cleanup_fn=_cleanup)
 
 
 @app.post("/api/engine/warmup")

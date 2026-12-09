@@ -521,15 +521,18 @@ function closeFullscreenPlot() {
 
 async function init() {
   loadAiConfig();
-  await Promise.all([pollHealth(), loadMetricPacks(), loadChromMetricsCatalog(), loadPresets()]);
+  await Promise.all([pollHealth(), loadMetricPacks(), loadChromMetricsCatalog(), loadPresets(), loadLocalUpdateStatus()]);
   syncChromRangeFromSource();
   setInterval(pollHealth, 5000);
 }
+
+let _lastKnownInstanceId = null;
 
 async function pollHealth() {
   try {
     const r = await fetch("/api/health");
     const d = await r.json();
+    if (d && d.instance_id) _lastKnownInstanceId = d.instance_id;
     const dot = document.getElementById("engineDot");
     const txt = document.getElementById("engineStatusText");
     if (d.engine_ready) {
@@ -4617,6 +4620,331 @@ async function inspectHarnessSession(sid) {
   const r = await fetch(`/api/harness/sessions/${encodeURIComponent(sid)}`);
   const d = await r.json();
   pre.textContent = (d.events || []).map(ev => `[${ev.iso}] ${ev.type}: ${JSON.stringify(ev.data)}`).join("\n");
+}
+
+// =========================================================================
+// Version Check & One-Click Local Self-Updater (agy-capsule style)
+// =========================================================================
+let _updateState = { local: null, last_check: null, last_apply: null };
+
+function _renderUpdateCapsule() {
+  const btn = document.getElementById("btnUpdateCapsule");
+  const dot = document.getElementById("updateCapsuleDot");
+  const lbl = document.getElementById("updateCapsuleLabel");
+  if (!btn || !dot || !lbl) return;
+
+  const local = _updateState.local || {};
+  const chk = _updateState.last_check;
+  const app = _updateState.last_apply;
+
+  if (app && app.updated && app.restart_required) {
+    dot.className = "w-2 h-2 rounded-full bg-sky-400 animate-pulse";
+    lbl.textContent = "待重启生效";
+    btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-950/80 border border-sky-500 text-xs text-sky-200 hover:text-white transition";
+    return;
+  }
+
+  if (chk && chk.has_update && Number(chk.behind_count || 0) > 0) {
+    dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
+    lbl.textContent = `有 ${chk.behind_count} 个更新`;
+    btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/80 border border-emerald-500 text-xs text-emerald-200 hover:text-white transition";
+    return;
+  }
+
+  if (chk && chk.ok === false) {
+    dot.className = "w-2 h-2 rounded-full bg-amber-400";
+    lbl.textContent = "检测异常";
+    btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950 border border-amber-600/70 text-xs text-amber-200 hover:text-white transition";
+    return;
+  }
+
+  const shortSha = local.local_short_sha ? ` ${local.local_short_sha}` : "";
+  dot.className = local.mode === "git" ? "w-2 h-2 rounded-full bg-emerald-500/80" : "w-2 h-2 rounded-full bg-slate-500";
+  lbl.textContent = `更新${shortSha}`;
+  btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950 border border-slate-700 hover:border-sky-500 text-xs text-slate-300 hover:text-white transition";
+}
+
+function _setUpdateBanner(tone, text) {
+  const box = document.getElementById("updateMessageBanner");
+  if (!box) return;
+  if (!text) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  const styles = {
+    info: "bg-sky-950/60 border-sky-700/70 text-sky-200",
+    ok: "bg-emerald-950/60 border-emerald-700/70 text-emerald-200",
+    warn: "bg-amber-950/60 border-amber-700/70 text-amber-200",
+    err: "bg-red-950/60 border-red-700/70 text-red-200",
+  };
+  box.className = `rounded-lg p-2.5 text-xs leading-relaxed border ${styles[tone] || styles.info}`;
+  box.textContent = text;
+  box.classList.remove("hidden");
+}
+
+function _renderUpdateModalBody() {
+  const local = _updateState.local || {};
+  const chk = _updateState.last_check;
+  const app = _updateState.last_apply;
+
+  const modeBadge = document.getElementById("updateModeBadge");
+  const verEl = document.getElementById("updateLocalVersion");
+  const subEl = document.getElementById("updateLocalSubject");
+  const remEl = document.getElementById("updateRemoteStatus");
+  const repoWrap = document.getElementById("updateRepoLinkWrap");
+  const commitsWrap = document.getElementById("updateCommitsWrap");
+  const commitsList = document.getElementById("updateCommitsList");
+  const changedWrap = document.getElementById("updateChangedWrap");
+  const changedPre = document.getElementById("updateChangedFiles");
+  const archiveGuide = document.getElementById("updateArchiveGuide");
+  const btnApply = document.getElementById("btnApplyUpdates");
+  const btnRestart = document.getElementById("btnRestartApp");
+
+  if (modeBadge) {
+    modeBadge.textContent = local.mode === "git"
+      ? `Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`
+      : "压缩包部署模式";
+  }
+  if (verEl) {
+    verEl.textContent = local.mode === "git"
+      ? `v${local.app_version || "0.2.0"} · ${local.local_short_sha || "—"}`
+      : `v${local.app_version || "0.2.0"} (Archive)`;
+  }
+  if (subEl) {
+    subEl.textContent = local.mode === "git"
+      ? `${local.local_date ? local.local_date.slice(0, 16) + " · " : ""}${local.local_subject || ""}`
+      : "无 .git 元数据";
+  }
+  if (repoWrap) {
+    repoWrap.textContent = "";
+    const rUrl = local.remote_url || "https://github.com/Neri886/OpticBench";
+    const a = document.createElement("a");
+    a.href = rUrl;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.className = "text-sky-400 hover:underline break-all";
+    a.textContent = rUrl;
+    repoWrap.appendChild(a);
+  }
+  if (archiveGuide) {
+    archiveGuide.classList.toggle("hidden", local.mode === "git");
+  }
+
+  if (remEl) {
+    if (!chk) {
+      remEl.textContent = "尚未联网检查，点击「检查更新」获取最新状态。";
+    } else if (chk.ok === false) {
+      remEl.textContent = chk.error || "检查更新失败";
+    } else if (chk.has_update) {
+      remEl.textContent = `落后远程 ${chk.behind_count} 个提交（最新：${chk.remote_short_sha || "—"}）`;
+    } else {
+      remEl.textContent = chk.message || "已是最新版本";
+    }
+  }
+
+  // Pending commits list (DOM textContent only — XSS-safe)
+  if (commitsWrap && commitsList) {
+    commitsList.textContent = "";
+    const list = (chk && Array.isArray(chk.pending_commits)) ? chk.pending_commits : [];
+    if (list.length > 0) {
+      list.forEach(c => {
+        const row = document.createElement("div");
+        row.className = "px-2.5 py-1.5 flex items-start gap-2";
+        const sha = document.createElement("span");
+        sha.className = "font-mono text-sky-300 shrink-0";
+        sha.textContent = String(c.sha || "");
+        const dt = document.createElement("span");
+        dt.className = "font-mono text-slate-500 shrink-0";
+        dt.textContent = String(c.date || "");
+        const msg = document.createElement("span");
+        msg.className = "text-slate-200 break-words";
+        msg.textContent = String(c.subject || "");
+        row.appendChild(sha);
+        row.appendChild(dt);
+        row.appendChild(msg);
+        commitsList.appendChild(row);
+      });
+      commitsWrap.classList.remove("hidden");
+    } else {
+      commitsWrap.classList.add("hidden");
+    }
+  }
+
+  // Applied changed files list
+  if (changedWrap && changedPre) {
+    if (app && app.updated && Array.isArray(app.changed_files) && app.changed_files.length > 0) {
+      changedPre.textContent = app.changed_files.join("\n");
+      changedWrap.classList.remove("hidden");
+    } else {
+      changedWrap.classList.add("hidden");
+    }
+  }
+
+  // Action buttons visibility
+  if (btnApply) {
+    const showApply = local.mode === "git" && chk && chk.has_update;
+    btnApply.classList.toggle("hidden", !showApply);
+    btnApply.disabled = !(showApply && chk.can_auto_update);
+    btnApply.title = (chk && chk.block_reason) ? chk.block_reason : "使用 git pull --ff-only 安全更新代码";
+  }
+  if (btnRestart) {
+    const showRestart = !!(app && app.updated);
+    btnRestart.classList.toggle("hidden", !showRestart);
+    btnRestart.textContent = (app && app.restart_required) ? "↻ 立即重启应用生效" : "↻ 刷新页面生效";
+  }
+
+  _renderUpdateCapsule();
+}
+
+async function loadLocalUpdateStatus() {
+  try {
+    const r = await fetch("/api/system/update/status");
+    if (!r.ok) return;
+    const d = await r.json();
+    _updateState.local = d.local || null;
+    if (d.last_check) _updateState.last_check = d.last_check;
+    if (d.last_apply) _updateState.last_apply = d.last_apply;
+    _renderUpdateCapsule();
+  } catch (e) {}
+}
+
+async function openUpdateModal() {
+  const modal = document.getElementById("updateModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  _setUpdateBanner(null, "");
+  await loadLocalUpdateStatus();
+  _renderUpdateModalBody();
+  // Auto-check on open if never checked or cache > 60s old
+  const lastAt = _updateState.last_check?.checked_at || 0;
+  if (!_updateState.last_check || (Date.now() / 1000 - lastAt) > 60) {
+    await checkForUpdatesNow();
+  }
+}
+
+function closeUpdateModal() {
+  document.getElementById("updateModal")?.classList.add("hidden");
+}
+
+async function checkForUpdatesNow() {
+  const btn = document.getElementById("btnCheckUpdates");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "🔍 正在连接 GitHub 检查...";
+  }
+  _setUpdateBanner("info", "正在执行 git fetch origin 检查最新提交，请稍候...");
+  try {
+    const r = await fetch("/api/system/update/check", { method: "POST" });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    if (d.local) _updateState.local = d.local;
+    _updateState.last_check = d;
+    if (d.ok === false) {
+      _setUpdateBanner("err", d.error || "检查更新失败");
+    } else if (d.has_update && d.can_auto_update) {
+      _setUpdateBanner("ok", d.message || "发现可安装更新");
+    } else if (d.has_update) {
+      _setUpdateBanner("warn", d.message || "发现更新但本地有修改冲突");
+    } else {
+      _setUpdateBanner("info", d.message || "已是最新版本");
+    }
+  } catch (e) {
+    _setUpdateBanner("err", `检查更新异常：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🔍 检查更新";
+    }
+    _renderUpdateModalBody();
+  }
+}
+
+async function applyUpdatesNow() {
+  const btnApply = document.getElementById("btnApplyUpdates");
+  const btnCheck = document.getElementById("btnCheckUpdates");
+  const installDeps = !!document.getElementById("updateInstallDepsCb")?.checked;
+  if (btnApply) {
+    btnApply.disabled = true;
+    btnApply.textContent = "⬇ 正在拉取更新...";
+  }
+  if (btnCheck) btnCheck.disabled = true;
+  _setUpdateBanner("info", "正在执行 git pull --ff-only 拉取最新代码（保留本地 data/ 数据）...");
+  try {
+    const r = await fetch(`/api/system/update/apply?install_deps=${installDeps ? "true" : "false"}`, {
+      method: "POST",
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || d.detail || `HTTP ${r.status}`);
+    if (d.local) _updateState.local = d.local;
+    _updateState.last_apply = d;
+    _updateState.last_check = {
+      ok: true,
+      mode: "git",
+      checked_at: Date.now() / 1000,
+      local: d.local,
+      has_update: false,
+      behind_count: 0,
+      ahead_count: 0,
+      can_auto_update: false,
+      pending_commits: [],
+      message: `已是最新版本（${d.new_short_sha || ""}）。`,
+    };
+    const extra = d.deps_note ? ` ${d.deps_note}` : "";
+    _setUpdateBanner("ok", `${d.message || "更新完成"}${extra}`);
+  } catch (e) {
+    _setUpdateBanner("err", `拉取更新失败：${e.message}`);
+  } finally {
+    if (btnCheck) btnCheck.disabled = false;
+    if (btnApply) btnApply.textContent = "⬇ 一键拉取更新";
+    _renderUpdateModalBody();
+  }
+}
+
+async function restartAppAfterUpdate() {
+  const app = _updateState.last_apply;
+  if (app && app.updated && !app.restart_required) {
+    window.location.reload();
+    return;
+  }
+  const btn = document.getElementById("btnRestartApp");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "↻ 正在重启...";
+  }
+  const prevId = _lastKnownInstanceId;
+  _setUpdateBanner("info", "正在通知后端平滑重启，请稍候（桌面端将自动重新打开窗口，浏览器模式将自动刷新）...");
+  try {
+    const r = await fetch("/api/system/restart", { method: "POST" });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || "重启请求被拒绝");
+    _setUpdateBanner("ok", d.message || "正在重启...");
+    // Poll /api/health for new instance_id (works cleanly in browser mode)
+    const startMs = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - startMs > 25000) {
+        clearInterval(timer);
+        _setUpdateBanner("warn", "重启等待超时，请手动刷新页面或重新双击 OpticBench.vbs。");
+        return;
+      }
+      try {
+        const hr = await fetch("/api/health", { cache: "no-store" });
+        if (hr.ok) {
+          const hd = await hr.json();
+          if (hd && hd.ok && hd.instance_id && hd.instance_id !== prevId) {
+            clearInterval(timer);
+            window.location.reload();
+          }
+        }
+      } catch (_) {}
+    }, 1000);
+  } catch (e) {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "↻ 立即重启应用生效";
+    }
+    _setUpdateBanner("err", `重启失败：${e.message}`);
+  }
 }
 
 init();

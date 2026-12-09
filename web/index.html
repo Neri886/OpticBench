@@ -63,6 +63,11 @@
         <input id="zemaxEnabledToggle" type="checkbox" class="accent-indigo-500 cursor-pointer" onchange="toggleZemaxIntegration(this.checked)" checked />
         <span id="zemaxSwitchLabel">Zemax</span>
       </label>
+      <!-- Version & Self-Update Capsule (agy-capsule style) -->
+      <button id="btnUpdateCapsule" type="button" onclick="openUpdateModal()" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950 border border-slate-700 hover:border-sky-500 text-xs text-slate-300 hover:text-white transition" title="检查 GitHub 新版本并一键本地更新">
+        <span id="updateCapsuleDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+        <span id="updateCapsuleLabel">检查更新</span>
+      </button>
     </div>
 
     <div id="benchTopActions" class="flex flex-wrap items-center gap-2">
@@ -1100,6 +1105,67 @@
           <button onclick="exportCurrentMetricRule()" class="btn btn-primary text-xs">⬇ 导出此指标规则 (.py)</button>
         </div>
         <button onclick="askAiToVerifyMetricRule()" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">✦ 让 AI 审阅并核验此规则</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Self-Update Modal -->
+  <div id="updateModal" class="hidden fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+    <div class="card w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-700 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="font-semibold text-sm text-sky-300">🔄 版本检测与一键本地更新</span>
+          <span id="updateModeBadge" class="badge bg-slate-800 text-slate-300 shrink-0">读取中</span>
+        </div>
+        <button type="button" onclick="closeUpdateModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+      <div class="p-4 overflow-y-auto space-y-3 text-xs flex-1">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-sky-300">📌 当前本地版本</div>
+            <div id="updateLocalVersion" class="text-slate-200 font-mono">—</div>
+            <div id="updateLocalSubject" class="text-[11px] text-slate-400 break-words">—</div>
+          </div>
+          <div class="card-sub p-2.5 space-y-1">
+            <div class="text-[11px] font-semibold text-emerald-300">☁ 远程 GitHub 状态</div>
+            <div id="updateRemoteStatus" class="text-slate-200 leading-relaxed break-words">点击下方「检查更新」获取最新提交</div>
+            <div id="updateRepoLinkWrap" class="text-[11px] text-slate-400"></div>
+          </div>
+        </div>
+
+        <div id="updateMessageBanner" class="hidden rounded-lg p-2.5 text-xs leading-relaxed border"></div>
+
+        <div id="updateCommitsWrap" class="hidden space-y-1.5">
+          <div class="text-[11px] font-semibold text-amber-300">📋 待更新内容（最新提交在前）</div>
+          <div id="updateCommitsList" class="border border-slate-800 rounded-lg bg-slate-950/70 divide-y divide-slate-800/70 max-h-52 overflow-y-auto"></div>
+        </div>
+
+        <div id="updateChangedWrap" class="hidden space-y-1.5">
+          <div class="text-[11px] font-semibold text-emerald-300">✅ 本次已更新文件</div>
+          <pre id="updateChangedFiles" class="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300 max-h-40 overflow-y-auto font-mono"></pre>
+        </div>
+
+        <div id="updateArchiveGuide" class="hidden rounded-lg p-3 bg-slate-950 border border-slate-700 space-y-1.5 text-[11px] text-slate-300">
+          <div class="font-semibold text-amber-300">当前为压缩包解压目录（无 .git）</div>
+          <div>如需支持一键在线拉取 GitHub 私有仓库更新，可在目标主机使用 Git 克隆部署一次（随后保留本地 <span class="font-mono text-sky-300">data/catalog.sqlite</span>）：</div>
+          <pre class="p-2 rounded bg-slate-900 text-sky-200 font-mono overflow-x-auto">git clone https://github.com/Neri886/OpticBench.git</pre>
+        </div>
+
+        <div class="text-[11px] text-slate-400 flex items-center gap-1.5">
+          <span>🛡</span>
+          <span>安全保护：更新仅使用 <code class="text-slate-300">git pull --ff-only</code>，绝不覆盖未提交修改，也不会触碰本地 <code class="text-slate-300">data/</code> 下的镜头库、加密 API 密钥和个人设置。</span>
+        </div>
+      </div>
+      <div class="p-3 border-t border-slate-700 bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btnCheckUpdates" type="button" onclick="checkForUpdatesNow()" class="btn btn-ghost text-xs">🔍 检查更新</button>
+          <button id="btnApplyUpdates" type="button" onclick="applyUpdatesNow()" class="btn btn-emerald text-xs hidden" disabled>⬇ 一键拉取更新</button>
+          <button id="btnRestartApp" type="button" onclick="restartAppAfterUpdate()" class="btn btn-primary text-xs hidden">↻ 重启应用生效</button>
+        </div>
+        <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-400 select-none cursor-pointer">
+          <input id="updateInstallDepsCb" type="checkbox" class="accent-sky-500" checked />
+          <span>若依赖变更自动同步 pip</span>
+        </label>
       </div>
     </div>
   </div>
