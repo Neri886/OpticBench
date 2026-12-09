@@ -347,13 +347,9 @@ class UpdateManager:
         rc_r, raw_remote, _ = self._run_git(["remote", "get-url", "origin"], timeout_s=5.0)
         clean_remote = _sanitize_remote_url(raw_remote) if rc_r == 0 and raw_remote else self.repo_web_url
 
-        # Prefer explicit custom feed -> built-in GitHub Releases (read-only) -> git repo
-        eff_mode = "feed" if feed_url else ("release" if release_repo else "git")
-        eff_remote = (
-            _sanitize_remote_url(feed_url)
-            if feed_url
-            else (f"https://github.com/{release_repo}/releases" if release_repo else clean_remote)
-        )
+        # Priority: explicit custom feed -> local git clone (team/private dev) -> built-in GitHub Releases (end-users)
+        eff_mode = "feed" if feed_url else "git"
+        eff_remote = _sanitize_remote_url(feed_url) if feed_url else clean_remote
         base.update(
             {
                 "mode": eff_mode,
@@ -751,7 +747,7 @@ class UpdateManager:
                 return res
 
             release_repo = str(local.get("release_repo") or "").strip()
-            if release_repo:
+            if local["mode"] == "release" and release_repo:
                 res = self._check_github_release_unlocked(release_repo, local, timeout_s=timeout_s)
                 res.pop("_raw_package_url", None)
                 res.pop("_mirror_prefix", None)
@@ -925,7 +921,7 @@ class UpdateManager:
                     return {"ok": False, "error": f"下载或应用静态更新包失败：{exc}"}
 
             release_repo = str(local.get("release_repo") or "").strip()
-            if release_repo:
+            if local["mode"] == "release" and release_repo:
                 chk = self._check_github_release_unlocked(release_repo, local, timeout_s=min(timeout_s, 20.0))
                 if not chk.get("ok"):
                     return {"ok": False, "error": chk.get("error") or "无法获取最新 Release 清单"}
