@@ -85,14 +85,10 @@ python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicor
 python -c "import fastapi, uvicorn, webview, httpx, numpy; print('Dependencies OK')"
 ```
 
-### 第 4 步：配置 LensBench 仿真引擎（如使用 LensBench）
+### 第 4 步：配置 LensBench 仿真引擎（全自动发现，无需手配环境变量）
 
-1. 将完整的 **`bridge/`** 目录整体拷贝到本机（例如 `D:\LensBench\bridge\`）。**注意**：不能只拷贝单个 `lb.exe`，必须保留同目录下的 `engine/`、`python311.dll`、`libssl-3-x64.dll` 等全部依赖文件。
-2. 如果路径不是默认的 `E:\LensBench\bridge\lb.exe`，设置永久环境变量并**重开窗口 / 重启软件**：
-
-```powershell
-setx LENSBENCH_EXE "D:\LensBench\bridge\lb.exe"
-```
+1. 将完整的 **`bridge/`** 目录整体拷贝到本机任意磁盘位置（例如 `D:\LensBench\bridge\`）。**注意**：不能只拷贝单个 `lb.exe`，必须保留同目录下的 `engine/`、`python311.dll`、`libssl-3-x64.dll` 等全部依赖文件。
+2. **启动 OpticBench 后会自动检索本机固定磁盘定位 `lb.exe` 并记住路径**，后续启动 0 毫秒直连；你也可以随时点击顶部状态栏的引擎状态胶囊，手动「🔍 扫描本机查找 lb.exe」或直接填入路径热切换（也继续兼容 `LENSBENCH_EXE` 环境变量覆盖）。
 
 ---
 
@@ -118,14 +114,18 @@ python run_opticbench.py
 
 ---
 
-## 日常更新
+## 日常更新（开源只读、免 Git / 不依赖 GitHub）
 
-- **界面一键更新（推荐）**：通过 `git clone` 部署的目录，可直接点击软件顶部右侧的 **版本状态胶囊按钮** →「检查更新」→「立即更新」，自动执行安全的 `git pull --ff-only`、必要时同步依赖并平滑重启（`data/` 目录的本地配置、API 密钥与镜头库不受影响）。
-- **命令行更新**：
-  ```powershell
-  git pull --ff-only
-  python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
-  ```
+普通使用终端**完全不需要安装 Git，也不需要登录任何源码仓库账号**，点击顶部右侧的 **版本状态胶囊按钮** 支持 3 种只读安全更新方式（全程严格保护本地 `data/` 与 `.venv/`）：
+
+- **方式 1：离线更新包一键升级（推荐，任意环境通用）**：点击「📦 导入更新包 (.zip)」，直接选择新版 `OpticBench-update-v*.zip` 或发行包即可自动校验并原地热更新、平滑重启。
+- **方式 2：只读静态更新源（HTTP/HTTPS `latest.json`）**：在更新弹窗填入任意兼容 `latest.json` 规范的静态发布地址（自建服务器、CDN、OSS 或任意开源托管镜像），自动校验 SHA-256 并下载更新。
+- **方式 3：开发者 Git 同步**：仅当目录本身是 `.git` 克隆时自动启用，支持 `git pull --ff-only` 快进拉取。
+
+> 开发者构建发版包与 `latest.json` 清单：
+> ```powershell
+> python scripts/build_release.py
+> ```
 
 ---
 
@@ -135,7 +135,7 @@ python run_opticbench.py
 | --- | --- | --- |
 | 弹出 Windows Script Host 错误 **`80070002`** 或 **`Python Not Found`** | 找不到 `pythonw.exe`（未安装 Python，或受限主机上的已有 Python 3.10+ / Conda 未加入 PATH） | 1. 新机安装 Python 3.10–3.12 并勾选 Add to PATH；<br>2. 受限服务器若已有 Python（如 3.10.11 / Conda），直接执行 `setx OPTICBENCH_PYTHON "你的路径\pythonw.exe"`，无需升级即可双击启动 |
 | 启动异常：**`No module named 'uvicorn'`**（或 `fastapi` / `webview`） | 1. 尚未安装依赖；<br>2. 本机装了多个 Python，`pip` 装到的环境与 `OpticBench.vbs` 调用的 `pythonw.exe` 不是同一个 | 先运行 `where.exe pythonw` 记下第一行路径，再用该路径同目录的 `python.exe` 安装依赖，例如：<br>`& "C:\...\Python312\python.exe" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt` |
-| 界面提示**连接不上 LensBench** | 未配置 `LENSBENCH_EXE`，或只拷贝了 `lb.exe` 漏掉 `bridge/` 下其他文件 | 确认 `bridge/` 完整目录存在，执行 `setx LENSBENCH_EXE "你的路径\bridge\lb.exe"` 后重启 OpticBench |
+| 界面提示**未找到 lb.exe / 连接不上 LensBench** | 本机未放置完整 `bridge/` 目录，或目录被移动 | 确认完整拷贝了 `bridge/`（含 `engine/` 与运行 DLL），点击顶部状态栏的引擎状态按钮 →「🔍 扫描本机查找 lb.exe」即可自动定位并热重连 |
 | 首次连接 LensBench 等待时间较长（约 30–60 秒） | LensBench 冷启动首次预热 | 正常现象，界面会显示实时预热秒数，完成后后续仿真秒级响应 |
 | 提示**`git` 无法识别为 cmdlet/程序** | 未安装 Git 或安装后未重开终端 | 执行 `winget install -e --id Git.Git` 并关闭重开 PowerShell |
 

@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from .ai_tools import AgentServices
 from .catalog import CATEGORY_LABELS_ZH, CatalogDB, PRIORITY_ZMF_FILES
@@ -57,7 +58,7 @@ from .models import (
 )
 from .plotting import compute_layout_data, compute_spot_data
 from .settings import AppSettingsStore
-from .updater import UpdateManager, schedule_app_restart
+from .updater import MAX_UPDATE_ZIP_BYTES, UpdateManager, schedule_app_restart
 from .web_catalog import download_and_import_lens, web_search_optics
 from .zemax_service import ZemaxService
 from .zmf_parser import parse_zmx_as_system
@@ -146,10 +147,14 @@ async def _local_security_middleware(request: Request, call_next):
 
 catalog_db = CatalogDB(DATA_DIR / "catalog.sqlite")
 credential_store = AiCredentialStore(DATA_DIR / "ai_credentials.dpapi.json")
-app_settings = AppSettingsStore(DATA_DIR / "app_settings.json")
+app_settings = AppSettingsStore(DATA_DIR / "app_settings.json", root_dir=ROOT_DIR)
 _initial_zemax_cfg = app_settings.get_zemax_settings()
+_initial_lb_cfg = app_settings.resolve_initial_lensbench_exe()
 metric_registry = get_default_registry(DATA_DIR)
-worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
+worker = LensBenchMcpWorker(
+    workspace_root=DATA_DIR,
+    lb_exe=Path(_initial_lb_cfg["exe_path"]) if _initial_lb_cfg.get("exe_path") else Path(""),
+)
 sim_service = SimulationService(worker=worker, jobs_root=JOBS_DIR, registry=metric_registry)
 chromatic_service = ChromaticService(worker=worker, jobs_root=JOBS_DIR)
 zemax_service = ZemaxService(
@@ -169,7 +174,24 @@ agent_services = AgentServices(
     jobs_root=JOBS_DIR,
 )
 harness = OpticBenchHarness(services=agent_services, root_dir=ROOT_DIR, data_dir=DATA_DIR)
-update_manager = UpdateManager(root_dir=ROOT_DIR, app_version="0.2.0")
+update_manager = UpdateManager(
+    root_dir=ROOT_DIR,
+    app_version="0.3.0",
+    feed_url_getter=app_settings.get_update_feed_url,
+)
+
+
+class LensBenchSettingUpdateRequest(BaseModel):
+    exe_path: str | None = None
+
+
+class LensBenchScanRequest(BaseModel):
+    deep_scan: bool = True
+    apply_best: bool = True
+
+
+class UpdateConfigRequest(BaseModel):
+    feed_url: str = ""
 
 
 def _apply_zemax_settings(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -201,6 +223,17 @@ def _startup() -> None:
 
 def _safe_warmup() -> None:
     try:
+        # If lb.exe wasn't found during fast startup probe, run a bounded whole-machine scan once
+        lb_cfg = app_settings.get_lensbench_settings()
+        if not lb_cfg.get("exists"):
+            scanned = app_settings.scan_and_resolve_lensbench(
+                deep_scan=True,
+                apply_best=True,
+                timeout_s=12.0,
+                stop_on_first_complete=True,
+            )
+            if scanned.get("exists") and scanned.get("exe_path"):
+                worker.set_executable(scanned["exe_path"])
         worker.warmup()
     except Exception:
         pass
@@ -215,6 +248,7 @@ def _shutdown() -> None:
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
     z_cfg = app_settings.get_zemax_settings()
+    lb_cfg = app_settings.get_lensbench_settings()
     lb_tripped, lb_reason = worker.is_breaker_open()
     w_stat = worker.warmup_status()
     engine_ready = worker._proc is not None and worker._proc.poll() is None and not w_stat["warming"]
@@ -226,6 +260,11 @@ def api_health() -> dict[str, Any]:
         "engine_ready": engine_ready,
         "engine_warming": w_stat["warming"],
         "engine_warmup_elapsed_s": w_stat["elapsed_s"],
+        "lensbench_exe": lb_cfg.get("exe_path") or "",
+        "lensbench_exists": bool(lb_cfg.get("exists")),
+        "lensbench_complete": bool(lb_cfg.get("complete")),
+        "lensbench_source": lb_cfg.get("source") or "default",
+        "lensbench_scanning": bool(lb_cfg.get("scanning")),
         "lensbench_breaker_open": lb_tripped,
         "lensbench_breaker_reason": lb_reason,
         "zemax_enabled": zemax_service.enabled,
@@ -237,6 +276,53 @@ def api_health() -> dict[str, Any]:
         "server_info": worker.server_info,
         "catalog": catalog_db.stats(),
     }
+
+
+@app.get("/api/settings/lensbench")
+def api_get_lensbench_settings() -> dict[str, Any]:
+    """Strictly read-only LensBench executable configuration and status."""
+    cfg = app_settings.get_lensbench_settings()
+    lb_tripped, lb_reason = worker.is_breaker_open()
+    w_stat = worker.warmup_status()
+    return {
+        "ok": True,
+        **cfg,
+        "engine_ready": worker._proc is not None and worker._proc.poll() is None and not w_stat["warming"],
+        "engine_warming": w_stat["warming"],
+        "engine_warmup_elapsed_s": w_stat["elapsed_s"],
+        "breaker_open": lb_tripped,
+        "breaker_reason": lb_reason,
+        "server_info": worker.server_info,
+    }
+
+
+@app.post("/api/settings/lensbench/scan")
+def api_scan_lensbench(req: LensBenchScanRequest | None = None) -> dict[str, Any]:
+    """Scan local fixed drives to auto-discover `lb.exe` and hot-switch connection (requires POST + token)."""
+    deep = True if req is None else bool(req.deep_scan)
+    apply_best = True if req is None else bool(req.apply_best)
+    cfg = app_settings.scan_and_resolve_lensbench(
+        deep_scan=deep,
+        apply_best=apply_best,
+        timeout_s=20.0 if deep else 4.0,
+        stop_on_first_complete=False,
+    )
+    if apply_best and cfg.get("exists") and cfg.get("exe_path"):
+        worker.set_executable(cfg["exe_path"])
+        threading.Thread(target=_safe_warmup, daemon=True).start()
+    return {"ok": True, **cfg}
+
+
+@app.post("/api/settings/lensbench")
+def api_update_lensbench_settings(req: LensBenchSettingUpdateRequest) -> dict[str, Any]:
+    """Manually set or clear `lb.exe` path and hot-switch worker (requires POST + token)."""
+    cfg = app_settings.set_lensbench_exe(req.exe_path)
+    if not cfg.get("exists") and not req.exe_path:
+        cfg = app_settings.resolve_initial_lensbench_exe()
+    worker.set_executable(cfg.get("exe_path") or "")
+    if cfg.get("exists") and cfg.get("exe_path"):
+        threading.Thread(target=_safe_warmup, daemon=True).start()
+    return {"ok": True, **cfg}
 
 
 @app.get("/api/settings/zemax")
@@ -272,16 +358,43 @@ def api_system_update_status() -> dict[str, Any]:
     return update_manager.get_status()
 
 
+@app.post("/api/system/update/config")
+def api_system_update_config(req: UpdateConfigRequest) -> dict[str, Any]:
+    """Save or clear optional static read-only update feed URL (`latest.json`)."""
+    try:
+        saved = app_settings.set_update_feed_url(req.feed_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "feed_url": saved, **update_manager.get_status()}
+
+
 @app.post("/api/system/update/check")
 def api_system_update_check() -> dict[str, Any]:
-    """Fetch origin and check for new commits (requires POST + local session token)."""
+    """Check configured static feed or Git origin for updates (requires POST + local session token)."""
     return update_manager.check_for_updates()
 
 
 @app.post("/api/system/update/apply")
 def api_system_update_apply(install_deps: bool = True) -> dict[str, Any]:
-    """Safely fast-forward pull from origin (requires POST + local session token)."""
+    """Apply update via read-only static feed ZIP or Git fast-forward (requires POST + local session token)."""
     return update_manager.apply_update(install_deps=install_deps)
+
+
+@app.post("/api/system/update/upload")
+async def api_system_update_upload(
+    file: UploadFile = File(...),
+    install_deps: bool = Query(default=True),
+) -> dict[str, Any]:
+    """Apply an offline `.zip` update package directly without Git or network (requires POST + token)."""
+    raw = await _read_upload_bounded(file, MAX_UPDATE_ZIP_BYTES, label="更新压缩包")
+    res = update_manager.apply_zip_package(
+        raw,
+        filename=file.filename or "update.zip",
+        install_deps=install_deps,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "应用离线更新包失败")
+    return res
 
 
 @app.post("/api/system/restart")

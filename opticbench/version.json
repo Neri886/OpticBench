@@ -1,0 +1,6 @@
+{
+  "version": "0.3.0",
+  "channel": "stable",
+  "released_at": "2026-12-09",
+  "notes": "支持全盘自动检索 LensBench (lb.exe) 并记忆；支持不依赖 GitHub 的静态更新源与离线 ZIP 一键升级。"
+}
