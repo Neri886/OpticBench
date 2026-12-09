@@ -535,23 +535,31 @@ async function pollHealth() {
     if (d && d.instance_id) _lastKnownInstanceId = d.instance_id;
     const dot = document.getElementById("engineDot");
     const txt = document.getElementById("engineStatusText");
-    if (d.engine_ready) {
+    if (d.lensbench_scanning) {
+      dot.className = "w-2 h-2 rounded-full bg-sky-400 animate-pulse";
+      txt.textContent = "正在扫描本机 lb.exe...";
+      txt.title = "正在自动检索本地磁盘查找 LensBench (lb.exe)";
+    } else if (d.engine_ready) {
       dot.className = "w-2 h-2 rounded-full bg-emerald-400";
       txt.textContent = `LensBench ${d.server_info?.version || ""} 就绪`;
-      txt.title = "LensBench 常驻引擎已就绪（后续分析毫秒级响应）";
+      txt.title = `LensBench 常驻引擎已就绪（路径：${d.lensbench_exe || "—"}，点击可重新扫描或修改）`;
     } else if (d.engine_warming) {
       dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       const secs = Math.round(Number(d.engine_warmup_elapsed_s || 0));
       txt.textContent = secs > 0 ? `LensBench 冷启动预热中 (${secs}s)` : "LensBench 冷启动预热中...";
-      txt.title = "LensBench 0.4+ 首次冷启动约需 30~45 秒，就绪后常驻内存不再等待";
+      txt.title = `LensBench 首次冷启动约需 30~45 秒（路径：${d.lensbench_exe || "—"}）`;
+    } else if (!d.lensbench_exists) {
+      dot.className = "w-2 h-2 rounded-full bg-rose-500";
+      txt.textContent = "未找到 lb.exe（点击扫描）";
+      txt.title = "未在本机定位到 LensBench (lb.exe)，点击此按钮自动扫描整机或手动指定路径";
     } else if (d.lensbench_breaker_open) {
       dot.className = "w-2 h-2 rounded-full bg-rose-500";
-      txt.textContent = "LensBench 离线（已熔断）";
-      txt.title = d.lensbench_breaker_reason || "LensBench 当前不可用，将自动快速失败避免卡顿";
+      txt.textContent = "LensBench 离线（点击排查）";
+      txt.title = d.lensbench_breaker_reason || "LensBench 当前不可用，点击检查路径或重新扫描";
     } else {
       dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       txt.textContent = "LensBench 后台预热中...";
-      txt.title = "";
+      txt.title = d.lensbench_exe ? `路径：${d.lensbench_exe}` : "";
     }
     if (typeof d.zemax_enabled === "boolean") {
       applyZemaxFeatureUI({
@@ -4623,9 +4631,234 @@ async function inspectHarnessSession(sid) {
 }
 
 // =========================================================================
-// Version Check & One-Click Local Self-Updater (agy-capsule style)
+// LensBench `lb.exe` Auto-Discovery & Path Settings Modal
 // =========================================================================
-let _updateState = { local: null, last_check: null, last_apply: null };
+function _setLbBanner(tone, text) {
+  const box = document.getElementById("lbModalBanner");
+  if (!box) return;
+  if (!text) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  const styles = {
+    info: "bg-sky-950/60 border-sky-700/70 text-sky-200",
+    ok: "bg-emerald-950/60 border-emerald-700/70 text-emerald-200",
+    warn: "bg-amber-950/60 border-amber-700/70 text-amber-200",
+    err: "bg-red-950/60 border-red-700/70 text-red-200",
+  };
+  box.className = `rounded-lg p-2.5 text-xs leading-relaxed border ${styles[tone] || styles.info}`;
+  box.textContent = text;
+  box.classList.remove("hidden");
+}
+
+function _renderLensBenchModal(cfg) {
+  if (!cfg) return;
+  const badge = document.getElementById("lbModalBadge");
+  const srcTag = document.getElementById("lbSourceTag");
+  const curPath = document.getElementById("lbCurrentPath");
+  const integrity = document.getElementById("lbIntegrityNote");
+  const input = document.getElementById("lbPathInput");
+  const candWrap = document.getElementById("lbCandidatesWrap");
+  const candHdr = document.getElementById("lbCandidatesHeader");
+  const candList = document.getElementById("lbCandidatesList");
+
+  const srcLabels = {
+    user: "来源：手动保存",
+    env: "来源：LENSBENCH_EXE 环境变量",
+    auto: "来源：整机自动发现（已记忆）",
+    default: "来源：尚未定位",
+  };
+  if (srcTag) srcTag.textContent = srcLabels[cfg.source] || cfg.source || "—";
+  if (curPath) curPath.textContent = cfg.exe_path || "未定位到 lb.exe";
+  if (input && document.activeElement !== input) {
+    input.value = cfg.user_path || cfg.exe_path || "";
+  }
+
+  if (badge) {
+    if (cfg.scanning) {
+      badge.textContent = "扫描中...";
+      badge.className = "badge bg-sky-900 text-sky-200 shrink-0";
+    } else if (cfg.engine_ready) {
+      badge.textContent = `已就绪 ${cfg.server_info?.version || ""}`.trim();
+      badge.className = "badge bg-emerald-900 text-emerald-200 shrink-0";
+    } else if (cfg.engine_warming) {
+      badge.textContent = "预热中...";
+      badge.className = "badge bg-amber-900 text-amber-200 shrink-0";
+    } else if (cfg.exists) {
+      badge.textContent = cfg.breaker_open ? "离线（已熔断）" : "已找到，待连接";
+      badge.className = "badge bg-amber-900 text-amber-200 shrink-0";
+    } else {
+      badge.textContent = "未找到";
+      badge.className = "badge bg-rose-900 text-rose-200 shrink-0";
+    }
+  }
+
+  if (integrity) {
+    if (!cfg.exists) {
+      integrity.textContent = "当前路径不存在，请点击「扫描本机查找 lb.exe」自动定位。";
+      integrity.className = "text-[11px] text-rose-300";
+    } else if (cfg.complete) {
+      integrity.textContent = "✅ 运行环境目录完整（已检测到同级 engine/ 或 Python 运行库）。";
+      integrity.className = "text-[11px] text-emerald-300";
+    } else {
+      const notes = Array.isArray(cfg.missing_notes) ? cfg.missing_notes.join("、") : "目录不完整";
+      integrity.textContent = `⚠ 检测到 lb.exe，但运行目录可能不完整（${notes}），请确认完整拷贝了 bridge/ 目录。`;
+      integrity.className = "text-[11px] text-amber-300";
+    }
+  }
+
+  if (candWrap && candList) {
+    candList.textContent = "";
+    const scan = cfg.last_scan;
+    const list = (scan && Array.isArray(scan.candidates)) ? scan.candidates : [];
+    if (list.length > 0) {
+      if (candHdr) {
+        const extra = scan.elapsed_s != null ? `（耗时 ${scan.elapsed_s}s，扫描 ${scan.scanned_dirs || 0} 个目录）` : "";
+        candHdr.textContent = `本机扫描到 ${list.length} 个候选路径${extra}`;
+      }
+      list.forEach(item => {
+        const row = document.createElement("div");
+        row.className = "px-2.5 py-2 flex items-center justify-between gap-2";
+        const left = document.createElement("div");
+        left.className = "min-w-0";
+        const pDiv = document.createElement("div");
+        pDiv.className = "font-mono text-[11px] text-slate-200 break-all";
+        pDiv.textContent = String(item.path || "");
+        const mDiv = document.createElement("div");
+        mDiv.className = item.complete ? "text-[10px] text-emerald-400" : "text-[10px] text-amber-400";
+        mDiv.textContent = item.complete
+          ? "完整 bridge 运行环境"
+          : `残缺警告：${(item.missing_notes || []).join("、")}`;
+        left.appendChild(pDiv);
+        left.appendChild(mDiv);
+
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "btn btn-ghost text-[11px] shrink-0";
+        const isCur = (cfg.exe_path || "").toLowerCase() === String(item.path || "").toLowerCase();
+        useBtn.textContent = isCur ? "当前使用" : "选用此路径";
+        useBtn.disabled = isCur;
+        useBtn.onclick = () => saveLensBenchPath(String(item.path || ""));
+
+        row.appendChild(left);
+        row.appendChild(useBtn);
+        candList.appendChild(row);
+      });
+      candWrap.classList.remove("hidden");
+    } else {
+      candWrap.classList.add("hidden");
+    }
+  }
+}
+
+async function loadLensBenchSettings() {
+  try {
+    const r = await fetch("/api/settings/lensbench");
+    const d = await r.json();
+    if (r.ok && d.ok) _renderLensBenchModal(d);
+    return d;
+  } catch (e) {
+    _setLbBanner("err", `读取 LensBench 设置失败：${e.message}`);
+    return null;
+  }
+}
+
+async function openLensBenchModal() {
+  const modal = document.getElementById("lensbenchModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  _setLbBanner(null, "");
+  await loadLensBenchSettings();
+}
+
+function closeLensBenchModal() {
+  document.getElementById("lensbenchModal")?.classList.add("hidden");
+}
+
+async function scanLensBenchMachine() {
+  const btn = document.getElementById("btnLbScanMachine");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "🔍 正在全盘检索 lb.exe...";
+  }
+  _setLbBanner("info", "正在扫描本机固定磁盘（自动跳过系统无关目录），请稍候几秒...");
+  try {
+    const r = await fetch("/api/settings/lensbench/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deep_scan: true, apply_best: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    _renderLensBenchModal(d);
+    const scan = d.last_scan || {};
+    if (d.exists) {
+      _setLbBanner("ok", `已自动定位并切换至：${d.exe_path}（耗时 ${scan.elapsed_s || 0}s），正在后台预热连接...`);
+      pollHealth();
+    } else {
+      _setLbBanner("warn", `全盘扫描完成（耗时 ${scan.elapsed_s || 0}s，共检 ${scan.scanned_dirs || 0} 个目录），未找到 lb.exe。请确认本机已放置完整的 LensBench/bridge 目录或手动输入路径。`);
+    }
+  } catch (e) {
+    _setLbBanner("err", `扫描失败：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🔍 扫描本机查找 lb.exe";
+    }
+  }
+}
+
+async function saveLensBenchPath(overridePath) {
+  const input = document.getElementById("lbPathInput");
+  const raw = typeof overridePath === "string" ? overridePath : (input?.value || "");
+  if (!raw.trim()) {
+    _setLbBanner("warn", "请先输入 lb.exe 或 bridge 目录的完整路径，或点击「扫描本机查找」。");
+    return;
+  }
+  _setLbBanner("info", "正在保存路径并热重连 LensBench...");
+  try {
+    const r = await fetch("/api/settings/lensbench", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exe_path: raw.trim() }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    _renderLensBenchModal(d);
+    if (d.exists) {
+      _setLbBanner("ok", `已保存路径并启动后台预热：${d.exe_path}`);
+    } else {
+      _setLbBanner("warn", `已保存，但该路径文件不存在：${d.exe_path}`);
+    }
+    pollHealth();
+  } catch (e) {
+    _setLbBanner("err", `保存失败：${e.message}`);
+  }
+}
+
+async function resetLensBenchPath() {
+  _setLbBanner("info", "正在清除手动路径并恢复自动发现...");
+  try {
+    const r = await fetch("/api/settings/lensbench", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exe_path: null }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    _renderLensBenchModal(d);
+    _setLbBanner(d.exists ? "ok" : "info", d.exists ? `已恢复自动发现：${d.exe_path}` : "已清除手动覆盖，请点击「扫描本机查找 lb.exe」。");
+    pollHealth();
+  } catch (e) {
+    _setLbBanner("err", `重置失败：${e.message}`);
+  }
+}
+
+// =========================================================================
+// Version Check & Open-Source Read-Only Self-Updater (Static Feed / ZIP / Git)
+// =========================================================================
+let _updateState = { local: null, feed_url: "", last_check: null, last_apply: null };
 
 function _renderUpdateCapsule() {
   const btn = document.getElementById("btnUpdateCapsule");
@@ -4644,9 +4877,11 @@ function _renderUpdateCapsule() {
     return;
   }
 
-  if (chk && chk.has_update && Number(chk.behind_count || 0) > 0) {
+  if (chk && chk.has_update) {
     dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
-    lbl.textContent = `有 ${chk.behind_count} 个更新`;
+    lbl.textContent = chk.mode === "feed" && chk.remote_version
+      ? `新版本 v${chk.remote_version}`
+      : `有 ${chk.behind_count || 1} 个更新`;
     btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/80 border border-emerald-500 text-xs text-emerald-200 hover:text-white transition";
     return;
   }
@@ -4658,9 +4893,11 @@ function _renderUpdateCapsule() {
     return;
   }
 
-  const shortSha = local.local_short_sha ? ` ${local.local_short_sha}` : "";
-  dot.className = local.mode === "git" ? "w-2 h-2 rounded-full bg-emerald-500/80" : "w-2 h-2 rounded-full bg-slate-500";
-  lbl.textContent = `更新${shortSha}`;
+  const verTag = local.app_version ? ` v${local.app_version}` : "";
+  dot.className = (local.mode === "feed" || local.mode === "git")
+    ? "w-2 h-2 rounded-full bg-emerald-500/80"
+    : "w-2 h-2 rounded-full bg-sky-500/80";
+  lbl.textContent = `更新${verTag}`;
   btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950 border border-slate-700 hover:border-sky-500 text-xs text-slate-300 hover:text-white transition";
 }
 
@@ -4693,6 +4930,7 @@ function _renderUpdateModalBody() {
   const subEl = document.getElementById("updateLocalSubject");
   const remEl = document.getElementById("updateRemoteStatus");
   const repoWrap = document.getElementById("updateRepoLinkWrap");
+  const feedInput = document.getElementById("updateFeedUrlInput");
   const commitsWrap = document.getElementById("updateCommitsWrap");
   const commitsList = document.getElementById("updateCommitsList");
   const changedWrap = document.getElementById("updateChangedWrap");
@@ -4702,48 +4940,61 @@ function _renderUpdateModalBody() {
   const btnRestart = document.getElementById("btnRestartApp");
 
   if (modeBadge) {
-    modeBadge.textContent = local.mode === "git"
-      ? `Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`
-      : "压缩包部署模式";
+    if (local.mode === "feed") {
+      modeBadge.textContent = "只读静态源";
+    } else if (local.mode === "git") {
+      modeBadge.textContent = `Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`;
+    } else {
+      modeBadge.textContent = "离线包 / 独立部署";
+    }
   }
   if (verEl) {
-    verEl.textContent = local.mode === "git"
-      ? `v${local.app_version || "0.2.0"} · ${local.local_short_sha || "—"}`
-      : `v${local.app_version || "0.2.0"} (Archive)`;
+    const shaPart = local.local_short_sha ? ` · ${local.local_short_sha}` : "";
+    verEl.textContent = `v${local.app_version || "0.3.0"}${shaPart}`;
   }
   if (subEl) {
-    subEl.textContent = local.mode === "git"
-      ? `${local.local_date ? local.local_date.slice(0, 16) + " · " : ""}${local.local_subject || ""}`
-      : "无 .git 元数据";
+    const dt = local.local_date ? `${String(local.local_date).slice(0, 16)} · ` : "";
+    subEl.textContent = `${dt}${local.local_subject || local.version_notes || "标准发行版本"}`;
+  }
+  if (feedInput && document.activeElement !== feedInput) {
+    feedInput.value = _updateState.feed_url || "";
   }
   if (repoWrap) {
     repoWrap.textContent = "";
-    const rUrl = local.remote_url || "https://github.com/Neri886/OpticBench";
-    const a = document.createElement("a");
-    a.href = rUrl;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    a.className = "text-sky-400 hover:underline break-all";
-    a.textContent = rUrl;
-    repoWrap.appendChild(a);
+    const rUrl = local.remote_url || "";
+    if (rUrl && /^https?:\/\//i.test(rUrl)) {
+      const a = document.createElement("a");
+      a.href = rUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.className = "text-sky-400 hover:underline break-all";
+      a.textContent = rUrl;
+      repoWrap.appendChild(a);
+    } else {
+      repoWrap.textContent = "未绑定外部更新源（可使用离线 .zip 包升级）";
+    }
   }
   if (archiveGuide) {
-    archiveGuide.classList.toggle("hidden", local.mode === "git");
+    archiveGuide.classList.toggle("hidden", local.mode === "feed" || local.mode === "git");
   }
 
   if (remEl) {
     if (!chk) {
-      remEl.textContent = "尚未联网检查，点击「检查更新」获取最新状态。";
+      remEl.textContent = local.mode === "archive"
+        ? "未配置在线更新源；可直接点击「导入更新包 (.zip)」离线升级。"
+        : "尚未联网检查，点击「检查更新」获取最新状态。";
     } else if (chk.ok === false) {
       remEl.textContent = chk.error || "检查更新失败";
     } else if (chk.has_update) {
-      remEl.textContent = `落后远程 ${chk.behind_count} 个提交（最新：${chk.remote_short_sha || "—"}）`;
+      remEl.textContent = chk.mode === "feed"
+        ? `发现新版本 v${chk.remote_version || "—"}（${chk.remote_date || "最新发行"}）`
+        : `落后远程 ${chk.behind_count} 个提交（最新：${chk.remote_short_sha || "—"}）`;
     } else {
       remEl.textContent = chk.message || "已是最新版本";
     }
   }
 
-  // Pending commits list (DOM textContent only — XSS-safe)
+  // Pending commits / changelog list (DOM textContent only — XSS-safe)
   if (commitsWrap && commitsList) {
     commitsList.textContent = "";
     const list = (chk && Array.isArray(chk.pending_commits)) ? chk.pending_commits : [];
@@ -4783,10 +5034,11 @@ function _renderUpdateModalBody() {
 
   // Action buttons visibility
   if (btnApply) {
-    const showApply = local.mode === "git" && chk && chk.has_update;
+    const showApply = (local.mode === "feed" || local.mode === "git") && chk && chk.has_update;
     btnApply.classList.toggle("hidden", !showApply);
     btnApply.disabled = !(showApply && chk.can_auto_update);
-    btnApply.title = (chk && chk.block_reason) ? chk.block_reason : "使用 git pull --ff-only 安全更新代码";
+    btnApply.textContent = local.mode === "feed" ? "⬇ 下载并安全更新" : "⬇ 一键快进更新";
+    btnApply.title = (chk && chk.block_reason) ? chk.block_reason : "只读获取更新并保留本地 data/ 数据";
   }
   if (btnRestart) {
     const showRestart = !!(app && app.updated);
@@ -4803,6 +5055,7 @@ async function loadLocalUpdateStatus() {
     if (!r.ok) return;
     const d = await r.json();
     _updateState.local = d.local || null;
+    _updateState.feed_url = d.feed_url || "";
     if (d.last_check) _updateState.last_check = d.last_check;
     if (d.last_apply) _updateState.last_apply = d.last_apply;
     _renderUpdateCapsule();
@@ -4816,9 +5069,10 @@ async function openUpdateModal() {
   _setUpdateBanner(null, "");
   await loadLocalUpdateStatus();
   _renderUpdateModalBody();
-  // Auto-check on open if never checked or cache > 60s old
+  // Auto-check on open only when an online source (static feed or git) is active
+  const mode = _updateState.local?.mode;
   const lastAt = _updateState.last_check?.checked_at || 0;
-  if (!_updateState.last_check || (Date.now() / 1000 - lastAt) > 60) {
+  if ((mode === "feed" || mode === "git") && (!_updateState.last_check || (Date.now() / 1000 - lastAt) > 60)) {
     await checkForUpdatesNow();
   }
 }
@@ -4827,13 +5081,35 @@ function closeUpdateModal() {
   document.getElementById("updateModal")?.classList.add("hidden");
 }
 
+async function saveUpdateFeedUrl() {
+  const input = document.getElementById("updateFeedUrlInput");
+  const url = (input?.value || "").trim();
+  _setUpdateBanner("info", url ? "正在保存只读静态更新源..." : "正在清除静态更新源...");
+  try {
+    const r = await fetch("/api/system/update/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feed_url: url }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    _updateState.local = d.local || _updateState.local;
+    _updateState.feed_url = d.feed_url || "";
+    _updateState.last_check = null;
+    _renderUpdateModalBody();
+    _setUpdateBanner("ok", url ? "已保存静态更新源，点击「检查更新」即可校验版本。" : "已清空静态更新源。");
+  } catch (e) {
+    _setUpdateBanner("err", `保存更新源失败：${e.message}`);
+  }
+}
+
 async function checkForUpdatesNow() {
   const btn = document.getElementById("btnCheckUpdates");
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "🔍 正在连接 GitHub 检查...";
+    btn.textContent = "🔍 正在检查更新...";
   }
-  _setUpdateBanner("info", "正在执行 git fetch origin 检查最新提交，请稍候...");
+  _setUpdateBanner("info", "正在只读检测远程版本清单，请稍候...");
   try {
     const r = await fetch("/api/system/update/check", { method: "POST" });
     const d = await r.json();
@@ -4866,10 +5142,10 @@ async function applyUpdatesNow() {
   const installDeps = !!document.getElementById("updateInstallDepsCb")?.checked;
   if (btnApply) {
     btnApply.disabled = true;
-    btnApply.textContent = "⬇ 正在拉取更新...";
+    btnApply.textContent = "⬇ 正在应用更新...";
   }
   if (btnCheck) btnCheck.disabled = true;
-  _setUpdateBanner("info", "正在执行 git pull --ff-only 拉取最新代码（保留本地 data/ 数据）...");
+  _setUpdateBanner("info", "正在安全下载/应用最新代码（严格保留本地 data/ 与 .venv/）...");
   try {
     const r = await fetch(`/api/system/update/apply?install_deps=${installDeps ? "true" : "false"}`, {
       method: "POST",
@@ -4880,7 +5156,7 @@ async function applyUpdatesNow() {
     _updateState.last_apply = d;
     _updateState.last_check = {
       ok: true,
-      mode: "git",
+      mode: d.mode || _updateState.local?.mode || "archive",
       checked_at: Date.now() / 1000,
       local: d.local,
       has_update: false,
@@ -4893,10 +5169,44 @@ async function applyUpdatesNow() {
     const extra = d.deps_note ? ` ${d.deps_note}` : "";
     _setUpdateBanner("ok", `${d.message || "更新完成"}${extra}`);
   } catch (e) {
-    _setUpdateBanner("err", `拉取更新失败：${e.message}`);
+    _setUpdateBanner("err", `应用更新失败：${e.message}`);
   } finally {
     if (btnCheck) btnCheck.disabled = false;
-    if (btnApply) btnApply.textContent = "⬇ 一键拉取更新";
+    _renderUpdateModalBody();
+  }
+}
+
+async function uploadUpdateZipPackage(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const installDeps = !!document.getElementById("updateInstallDepsCb")?.checked;
+  const btnUp = document.getElementById("btnUploadUpdateZip");
+  if (btnUp) {
+    btnUp.disabled = true;
+    btnUp.textContent = "📦 正在校验并解压...";
+  }
+  _setUpdateBanner("info", `正在校验离线更新包 ${file.name} 并安全覆盖代码（保留 data/）...`);
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const r = await fetch(`/api/system/update/upload?install_deps=${installDeps ? "true" : "false"}`, {
+      method: "POST",
+      body: fd,
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    if (d.local) _updateState.local = d.local;
+    _updateState.last_apply = d;
+    const extra = d.deps_note ? ` ${d.deps_note}` : "";
+    _setUpdateBanner("ok", `${d.message || "离线更新完成"}${extra}`);
+  } catch (e) {
+    _setUpdateBanner("err", `离线包更新失败：${e.message}`);
+  } finally {
+    input.value = "";
+    if (btnUp) {
+      btnUp.disabled = false;
+      btnUp.textContent = "📦 导入更新包 (.zip)";
+    }
     _renderUpdateModalBody();
   }
 }

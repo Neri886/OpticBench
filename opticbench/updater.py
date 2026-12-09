@@ -1,30 +1,51 @@
-"""Local self-update manager for OpticBench (Git fast-forward check/apply & safe restart).
+"""Open-source read-only self-update manager for OpticBench.
 
-Design principles:
-- Strictly read-only status endpoint; network fetch & working-tree updates require POST + session token.
-- Uses `git pull --ff-only` ONLY when the working tree is clean (never overwrites uncommitted user edits).
-- Local `data/` (catalog.sqlite, encrypted API credentials, app_settings, logs, sessions) is gitignored and untouched.
-- Never leaks embedded credentials in remote URLs to UI or logs.
+Supports three clean, GitHub-optional update channels without requiring write
+access to any source repository:
+1. Static Manifest Feed (HTTP/HTTPS `latest.json` + `.zip` package with SHA-256 verification)
+   — works with any static hosting, CDN, OSS, Gitee/GitHub Releases, or self-hosted HTTP server.
+2. Offline `.zip` Package Upgrade
+   — apply any downloaded `OpticBench-update.zip` or release `.zip` directly from the UI.
+3. Optional Git Fast-Forward (`git pull --ff-only`)
+   — automatically available only when the local folder is a `.git` clone with a clean tree.
+
+Safety guarantees:
+- Local `data/` (catalog.sqlite, encrypted API credentials, app_settings, sessions, logs),
+  `.venv/`, `venv/`, `.git/`, and `dist/` are NEVER overwritten or deleted.
+- ZIP archives undergo strict Zip-Slip, symlink, root-signature (`opticbench/server.py` &
+  `web/index.html`), and optional SHA-256 verification before a single file is written.
+- Never leaks embedded credentials from git remote URLs or feed URLs to UI or logs.
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
-DEFAULT_REPO_WEB_URL = "https://github.com/Neri886/OpticBench"
+import httpx
+
+DEFAULT_REPO_WEB_URL = ""
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_UPDATE_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB
+PROTECTED_TOP_DIRS = frozenset({"data", ".git", ".venv", "venv", "dist", "__pycache__"})
+REQUIRED_SIGNATURES = ("opticbench/server.py", "web/index.html")
 
 
 def _sanitize_remote_url(raw_url: str) -> str:
-    """Strip any embedded username/password/PAT from a git remote URL before returning to UI."""
+    """Strip any embedded username/password/PAT from a remote URL before returning to UI."""
     s = (raw_url or "").strip()
     if not s:
         return ""
@@ -36,30 +57,161 @@ def _sanitize_remote_url(raw_url: str) -> str:
         netloc = f"{host}:{parts.port}" if parts.port else host
         clean = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
         return clean[:-4] if clean.endswith(".git") else clean
-    # Convert git@github.com:owner/repo.git -> https://github.com/owner/repo for display
     m = re.match(r"^git@([^:]+):(.+?)(?:\.git)?$", s)
     if m:
         return f"https://{m.group(1)}/{m.group(2)}"
     return s
 
 
+def _parse_semver(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_newer_version(remote_ver: str, local_ver: str) -> bool:
+    r = list(_parse_semver(remote_ver))
+    l = list(_parse_semver(local_ver))
+    n = max(len(r), len(l))
+    r.extend([0] * (n - len(r)))
+    l.extend([0] * (n - len(l)))
+    return tuple(r) > tuple(l)
+
+
+def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> dict[str, str]:
+    """Read local release metadata from `opticbench/version.json` if present."""
+    vfile = root_dir / "opticbench" / "version.json"
+    meta = {
+        "version": fallback_version,
+        "channel": "stable",
+        "released_at": "",
+        "notes": "",
+    }
+    if vfile.is_file():
+        try:
+            raw = json.loads(vfile.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("version"):
+                    meta["version"] = str(raw["version"]).strip()
+                if raw.get("channel"):
+                    meta["channel"] = str(raw["channel"]).strip()
+                if raw.get("released_at"):
+                    meta["released_at"] = str(raw["released_at"]).strip()
+                if raw.get("notes"):
+                    meta["notes"] = str(raw["notes"]).strip()
+        except Exception:
+            pass
+    return meta
+
+
+def _http_get_bounded(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+    """Download a static HTTP/HTTPS resource with strict size limit and scheme validation."""
+    parts = urlsplit((url or "").strip())
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        raise ValueError("仅支持 http:// 或 https:// 协议的静态更新源地址")
+    buf = bytearray()
+    with httpx.Client(follow_redirects=True, timeout=timeout_s, headers={"User-Agent": "OpticBench-Updater/1.0"}) as cli:
+        with cli.stream("GET", url) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"下载失败（HTTP {resp.status_code}）")
+            cl = resp.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                raise ValueError(f"远程文件体积超出安全上限（>{max_bytes // (1024 * 1024)} MB）")
+            for chunk in resp.iter_bytes(65536):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"远程文件体积超出安全上限（>{max_bytes // (1024 * 1024)} MB）")
+    return bytes(buf)
+
+
+def _extract_safe_zip_entries(zip_bytes: bytes) -> list[tuple[str, bytes]]:
+    """Validate an update ZIP in memory, strip optional common top folder, and return safe (rel_path, data) pairs."""
+    if not zip_bytes:
+        raise ValueError("更新包为空")
+    if len(zip_bytes) > MAX_UPDATE_ZIP_BYTES:
+        raise ValueError(f"更新包体积超出限制（>{MAX_UPDATE_ZIP_BYTES // (1024 * 1024)} MB）")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"不是有效的 .zip 更新包：{exc}") from exc
+
+    with zf:
+        raw_items: list[tuple[str, bytes]] = []
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if not name or name.endswith("/"):
+                continue
+            # Reject symlinks
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise ValueError(f"更新包包含不安全的符号链接：{name}")
+            # Reject absolute paths, drive letters, and path traversal
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise ValueError(f"更新包包含非法绝对路径：{name}")
+            parts = [p for p in name.split("/") if p and p != "."]
+            if not parts or any(p == ".." for p in parts):
+                raise ValueError(f"更新包包含越界路径：{name}")
+            raw_items.append(("/".join(parts), zf.read(info)))
+
+    if not raw_items:
+        raise ValueError("更新包内没有可提取的文件")
+
+    # Detect and strip a single common top-level wrapper folder (e.g. `OpticBench-main/`)
+    first_segs = {p.split("/", 1)[0] for p, _ in raw_items}
+    has_direct_sig = any(p == REQUIRED_SIGNATURES[0] for p, _ in raw_items)
+    if not has_direct_sig and len(first_segs) == 1:
+        prefix = next(iter(first_segs)) + "/"
+        stripped: list[tuple[str, bytes]] = []
+        for p, data in raw_items:
+            if p.startswith(prefix):
+                rel = p[len(prefix):]
+                if rel:
+                    stripped.append((rel, data))
+        raw_items = stripped
+
+    rel_set = {p for p, _ in raw_items}
+    missing_sigs = [s for s in REQUIRED_SIGNATURES if s not in rel_set]
+    if missing_sigs:
+        raise ValueError(
+            f"该压缩包不是有效的 OpticBench 更新包（缺少核心文件：{', '.join(missing_sigs)}）"
+        )
+
+    # Filter out protected directories (`data/`, `.git/`, `.venv/`, etc.)
+    safe_items: list[tuple[str, bytes]] = []
+    for rel, data in raw_items:
+        top = rel.split("/", 1)[0].lower()
+        if top in PROTECTED_TOP_DIRS:
+            continue
+        safe_items.append((rel, data))
+    return safe_items
+
+
 class UpdateManager:
-    """Thread-safe local version inspector & Git fast-forward updater."""
+    """Thread-safe local version inspector & multi-channel read-only updater."""
 
     def __init__(
         self,
         root_dir: Path,
         *,
-        app_version: str = "0.2.0",
+        app_version: str = "0.3.0",
         repo_web_url: str = DEFAULT_REPO_WEB_URL,
+        feed_url_getter: Callable[[], str] | None = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.app_version = app_version
         self.repo_web_url = repo_web_url
+        self._feed_url_getter = feed_url_getter
         self._op_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._last_check: dict[str, Any] | None = None
         self._last_apply: dict[str, Any] | None = None
+
+    def get_feed_url(self) -> str:
+        if callable(self._feed_url_getter):
+            try:
+                return str(self._feed_url_getter() or "").strip()
+            except Exception:
+                return ""
+        return os.environ.get("OPTICBENCH_UPDATE_FEED_URL", "").strip()
 
     def _run_git(self, args: list[str], *, timeout_s: float = 15.0) -> tuple[int, str, str]:
         env = dict(os.environ)
@@ -89,19 +241,25 @@ class UpdateManager:
 
     def get_local_info(self) -> dict[str, Any]:
         """Pure local read-only version inspection (never touches network)."""
+        vmeta = read_version_metadata(self.root_dir, fallback_version=self.app_version)
+        feed_url = self.get_feed_url()
         base: dict[str, Any] = {
-            "app_version": self.app_version,
-            "mode": "archive",
+            "app_version": vmeta["version"],
+            "channel": vmeta["channel"],
+            "released_at": vmeta["released_at"],
+            "version_notes": vmeta["notes"],
+            "mode": "feed" if feed_url else "archive",
+            "feed_url": _sanitize_remote_url(feed_url) if feed_url else "",
             "git_available": shutil.which("git") is not None,
             "has_git_dir": (self.root_dir / ".git").exists(),
             "branch": None,
             "local_sha": None,
             "local_short_sha": None,
-            "local_date": None,
-            "local_subject": None,
+            "local_date": vmeta["released_at"] or None,
+            "local_subject": vmeta["notes"] or None,
             "dirty": False,
             "dirty_files": [],
-            "remote_url": self.repo_web_url,
+            "remote_url": _sanitize_remote_url(feed_url) if feed_url else self.repo_web_url,
             "has_origin": False,
         }
         if not self._is_git_repo():
@@ -126,15 +284,15 @@ class UpdateManager:
 
         base.update(
             {
-                "mode": "git",
+                "mode": "feed" if feed_url else "git",
                 "branch": branch if rc_b == 0 else "main",
                 "local_sha": full_sha,
                 "local_short_sha": short_sha or full_sha[:7],
-                "local_date": local_date.strip(),
-                "local_subject": local_subject.strip(),
+                "local_date": local_date.strip() or vmeta["released_at"],
+                "local_subject": local_subject.strip() or vmeta["notes"],
                 "dirty": bool(dirty_files),
                 "dirty_files": dirty_files,
-                "remote_url": clean_remote or self.repo_web_url,
+                "remote_url": _sanitize_remote_url(feed_url) if feed_url else clean_remote,
                 "has_origin": rc_r == 0 and bool(raw_remote),
             }
         )
@@ -149,17 +307,261 @@ class UpdateManager:
         return {
             "ok": True,
             "busy": self._op_lock.locked(),
+            "feed_url": self.get_feed_url(),
             "local": local,
             "last_check": last_check,
             "last_apply": last_apply,
         }
 
+    # ------------------------------------------------------------------
+    # Static HTTP/HTTPS Manifest Feed (`latest.json`) — GitHub-free, read-only
+    # ------------------------------------------------------------------
+    def _check_static_feed_unlocked(self, feed_url: str, local: dict[str, Any], *, timeout_s: float = 20.0) -> dict[str, Any]:
+        checked_at = time.time()
+        try:
+            raw = _http_get_bounded(feed_url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=timeout_s)
+            manifest = json.loads(raw.decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("更新清单 JSON 必须是对象")
+        except Exception as exc:
+            res = {
+                "ok": False,
+                "mode": "feed",
+                "checked_at": checked_at,
+                "has_update": False,
+                "can_auto_update": False,
+                "local": local,
+                "feed_url": _sanitize_remote_url(feed_url),
+                "error": f"读取静态更新源失败：{exc}",
+            }
+            with self._state_lock:
+                self._last_check = res
+            return res
+
+        remote_ver = str(manifest.get("version") or "").strip()
+        pkg_raw = str(manifest.get("package_url") or manifest.get("package_name") or "").strip()
+        if not remote_ver or not pkg_raw:
+            res = {
+                "ok": False,
+                "mode": "feed",
+                "checked_at": checked_at,
+                "has_update": False,
+                "can_auto_update": False,
+                "local": local,
+                "feed_url": _sanitize_remote_url(feed_url),
+                "error": "更新清单缺少必填字段（version / package_url）",
+            }
+            with self._state_lock:
+                self._last_check = res
+            return res
+
+        package_url = urljoin(feed_url, pkg_raw)
+        sha256 = str(manifest.get("sha256") or "").strip().lower()
+        released_at = str(manifest.get("released_at") or "").strip()
+        notes = str(manifest.get("notes") or "").strip()
+        changelog = manifest.get("changelog")
+        pending_items: list[dict[str, str]] = []
+        if isinstance(changelog, list):
+            for idx, entry in enumerate(changelog[:20], start=1):
+                if isinstance(entry, dict):
+                    pending_items.append(
+                        {
+                            "sha": str(entry.get("sha") or f"v{remote_ver}"),
+                            "date": str(entry.get("date") or released_at),
+                            "subject": str(entry.get("subject") or entry.get("text") or ""),
+                        }
+                    )
+                else:
+                    pending_items.append({"sha": f"#{idx}", "date": released_at, "subject": str(entry)})
+        elif notes:
+            pending_items.append({"sha": f"v{remote_ver}", "date": released_at, "subject": notes})
+
+        local_ver = str(local.get("app_version") or "0.0.0")
+        has_update = _is_newer_version(remote_ver, local_ver)
+        msg = (
+            f"发现新版本 v{remote_ver}（当前 v{local_ver}），可一键只读下载更新。"
+            if has_update
+            else f"已是最新版本（当前 v{local_ver}，远程 v{remote_ver}）。"
+        )
+        res = {
+            "ok": True,
+            "mode": "feed",
+            "checked_at": checked_at,
+            "local": local,
+            "feed_url": _sanitize_remote_url(feed_url),
+            "remote_version": remote_ver,
+            "remote_short_sha": f"v{remote_ver}",
+            "remote_date": released_at,
+            "remote_subject": notes,
+            "package_url": _sanitize_remote_url(package_url),
+            "_raw_package_url": package_url,
+            "sha256": sha256,
+            "behind_count": 1 if has_update else 0,
+            "ahead_count": 0,
+            "has_update": has_update,
+            "can_auto_update": has_update,
+            "block_reason": "",
+            "pending_commits": pending_items if has_update else [],
+            "message": msg,
+        }
+        with self._state_lock:
+            self._last_check = {k: v for k, v in res.items() if not k.startswith("_")}
+        return res
+
+    def _sync_pip_deps(self, *, timeout_s: float = 90.0) -> tuple[bool, str]:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            pip_proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(self.root_dir / "requirements.txt")],
+                cwd=str(self.root_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                creationflags=creationflags,
+            )
+            if pip_proc.returncode == 0:
+                return True, "requirements.txt 发生变更，已自动完成 Python 依赖同步。"
+            return False, (
+                "代码已更新，但自动安装依赖失败（请手动执行 python -m pip install -r requirements.txt）："
+                f"{(pip_proc.stderr or pip_proc.stdout)[-240:]}"
+            )
+        except Exception as exc:
+            return False, f"代码已更新，但自动同步依赖异常：{exc}"
+
+    def _apply_zip_bytes_unlocked(
+        self,
+        zip_bytes: bytes,
+        *,
+        source_label: str,
+        expected_sha256: str = "",
+        install_deps: bool = True,
+        timeout_s: float = 90.0,
+    ) -> dict[str, Any]:
+        actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
+        exp = (expected_sha256 or "").strip().lower()
+        if exp and actual_sha != exp:
+            raise ValueError(f"更新包 SHA-256 校验失败（期望 {exp[:12]}...，实际 {actual_sha[:12]}...），已拒绝安装")
+
+        old_local = self.get_local_info()
+        old_ver = str(old_local.get("app_version") or "0.0.0")
+        entries = _extract_safe_zip_entries(zip_bytes)
+
+        changed_files: list[str] = []
+        root_resolved = self.root_dir.resolve()
+        for rel, data in entries:
+            dest = (root_resolved / rel).resolve()
+            # Final defense-in-depth containment check
+            try:
+                dest.relative_to(root_resolved)
+            except ValueError as exc:
+                raise ValueError(f"拒绝越界写入：{rel}") from exc
+            if dest.is_file():
+                try:
+                    if dest.read_bytes() == data:
+                        continue
+                except OSError:
+                    pass
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".ob_upd_tmp")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            changed_files.append(rel)
+
+        updated = len(changed_files) > 0
+        deps_updated = False
+        deps_note = ""
+        if updated and install_deps and "requirements.txt" in changed_files:
+            deps_updated, deps_note = self._sync_pip_deps(timeout_s=timeout_s)
+
+        new_local = self.get_local_info()
+        new_ver = str(new_local.get("app_version") or old_ver)
+        restart_required = any(f.endswith((".py", ".pyw")) for f in changed_files)
+        res = {
+            "ok": True,
+            "mode": "zip",
+            "source": source_label,
+            "updated": updated,
+            "old_version": old_ver,
+            "new_version": new_ver,
+            "old_short_sha": f"v{old_ver}",
+            "new_short_sha": f"v{new_ver}",
+            "sha256": actual_sha,
+            "changed_files": changed_files[:40],
+            "changed_count": len(changed_files),
+            "deps_updated": deps_updated,
+            "deps_note": deps_note,
+            "restart_required": restart_required,
+            "local": new_local,
+            "applied_at": time.time(),
+            "message": (
+                f"已通过{source_label}安全更新（v{old_ver} → v{new_ver}，变动 {len(changed_files)} 个文件，本地 data/ 已完整保留）。"
+                + ("包含后端 Python 改动，点击「立即重启应用」生效。" if restart_required else "仅涉及前端静态资源，刷新页面即可生效。")
+                if updated
+                else f"更新包与本地文件完全一致（v{new_ver}），无需重复写入。"
+            ),
+        }
+        with self._state_lock:
+            self._last_apply = res
+            self._last_check = {
+                "ok": True,
+                "mode": new_local.get("mode", "archive"),
+                "checked_at": time.time(),
+                "local": new_local,
+                "remote_version": new_ver,
+                "remote_short_sha": f"v{new_ver}",
+                "behind_count": 0,
+                "ahead_count": 0,
+                "has_update": False,
+                "can_auto_update": False,
+                "block_reason": "",
+                "pending_commits": [],
+                "message": f"已是最新版本（v{new_ver}）。",
+            }
+        return res
+
+    def apply_zip_package(
+        self,
+        zip_bytes: bytes,
+        *,
+        filename: str = "本地更新包",
+        expected_sha256: str = "",
+        install_deps: bool = True,
+        timeout_s: float = 90.0,
+    ) -> dict[str, Any]:
+        """Apply an offline uploaded `.zip` update package safely (preserves `data/`)."""
+        if not self._op_lock.acquire(blocking=False):
+            return {"ok": False, "busy": True, "error": "已有检查或更新任务正在执行，请稍候。"}
+        try:
+            label = f"离线包（{Path(filename).name}）" if filename else "离线更新包"
+            return self._apply_zip_bytes_unlocked(
+                zip_bytes,
+                source_label=label,
+                expected_sha256=expected_sha256,
+                install_deps=install_deps,
+                timeout_s=timeout_s,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._op_lock.release()
+
+    # ------------------------------------------------------------------
+    # Unified check & apply entrypoints (Feed -> Git -> Offline guidance)
+    # ------------------------------------------------------------------
     def check_for_updates(self, *, timeout_s: float = 20.0) -> dict[str, Any]:
-        """Fetch remote origin and compare commits without modifying the working tree."""
+        """Check configured static feed (preferred, GitHub-free) or Git origin if in a git clone."""
         if not self._op_lock.acquire(blocking=False):
             return {"ok": False, "busy": True, "error": "已有检查或更新任务正在执行，请稍候。"}
         try:
             local = self.get_local_info()
+            feed_url = self.get_feed_url()
+            if feed_url:
+                res = self._check_static_feed_unlocked(feed_url, local, timeout_s=timeout_s)
+                res.pop("_raw_package_url", None)
+                return res
+
             checked_at = time.time()
             if local["mode"] != "git":
                 res = {
@@ -170,8 +572,8 @@ class UpdateManager:
                     "can_auto_update": False,
                     "local": local,
                     "message": (
-                        "当前目录是通过压缩包解压部署的（不含 .git 仓库），无法直接 git pull 在线更新。"
-                        f"如需支持界面一键检测与更新，建议用 `git clone {self.repo_web_url}.git` 部署并保留 data/catalog.sqlite。"
+                        "当前为标准免 Git 部署模式。可在上方填入任意静态更新源（latest.json）实现只读在线检测，"
+                        "或直接点击「选择本地更新包 (.zip)」离线一键升级（全程无需 Git，不保留任何仓库写权限）。"
                     ),
                 }
                 with self._state_lock:
@@ -186,7 +588,7 @@ class UpdateManager:
                     "has_update": False,
                     "can_auto_update": False,
                     "local": local,
-                    "error": f"当前 Git 仓库尚未配置 origin 远程地址，请先关联：{self.repo_web_url}.git",
+                    "error": "当前 Git 仓库尚未配置 origin 远程地址，可改用上方静态更新源或离线 .zip 包升级。",
                 }
                 with self._state_lock:
                     self._last_check = res
@@ -201,7 +603,7 @@ class UpdateManager:
                     "has_update": False,
                     "can_auto_update": False,
                     "local": local,
-                    "error": "当前处于游离 HEAD 状态，请先切回 main 分支再检测更新。",
+                    "error": "当前处于游离 HEAD 状态，请先切回主分支再检测更新。",
                 }
                 with self._state_lock:
                     self._last_check = res
@@ -209,9 +611,9 @@ class UpdateManager:
 
             rc_f, _, err_f = self._run_git(["fetch", "--quiet", "origin", branch], timeout_s=timeout_s)
             if rc_f != 0:
-                hint = err_f or "无法连接远程 GitHub 仓库"
+                hint = err_f or "无法连接远程 Git 仓库"
                 if any(k in hint.lower() for k in ("authentication", "could not read username", "permission denied", "403", "401")):
-                    hint += "（私有仓库需先在本机登录 GitHub 凭据，如运行一次 git pull 完成 Git Credential Manager 授权）"
+                    hint += "（若不希望在终端登录 Git 凭据，建议改用只读静态更新源或离线 .zip 包更新）"
                 res = {
                     "ok": False,
                     "mode": "git",
@@ -294,13 +696,44 @@ class UpdateManager:
             self._op_lock.release()
 
     def apply_update(self, *, install_deps: bool = True, timeout_s: float = 90.0) -> dict[str, Any]:
-        """Safely fast-forward pull from origin/<branch> and update dependencies if requirements.txt changed."""
+        """Apply update from configured static feed (read-only HTTP ZIP) or Git fast-forward."""
         if not self._op_lock.acquire(blocking=False):
             return {"ok": False, "busy": True, "error": "已有检查或更新任务正在执行，请稍候。"}
         try:
             local = self.get_local_info()
+            feed_url = self.get_feed_url()
+            if feed_url:
+                chk = self._check_static_feed_unlocked(feed_url, local, timeout_s=min(timeout_s, 25.0))
+                if not chk.get("ok"):
+                    return {"ok": False, "error": chk.get("error") or "无法读取静态更新源"}
+                if not chk.get("has_update"):
+                    return {
+                        "ok": True,
+                        "mode": "feed",
+                        "updated": False,
+                        "local": local,
+                        "message": chk.get("message") or "本地已是最新版本，无需更新。",
+                    }
+                pkg_url = str(chk.get("_raw_package_url") or "")
+                if not pkg_url:
+                    return {"ok": False, "error": "更新清单未提供有效的 package_url"}
+                try:
+                    zip_bytes = _http_get_bounded(pkg_url, max_bytes=MAX_UPDATE_ZIP_BYTES, timeout_s=timeout_s)
+                    return self._apply_zip_bytes_unlocked(
+                        zip_bytes,
+                        source_label=f"静态更新源 v{chk.get('remote_version', '')}",
+                        expected_sha256=str(chk.get("sha256") or ""),
+                        install_deps=install_deps,
+                        timeout_s=timeout_s,
+                    )
+                except Exception as exc:
+                    return {"ok": False, "error": f"下载或应用静态更新包失败：{exc}"}
+
             if local["mode"] != "git":
-                return {"ok": False, "error": "当前不是 Git 克隆部署目录，无法执行一键拉取更新。"}
+                return {
+                    "ok": False,
+                    "error": "尚未配置在线静态更新源（latest.json）；你也可以直接使用「选择本地更新包 (.zip)」离线升级。",
+                }
             if not local["has_origin"]:
                 return {"ok": False, "error": "尚未配置 origin 远程地址。"}
             if local["dirty"]:
@@ -312,7 +745,7 @@ class UpdateManager:
 
             branch = local["branch"] or "main"
             if branch == "HEAD":
-                return {"ok": False, "error": "当前处于游离 HEAD 状态，请先切回 main 分支。"}
+                return {"ok": False, "error": "当前处于游离 HEAD 状态，请先切回主分支。"}
 
             old_sha = local["local_sha"] or ""
             old_short = local["local_short_sha"] or old_sha[:7]
@@ -341,31 +774,12 @@ class UpdateManager:
             deps_updated = False
             deps_note = ""
             if updated and install_deps and "requirements.txt" in changed_files:
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                try:
-                    pip_proc = subprocess.run(
-                        [sys.executable, "-m", "pip", "install", "-r", str(self.root_dir / "requirements.txt")],
-                        cwd=str(self.root_dir),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_s,
-                        creationflags=creationflags,
-                    )
-                    if pip_proc.returncode == 0:
-                        deps_updated = True
-                        deps_note = "requirements.txt 发生变更，已自动完成 Python 依赖同步。"
-                    else:
-                        deps_note = f"代码已更新，但自动安装依赖失败（请手动执行 pip install -r requirements.txt）：{(pip_proc.stderr or pip_proc.stdout)[-240:]}"
-                except Exception as exc:
-                    deps_note = f"代码已更新，但自动同步依赖异常：{exc}"
+                deps_updated, deps_note = self._sync_pip_deps(timeout_s=timeout_s)
 
-            restart_required = any(
-                f.endswith((".py", ".pyw")) for f in changed_files
-            )
+            restart_required = any(f.endswith((".py", ".pyw")) for f in changed_files)
             res = {
                 "ok": True,
+                "mode": "git",
                 "updated": updated,
                 "old_sha": old_sha,
                 "old_short_sha": old_short,
@@ -387,7 +801,6 @@ class UpdateManager:
             }
             with self._state_lock:
                 self._last_apply = res
-                # Refresh cached check so UI badge clears immediately
                 self._last_check = {
                     "ok": True,
                     "mode": "git",
@@ -417,7 +830,6 @@ def schedule_app_restart(root_dir: Path, *, cleanup_fn: Any = None, delay_s: flo
     is_desktop = "launch_opticbench" in argv0
 
     if is_desktop:
-        # Prefer pythonw.exe next to current interpreter so no black console window pops up
         py_exe = Path(sys.executable)
         pyw = py_exe.with_name("pythonw.exe")
         launcher_exe = str(pyw if pyw.exists() else py_exe)
@@ -434,7 +846,6 @@ def schedule_app_restart(root_dir: Path, *, cleanup_fn: Any = None, delay_s: flo
                 cleanup_fn()
         except Exception:
             pass
-        # Spawn a tiny detached helper that waits for this process to exit & release port/mutex, then starts fresh
         helper_code = (
             "import subprocess, sys, time; "
             f"time.sleep({respawn_delay!r}); "

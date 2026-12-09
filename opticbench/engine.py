@@ -100,13 +100,28 @@ class LensBenchMcpWorker:
         self._breaker_reason = (reason or "LensBench 引擎不可用")[:240]
         self._breaker_until = time.monotonic() + self._breaker_cooldown_s
 
+    def set_executable(self, lb_exe: Path | str | None) -> None:
+        """Hot-switch the LensBench executable path and reset worker state/breaker."""
+        new_path = Path(str(lb_exe).strip().strip('"')) if lb_exe else Path("")
+        with self._lock:
+            if str(new_path) != str(self.lb_exe):
+                self._stop_locked()
+                self.lb_exe = new_path
+                self.server_info = {}
+                self.started_at = None
+            self.reset_breaker()
+
     def _start_locked(self) -> None:
         tripped, msg = self.is_breaker_open()
         if tripped:
             raise RuntimeError(msg)
         self._stop_locked()
-        if not self.lb_exe.exists():
-            reason = f"未找到 LensBench 可执行文件: {self.lb_exe}"
+        if not str(self.lb_exe) or not self.lb_exe.is_file():
+            reason = (
+                f"未找到 LensBench 可执行文件: {self.lb_exe}"
+                if str(self.lb_exe)
+                else "未配置或未在本机扫描到 LensBench (lb.exe)，请点击顶部状态栏「扫描本机」"
+            )
             self._trip_breaker_locked(reason)
             raise RuntimeError(reason)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0

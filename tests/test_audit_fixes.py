@@ -920,6 +920,165 @@ def test_11_self_updater_and_security() -> None:
     print("[PASS] Feature: Self-updater (git ff-only, dirty guard, data/ preservation, archive mode & token auth) verified.")
 
 
+def test_12_lensbench_discovery_and_universal_updater() -> None:
+    import hashlib
+    import io
+    import json
+    import zipfile
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from opticbench import server as srv
+    from opticbench.settings import AppSettingsStore, discover_lensbench_executables
+    from opticbench.updater import UpdateManager
+
+    # 1. Whole-disk discovery prioritizes complete bridge/ bundle over incomplete lone lb.exe
+    with tempfile.TemporaryDirectory(prefix="ob_lb_scan_") as td:
+        root = Path(td)
+        # Incomplete copy (shallow)
+        inc_dir = root / "alone"
+        inc_dir.mkdir(parents=True)
+        (inc_dir / "lb.exe").write_bytes(b"MZ")
+        # Complete copy (nested)
+        comp_dir = root / "LabTools" / "Optics" / "LensBench" / "bridge"
+        (comp_dir / "engine").mkdir(parents=True)
+        (comp_dir / "lb.exe").write_bytes(b"MZ")
+        (comp_dir / "python311.dll").write_bytes(b"DLL")
+
+        res = discover_lensbench_executables(extra_roots=[root], deep_scan=True, timeout_s=5.0)
+        assert res["found"] is True and len(res["candidates"]) == 2
+        assert Path(res["best_path"]).resolve() == (comp_dir / "lb.exe").resolve()
+        assert res["candidates"][0]["complete"] is True
+        assert res["candidates"][1]["complete"] is False
+
+        # AppSettingsStore scan, persist, override & reset
+        st_path = root / "app_settings.json"
+        store = AppSettingsStore(st_path, root_dir=root)
+        scanned = store.scan_and_resolve_lensbench(deep_scan=True, apply_best=True, extra_roots=[root])
+        assert scanned["exists"] is True and scanned["complete"] is True
+        assert Path(scanned["exe_path"]).resolve() == (comp_dir / "lb.exe").resolve()
+        # Manual directory path auto-resolves to lb.exe
+        manual = store.set_lensbench_exe(str(comp_dir))
+        assert manual["source"] == "user" and Path(manual["exe_path"]).resolve() == (comp_dir / "lb.exe").resolve()
+        # Clear override falls back to remembered auto path
+        cleared = store.set_lensbench_exe(None)
+        assert cleared["source"] == "auto" and cleared["exists"] is True
+
+        # Feed URL validation
+        assert store.set_update_feed_url("https://releases.example.org/opticbench/latest.json").startswith("https://")
+        try:
+            store.set_update_feed_url("file:///etc/passwd")
+            raise AssertionError("Non-HTTP feed URL must be rejected")
+        except ValueError:
+            pass
+
+    # 2. Offline ZIP upgrade + GitHub wrapper strip + Zip-Slip rejection + data/.venv preservation
+    def _make_zip(entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+    with tempfile.TemporaryDirectory(prefix="ob_zip_upd_") as td:
+        app_root = Path(td)
+        (app_root / "opticbench").mkdir(parents=True)
+        (app_root / "web").mkdir(parents=True)
+        (app_root / "data").mkdir(parents=True)
+        (app_root / ".venv").mkdir(parents=True)
+        (app_root / "opticbench" / "server.py").write_text("# v1\n", encoding="utf-8")
+        (app_root / "opticbench" / "version.json").write_text(json.dumps({"version": "0.3.0"}), encoding="utf-8")
+        (app_root / "web" / "index.html").write_text("<h1>v1</h1>", encoding="utf-8")
+        (app_root / "data" / "catalog.sqlite").write_text("USER_CATALOG_KEEP", encoding="utf-8")
+        (app_root / ".venv" / "marker.txt").write_text("USER_VENV_KEEP", encoding="utf-8")
+
+        mgr = UpdateManager(app_root)
+
+        # Reject Zip-Slip
+        evil_zip = _make_zip({"../escape.txt": b"pwn", "opticbench/server.py": b"x", "web/index.html": b"x"})
+        r_evil = mgr.apply_zip_package(evil_zip, install_deps=False)
+        assert r_evil["ok"] is False and "越界" in r_evil["error"]
+
+        # Reject non-OpticBench ZIP
+        bad_zip = _make_zip({"readme.txt": b"hello"})
+        r_bad = mgr.apply_zip_package(bad_zip, install_deps=False)
+        assert r_bad["ok"] is False and "缺少核心文件" in r_bad["error"]
+
+        # Valid wrapped ZIP (like OpticBench-main/...) updates code & version while NEVER overwriting data/ or .venv/
+        good_zip = _make_zip(
+            {
+                "OpticBench-v0.3.1/opticbench/server.py": b"# v2\n",
+                "OpticBench-v0.3.1/opticbench/version.json": json.dumps({"version": "0.3.1", "notes": "New"}).encode("utf-8"),
+                "OpticBench-v0.3.1/web/index.html": b"<h1>v2</h1>",
+                "OpticBench-v0.3.1/data/catalog.sqlite": b"SHOULD_BE_IGNORED",
+                "OpticBench-v0.3.1/.venv/marker.txt": b"SHOULD_BE_IGNORED",
+            }
+        )
+        r_good = mgr.apply_zip_package(good_zip, filename="OpticBench-update-v0.3.1.zip", install_deps=False)
+        assert r_good["ok"] is True and r_good["updated"] is True
+        assert r_good["new_version"] == "0.3.1" and r_good["restart_required"] is True
+        assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v2\n"
+        assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
+        assert (app_root / ".venv" / "marker.txt").read_text(encoding="utf-8") == "USER_VENV_KEEP"
+
+        # 3. Static read-only HTTP manifest feed (`latest.json`) with SHA-256 tamper rejection & valid upgrade
+        v32_zip = _make_zip(
+            {
+                "opticbench/server.py": b"# v3\n",
+                "opticbench/version.json": json.dumps({"version": "0.3.2"}).encode("utf-8"),
+                "web/index.html": b"<h1>v3</h1>",
+            }
+        )
+        v32_sha = hashlib.sha256(v32_zip).hexdigest()
+        feed_url = "https://updates.example.org/opticbench/latest.json"
+        mgr_feed = UpdateManager(app_root, feed_url_getter=lambda: feed_url)
+
+        bad_manifest = json.dumps(
+            {
+                "version": "0.3.2",
+                "package_url": "OpticBench-update-v0.3.2.zip",
+                "sha256": "0" * 64,
+            }
+        ).encode("utf-8")
+
+        def _fake_get_bad(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+            return bad_manifest if url.endswith("latest.json") else v32_zip
+
+        with patch("opticbench.updater._http_get_bounded", side_effect=_fake_get_bad):
+            chk = mgr_feed.check_for_updates()
+            assert chk["ok"] is True and chk["mode"] == "feed" and chk["has_update"] is True
+            app_tampered = mgr_feed.apply_update(install_deps=False)
+            assert app_tampered["ok"] is False and "SHA-256" in app_tampered["error"]
+
+        good_manifest = json.dumps(
+            {
+                "version": "0.3.2",
+                "released_at": "2026-12-10",
+                "notes": "Static feed upgrade",
+                "package_url": "OpticBench-update-v0.3.2.zip",
+                "sha256": v32_sha,
+            }
+        ).encode("utf-8")
+
+        def _fake_get_good(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+            return good_manifest if url.endswith("latest.json") else v32_zip
+
+        with patch("opticbench.updater._http_get_bounded", side_effect=_fake_get_good):
+            app_ok = mgr_feed.apply_update(install_deps=False)
+            assert app_ok["ok"] is True and app_ok["updated"] is True and app_ok["new_version"] == "0.3.2"
+            assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v3\n"
+            assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
+
+    # 4. API token enforcement for new LensBench & universal updater endpoints
+    client = TestClient(srv.app)
+    r_lb_get = client.get("/api/settings/lensbench")
+    assert r_lb_get.status_code == 200 and r_lb_get.json()["ok"] is True
+    for ep in ("/api/settings/lensbench", "/api/settings/lensbench/scan", "/api/system/update/config", "/api/system/update/upload"):
+        r_no_tok = client.post(ep)
+        assert r_no_tok.status_code == 403, f"{ep} must require session token, got {r_no_tok.status_code}"
+
+    print("[PASS] Feature: LensBench whole-disk discovery, static feed SHA-256 check & offline ZIP upgrade verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -931,6 +1090,7 @@ def main() -> None:
     test_9_codex_v3_re_audit_fixes()
     test_10_web_catalog_plan_a_extraction()
     test_11_self_updater_and_security()
+    test_12_lensbench_discovery_and_universal_updater()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 
