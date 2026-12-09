@@ -114,18 +114,19 @@ python run_opticbench.py
 
 ---
 
-## 日常更新（开源只读、免 Git / 不依赖 GitHub）
+## 日常更新（开箱一键更新 · 免 Git · 国内镜像自动回退）
 
-普通使用终端**完全不需要安装 Git，也不需要登录任何源码仓库账号**，点击顶部右侧的 **版本状态胶囊按钮** 支持 3 种只读安全更新方式（全程严格保护本地 `data/` 与 `.venv/`）：
+普通用户**无需安装 Git、无需登录账号、也无需手动配置更新地址**，点击顶部右侧的 **版本状态胶囊按钮** 即可像常规桌面软件一样一键更新（全程严格保护本地 `data/` 与 `.venv/`）：
 
-- **方式 1：离线更新包一键升级（推荐，任意环境通用）**：点击「📦 导入更新包 (.zip)」，直接选择新版 `OpticBench-update-v*.zip` 或发行包即可自动校验并原地热更新、平滑重启。
-- **方式 2：只读静态更新源（HTTP/HTTPS `latest.json`）**：在更新弹窗填入任意兼容 `latest.json` 规范的静态发布地址（自建服务器、CDN、OSS 或任意开源托管镜像），自动校验 SHA-256 并下载更新。
-- **方式 3：开发者 Git 同步**：仅当目录本身是 `.git` 克隆时自动启用，支持 `git pull --ff-only` 快进拉取。
+- **默认一键在线更新（GitHub Releases + 国内加速镜像自动回退）**：点击「🔍 检查更新」→「⬇ 一键下载更新」→「↻ 立即重启应用生效」。软件先尝试直连 GitHub Releases，若超时或受限会自动切换国内加速镜像（`ghfast.top` / `gh-proxy.com` / `ghproxy.net`）下载并强制校验 SHA-256。
+- **离线更新包升级（断网/内测兜底）**：在更新弹窗展开「⚙ 高级选项」→「📦 选择本地更新包 (.zip)」，可直接导入 `OpticBench-update-v*.zip` 原地热更新，也可填入自定义静态 `latest.json` 地址。
 
-> 开发者构建发版包与 `latest.json` 清单：
+> **维护者自动发版**：已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，更新 `opticbench/version.json` 版本号并推送标签即可全自动构建并发布 GitHub Release：
 > ```powershell
-> python scripts/build_release.py
+> git tag v0.3.1
+> git push origin main --tags
 > ```
+> 本地手工构建三件套（完整包 + 轻量更新包 + `latest.json`）：`python scripts/build_release.py`。
 
 ---
 

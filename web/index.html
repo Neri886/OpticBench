@@ -1163,7 +1163,7 @@
     <div class="card w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-700 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
-          <span class="font-semibold text-sm text-sky-300">🔄 版本检测与本地安全更新</span>
+          <span class="font-semibold text-sm text-sky-300">🔄 版本检测与一键安全更新</span>
           <span id="updateModeBadge" class="badge bg-slate-800 text-slate-300 shrink-0">读取中</span>
         </div>
         <button type="button" onclick="closeUpdateModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
@@ -1176,28 +1176,16 @@
             <div id="updateLocalSubject" class="text-[11px] text-slate-400 break-words">—</div>
           </div>
           <div class="card-sub p-2.5 space-y-1">
-            <div class="text-[11px] font-semibold text-emerald-300">☁ 更新源状态</div>
-            <div id="updateRemoteStatus" class="text-slate-200 leading-relaxed break-words">点击下方「检查更新」或导入离线更新包</div>
+            <div class="text-[11px] font-semibold text-emerald-300">☁ 官方发布状态</div>
+            <div id="updateRemoteStatus" class="text-slate-200 leading-relaxed break-words">点击下方「检查更新」自动检测最新发行版（支持国内镜像自动回退）</div>
             <div id="updateRepoLinkWrap" class="text-[11px] text-slate-400"></div>
-          </div>
-        </div>
-
-        <!-- Generic Open-Source Static Feed URL (Read-only, No GitHub/Git Required) -->
-        <div class="card-sub p-2.5 space-y-1.5">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] font-semibold text-slate-200">🌐 在线只读静态更新源（可选，无需 Git / 无仓库写权限）</span>
-            <span class="text-[10px] text-slate-400">支持任意 HTTP/HTTPS latest.json</span>
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <input id="updateFeedUrlInput" type="text" class="inp flex-1 min-w-[220px] font-mono text-xs" placeholder="例如 https://your-host.example/opticbench/latest.json（留空则仅用离线包或本地 Git）" />
-            <button id="btnSaveFeedUrl" type="button" onclick="saveUpdateFeedUrl()" class="btn btn-ghost text-xs">保存源</button>
           </div>
         </div>
 
         <div id="updateMessageBanner" class="hidden rounded-lg p-2.5 text-xs leading-relaxed border"></div>
 
         <div id="updateCommitsWrap" class="hidden space-y-1.5">
-          <div class="text-[11px] font-semibold text-amber-300">📋 待更新内容</div>
+          <div class="text-[11px] font-semibold text-amber-300">📋 新版本更新内容</div>
           <div id="updateCommitsList" class="border border-slate-800 rounded-lg bg-slate-950/70 divide-y divide-slate-800/70 max-h-52 overflow-y-auto"></div>
         </div>
 
@@ -1206,24 +1194,43 @@
           <pre id="updateChangedFiles" class="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300 max-h-40 overflow-y-auto font-mono"></pre>
         </div>
 
-        <div id="updateArchiveGuide" class="hidden rounded-lg p-3 bg-slate-950 border border-slate-700 space-y-1.5 text-[11px] text-slate-300">
-          <div class="font-semibold text-sky-300">免 Git 安全升级方式（推荐开源分发）</div>
-          <div>1. 点击下方 <span class="text-emerald-300 font-semibold">「📦 导入更新包 (.zip)」</span>，直接选择新版发布包即可原地热升级，无需 Git 也不需要任何代码仓库权限；</div>
-          <div>2. 或在上方填入任意开源镜像 / 自建服务器的只读 <span class="font-mono text-sky-300">latest.json</span> 静态更新源地址，即可一键校验 SHA-256 并自动更新。</div>
+        <div id="updateArchiveGuide" class="hidden rounded-lg p-2.5 bg-slate-950 border border-slate-700 text-[11px] text-slate-300">
+          未配置默认发布仓库，可在下方展开「高级选项」填入自定义更新源或直接导入离线 <span class="font-mono text-sky-300">.zip</span> 更新包。
         </div>
+
+        <!-- Collapsible Advanced Options (Offline ZIP / Custom Feed URL) -->
+        <details id="updateAdvancedDetails" class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[11px]">
+          <summary class="cursor-pointer select-none text-slate-400 hover:text-slate-200 font-medium">
+            ⚙ 高级选项：离线更新包 (.zip) 导入 / 自定义静态更新源
+          </summary>
+          <div class="mt-2.5 space-y-2.5 border-t border-slate-800 pt-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-slate-300">断网或内测阶段可直接导入本地更新包：</span>
+              <div>
+                <input id="updateZipFileInput" type="file" accept=".zip" class="hidden" onchange="uploadUpdateZipPackage(this)" />
+                <button id="btnUploadUpdateZip" type="button" onclick="document.getElementById('updateZipFileInput').click()" class="btn btn-ghost text-xs">📦 选择本地更新包 (.zip)</button>
+              </div>
+            </div>
+            <div class="space-y-1">
+              <div class="text-slate-400">自定义只读静态更新源（覆盖默认的 GitHub Releases + 国内镜像）：</div>
+              <div class="flex flex-wrap gap-2">
+                <input id="updateFeedUrlInput" type="text" class="inp flex-1 min-w-[220px] font-mono text-xs" placeholder="留空使用默认 GitHub Releases（自动国内镜像回退）" />
+                <button id="btnSaveFeedUrl" type="button" onclick="saveUpdateFeedUrl()" class="btn btn-ghost text-xs">保存</button>
+              </div>
+            </div>
+          </div>
+        </details>
 
         <div class="text-[11px] text-slate-400 flex items-center gap-1.5">
           <span>🛡</span>
-          <span>安全保护：全程只读下载并校验完整性，绝不触碰本地 <code class="text-slate-300">data/</code>（镜头库、加密 API 密钥、设置与日志）及 <code class="text-slate-300">.venv/</code>。</span>
+          <span>免 Git · 纯只读下载 · 严格校验 SHA-256；绝不触碰本地 <code class="text-slate-300">data/</code>（镜头库、加密密钥、设置）与 <code class="text-slate-300">.venv/</code>。</span>
         </div>
       </div>
       <div class="p-3 border-t border-slate-700 bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <button id="btnCheckUpdates" type="button" onclick="checkForUpdatesNow()" class="btn btn-ghost text-xs">🔍 检查更新</button>
-          <button id="btnApplyUpdates" type="button" onclick="applyUpdatesNow()" class="btn btn-emerald text-xs hidden" disabled>⬇ 一键更新</button>
-          <input id="updateZipFileInput" type="file" accept=".zip" class="hidden" onchange="uploadUpdateZipPackage(this)" />
-          <button id="btnUploadUpdateZip" type="button" onclick="document.getElementById('updateZipFileInput').click()" class="btn btn-ghost text-xs">📦 导入更新包 (.zip)</button>
-          <button id="btnRestartApp" type="button" onclick="restartAppAfterUpdate()" class="btn btn-primary text-xs hidden">↻ 重启应用生效</button>
+          <button id="btnApplyUpdates" type="button" onclick="applyUpdatesNow()" class="btn btn-emerald text-xs hidden" disabled>⬇ 一键下载更新</button>
+          <button id="btnRestartApp" type="button" onclick="restartAppAfterUpdate()" class="btn btn-primary text-xs hidden">↻ 立即重启应用生效</button>
         </div>
         <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-400 select-none cursor-pointer">
           <input id="updateInstallDepsCb" type="checkbox" class="accent-sky-500" checked />

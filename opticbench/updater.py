@@ -38,10 +38,64 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 
 DEFAULT_REPO_WEB_URL = ""
+DEFAULT_GH_MIRRORS: tuple[tuple[str, str], ...] = (
+    ("", "GitHub 直连"),
+    ("https://ghfast.top/", "国内镜像 (ghfast.top)"),
+    ("https://gh-proxy.com/", "国内镜像 (gh-proxy.com)"),
+    ("https://ghproxy.net/", "国内镜像 (ghproxy.net)"),
+)
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_UPDATE_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB
 PROTECTED_TOP_DIRS = frozenset({"data", ".git", ".venv", "venv", "dist", "__pycache__"})
 REQUIRED_SIGNATURES = ("opticbench/server.py", "web/index.html")
+
+
+def _get_gh_mirror_routes() -> list[tuple[str, str]]:
+    """Return ordered (prefix, label) routes: direct GitHub first, then China mirror fallbacks."""
+    env_raw = os.environ.get("OPTICBENCH_GH_MIRRORS", "").strip()
+    if not env_raw:
+        return list(DEFAULT_GH_MIRRORS)
+    routes: list[tuple[str, str]] = [("", "GitHub 直连")]
+    for item in env_raw.split(","):
+        p = item.strip()
+        if not p:
+            continue
+        if not p.endswith("/"):
+            p += "/"
+        host = urlsplit(p).netloc or p
+        routes.append((p, f"自定义镜像 ({host})"))
+    return routes
+
+
+def _build_github_release_routes(
+    repo: str,
+    asset_or_url: str,
+    *,
+    preferred_prefix: str | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build ordered (download_url, channel_label, mirror_prefix) candidates for a GitHub Release asset."""
+    clean_repo = (repo or "").strip().strip("/")
+    raw = (asset_or_url or "").strip()
+    if raw.startswith(("http://", "https://")):
+        base_url = raw
+    else:
+        base_url = f"https://github.com/{clean_repo}/releases/latest/download/{raw.lstrip('/')}"
+
+    routes = _get_gh_mirror_routes()
+    # If caller already found a working mirror during manifest check, try that mirror first for the ZIP
+    if preferred_prefix is not None:
+        routes.sort(key=lambda r: (0 if r[0] == preferred_prefix else 1))
+
+    out: list[tuple[str, str, str]] = []
+    for prefix, label in routes:
+        if prefix and not base_url.startswith("https://github.com/"):
+            # Only wrap genuine github.com URLs with GitHub mirror prefixes
+            continue
+        url = f"{prefix}{base_url}" if prefix else base_url
+        out.append((url, label, prefix))
+    if not out:
+        out.append((base_url, "直连下载", ""))
+    return out
 
 
 def _sanitize_remote_url(raw_url: str) -> str:
@@ -84,6 +138,7 @@ def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> di
         "version": fallback_version,
         "channel": "stable",
         "released_at": "",
+        "release_repo": "",
         "notes": "",
     }
     if vfile.is_file():
@@ -96,6 +151,8 @@ def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> di
                     meta["channel"] = str(raw["channel"]).strip()
                 if raw.get("released_at"):
                     meta["released_at"] = str(raw["released_at"]).strip()
+                if raw.get("release_repo"):
+                    meta["release_repo"] = str(raw["release_repo"]).strip().strip("/")
                 if raw.get("notes"):
                     meta["notes"] = str(raw["notes"]).strip()
         except Exception:
@@ -243,12 +300,20 @@ class UpdateManager:
         """Pure local read-only version inspection (never touches network)."""
         vmeta = read_version_metadata(self.root_dir, fallback_version=self.app_version)
         feed_url = self.get_feed_url()
+        release_repo = vmeta.get("release_repo", "")
+        default_mode = "feed" if feed_url else ("release" if release_repo else "archive")
+        default_remote = (
+            _sanitize_remote_url(feed_url)
+            if feed_url
+            else (f"https://github.com/{release_repo}/releases" if release_repo else self.repo_web_url)
+        )
         base: dict[str, Any] = {
             "app_version": vmeta["version"],
             "channel": vmeta["channel"],
             "released_at": vmeta["released_at"],
+            "release_repo": release_repo,
             "version_notes": vmeta["notes"],
-            "mode": "feed" if feed_url else "archive",
+            "mode": default_mode,
             "feed_url": _sanitize_remote_url(feed_url) if feed_url else "",
             "git_available": shutil.which("git") is not None,
             "has_git_dir": (self.root_dir / ".git").exists(),
@@ -259,7 +324,7 @@ class UpdateManager:
             "local_subject": vmeta["notes"] or None,
             "dirty": False,
             "dirty_files": [],
-            "remote_url": _sanitize_remote_url(feed_url) if feed_url else self.repo_web_url,
+            "remote_url": default_remote,
             "has_origin": False,
         }
         if not self._is_git_repo():
@@ -282,9 +347,16 @@ class UpdateManager:
         rc_r, raw_remote, _ = self._run_git(["remote", "get-url", "origin"], timeout_s=5.0)
         clean_remote = _sanitize_remote_url(raw_remote) if rc_r == 0 and raw_remote else self.repo_web_url
 
+        # Prefer explicit custom feed -> built-in GitHub Releases (read-only) -> git repo
+        eff_mode = "feed" if feed_url else ("release" if release_repo else "git")
+        eff_remote = (
+            _sanitize_remote_url(feed_url)
+            if feed_url
+            else (f"https://github.com/{release_repo}/releases" if release_repo else clean_remote)
+        )
         base.update(
             {
-                "mode": "feed" if feed_url else "git",
+                "mode": eff_mode,
                 "branch": branch if rc_b == 0 else "main",
                 "local_sha": full_sha,
                 "local_short_sha": short_sha or full_sha[:7],
@@ -292,7 +364,7 @@ class UpdateManager:
                 "local_subject": local_subject.strip() or vmeta["notes"],
                 "dirty": bool(dirty_files),
                 "dirty_files": dirty_files,
-                "remote_url": _sanitize_remote_url(feed_url) if feed_url else clean_remote,
+                "remote_url": eff_remote,
                 "has_origin": rc_r == 0 and bool(raw_remote),
             }
         )
@@ -314,48 +386,43 @@ class UpdateManager:
         }
 
     # ------------------------------------------------------------------
-    # Static HTTP/HTTPS Manifest Feed (`latest.json`) — GitHub-free, read-only
+    # Static Manifest Feed & Built-in GitHub Releases + China Mirror Fallback
     # ------------------------------------------------------------------
-    def _check_static_feed_unlocked(self, feed_url: str, local: dict[str, Any], *, timeout_s: float = 20.0) -> dict[str, Any]:
-        checked_at = time.time()
-        try:
-            raw = _http_get_bounded(feed_url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=timeout_s)
-            manifest = json.loads(raw.decode("utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("更新清单 JSON 必须是对象")
-        except Exception as exc:
-            res = {
-                "ok": False,
-                "mode": "feed",
-                "checked_at": checked_at,
-                "has_update": False,
-                "can_auto_update": False,
-                "local": local,
-                "feed_url": _sanitize_remote_url(feed_url),
-                "error": f"读取静态更新源失败：{exc}",
-            }
-            with self._state_lock:
-                self._last_check = res
-            return res
-
+    def _parse_manifest_result(
+        self,
+        manifest: dict[str, Any],
+        *,
+        mode: str,
+        feed_url: str,
+        local: dict[str, Any],
+        checked_at: float,
+        channel_label: str = "",
+        mirror_prefix: str = "",
+        release_repo: str = "",
+    ) -> dict[str, Any]:
         remote_ver = str(manifest.get("version") or "").strip()
         pkg_raw = str(manifest.get("package_url") or manifest.get("package_name") or "").strip()
         if not remote_ver or not pkg_raw:
             res = {
                 "ok": False,
-                "mode": "feed",
+                "mode": mode,
                 "checked_at": checked_at,
                 "has_update": False,
                 "can_auto_update": False,
                 "local": local,
                 "feed_url": _sanitize_remote_url(feed_url),
+                "channel_label": channel_label,
                 "error": "更新清单缺少必填字段（version / package_url）",
             }
             with self._state_lock:
                 self._last_check = res
             return res
 
-        package_url = urljoin(feed_url, pkg_raw)
+        if mode == "release" and release_repo and not pkg_raw.startswith(("http://", "https://")):
+            canonical_pkg_url = f"https://github.com/{release_repo}/releases/latest/download/{pkg_raw.lstrip('/')}"
+        else:
+            canonical_pkg_url = urljoin(feed_url, pkg_raw)
+
         sha256 = str(manifest.get("sha256") or "").strip().lower()
         released_at = str(manifest.get("released_at") or "").strip()
         notes = str(manifest.get("notes") or "").strip()
@@ -378,23 +445,26 @@ class UpdateManager:
 
         local_ver = str(local.get("app_version") or "0.0.0")
         has_update = _is_newer_version(remote_ver, local_ver)
+        ch_suffix = f" · 通道：{channel_label}" if channel_label else ""
         msg = (
-            f"发现新版本 v{remote_ver}（当前 v{local_ver}），可一键只读下载更新。"
+            f"发现新版本 v{remote_ver}（当前 v{local_ver}{ch_suffix}），可一键只读下载更新。"
             if has_update
-            else f"已是最新版本（当前 v{local_ver}，远程 v{remote_ver}）。"
+            else f"已是最新版本（当前 v{local_ver}，远程 v{remote_ver}{ch_suffix}）。"
         )
         res = {
             "ok": True,
-            "mode": "feed",
+            "mode": mode,
             "checked_at": checked_at,
             "local": local,
             "feed_url": _sanitize_remote_url(feed_url),
+            "channel_label": channel_label,
+            "_mirror_prefix": mirror_prefix,
             "remote_version": remote_ver,
             "remote_short_sha": f"v{remote_ver}",
             "remote_date": released_at,
             "remote_subject": notes,
-            "package_url": _sanitize_remote_url(package_url),
-            "_raw_package_url": package_url,
+            "package_url": _sanitize_remote_url(canonical_pkg_url),
+            "_raw_package_url": canonical_pkg_url,
             "sha256": sha256,
             "behind_count": 1 if has_update else 0,
             "ahead_count": 0,
@@ -407,6 +477,123 @@ class UpdateManager:
         with self._state_lock:
             self._last_check = {k: v for k, v in res.items() if not k.startswith("_")}
         return res
+
+    def _check_static_feed_unlocked(self, feed_url: str, local: dict[str, Any], *, timeout_s: float = 20.0) -> dict[str, Any]:
+        checked_at = time.time()
+        try:
+            raw = _http_get_bounded(feed_url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=timeout_s)
+            manifest = json.loads(raw.decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("更新清单 JSON 必须是对象")
+        except Exception as exc:
+            res = {
+                "ok": False,
+                "mode": "feed",
+                "checked_at": checked_at,
+                "has_update": False,
+                "can_auto_update": False,
+                "local": local,
+                "feed_url": _sanitize_remote_url(feed_url),
+                "error": f"读取静态更新源失败：{exc}",
+            }
+            with self._state_lock:
+                self._last_check = res
+            return res
+
+        return self._parse_manifest_result(
+            manifest,
+            mode="feed",
+            feed_url=feed_url,
+            local=local,
+            checked_at=checked_at,
+            channel_label="自定义静态源",
+        )
+
+    def _check_github_release_unlocked(
+        self,
+        release_repo: str,
+        local: dict[str, Any],
+        *,
+        timeout_s: float = 18.0,
+    ) -> dict[str, Any]:
+        checked_at = time.time()
+        routes = _build_github_release_routes(release_repo, "latest.json")
+        per_try = max(4.0, min(8.0, timeout_s / max(1, len(routes))))
+        errors: list[str] = []
+        saw_404 = False
+
+        for url, label, prefix in routes:
+            try:
+                raw = _http_get_bounded(url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=per_try)
+                manifest = json.loads(raw.decode("utf-8"))
+                if not isinstance(manifest, dict) or not manifest.get("version"):
+                    raise ValueError("返回内容不是有效的 latest.json 清单")
+                return self._parse_manifest_result(
+                    manifest,
+                    mode="release",
+                    feed_url=f"https://github.com/{release_repo}/releases",
+                    local=local,
+                    checked_at=checked_at,
+                    channel_label=label,
+                    mirror_prefix=prefix,
+                    release_repo=release_repo,
+                )
+            except Exception as exc:
+                msg_e = str(exc)
+                if "HTTP 404" in msg_e:
+                    saw_404 = True
+                errors.append(f"{label}: {msg_e}")
+
+        if saw_404:
+            err_msg = (
+                f"未检测到已发布的公开 Release（{release_repo}）。"
+                "若仓库当前仍为私有（Private）或尚未发布首个 Release，请在 GitHub 公开仓库并发布版本后重试；"
+                "也可点下方「高级选项 → 导入更新包 (.zip)」离线升级。"
+            )
+        else:
+            err_msg = f"GitHub 直连与国内加速镜像均未能连通（{'；'.join(errors[:3])}）。可稍后重试或使用离线 .zip 更新包。"
+        res = {
+            "ok": False,
+            "mode": "release",
+            "checked_at": checked_at,
+            "has_update": False,
+            "can_auto_update": False,
+            "local": local,
+            "feed_url": f"https://github.com/{release_repo}/releases",
+            "error": err_msg,
+        }
+        with self._state_lock:
+            self._last_check = res
+        return res
+
+    def _download_github_release_zip(
+        self,
+        release_repo: str,
+        canonical_pkg_url: str,
+        *,
+        preferred_prefix: str = "",
+        expected_sha256: str = "",
+        timeout_s: float = 90.0,
+    ) -> tuple[bytes, str]:
+        routes = _build_github_release_routes(
+            release_repo,
+            canonical_pkg_url,
+            preferred_prefix=preferred_prefix,
+        )
+        per_try = max(15.0, min(45.0, timeout_s))
+        errors: list[str] = []
+        exp = (expected_sha256 or "").strip().lower()
+        for url, label, _ in routes:
+            try:
+                data = _http_get_bounded(url, max_bytes=MAX_UPDATE_ZIP_BYTES, timeout_s=per_try)
+                if exp:
+                    actual = hashlib.sha256(data).hexdigest().lower()
+                    if actual != exp:
+                        raise ValueError(f"SHA-256 不匹配（期望 {exp[:12]}...，实际 {actual[:12]}...）")
+                return data, label
+            except Exception as exc:
+                errors.append(f"{label}: {exc}")
+        raise RuntimeError(f"所有下载通道均失败（{'；'.join(errors[:3])}）")
 
     def _sync_pip_deps(self, *, timeout_s: float = 90.0) -> tuple[bool, str]:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -560,6 +747,14 @@ class UpdateManager:
             if feed_url:
                 res = self._check_static_feed_unlocked(feed_url, local, timeout_s=timeout_s)
                 res.pop("_raw_package_url", None)
+                res.pop("_mirror_prefix", None)
+                return res
+
+            release_repo = str(local.get("release_repo") or "").strip()
+            if release_repo:
+                res = self._check_github_release_unlocked(release_repo, local, timeout_s=timeout_s)
+                res.pop("_raw_package_url", None)
+                res.pop("_mirror_prefix", None)
                 return res
 
             checked_at = time.time()
@@ -728,6 +923,40 @@ class UpdateManager:
                     )
                 except Exception as exc:
                     return {"ok": False, "error": f"下载或应用静态更新包失败：{exc}"}
+
+            release_repo = str(local.get("release_repo") or "").strip()
+            if release_repo:
+                chk = self._check_github_release_unlocked(release_repo, local, timeout_s=min(timeout_s, 20.0))
+                if not chk.get("ok"):
+                    return {"ok": False, "error": chk.get("error") or "无法获取最新 Release 清单"}
+                if not chk.get("has_update"):
+                    return {
+                        "ok": True,
+                        "mode": "release",
+                        "updated": False,
+                        "local": local,
+                        "message": chk.get("message") or "本地已是最新版本，无需更新。",
+                    }
+                pkg_url = str(chk.get("_raw_package_url") or "")
+                if not pkg_url:
+                    return {"ok": False, "error": "Release 更新清单未提供有效的更新包地址"}
+                try:
+                    zip_bytes, used_channel = self._download_github_release_zip(
+                        release_repo,
+                        pkg_url,
+                        preferred_prefix=str(chk.get("_mirror_prefix") or ""),
+                        expected_sha256=str(chk.get("sha256") or ""),
+                        timeout_s=timeout_s,
+                    )
+                    return self._apply_zip_bytes_unlocked(
+                        zip_bytes,
+                        source_label=f"{used_channel} v{chk.get('remote_version', '')}",
+                        expected_sha256=str(chk.get("sha256") or ""),
+                        install_deps=install_deps,
+                        timeout_s=timeout_s,
+                    )
+                except Exception as exc:
+                    return {"ok": False, "error": f"下载或应用 Release 更新包失败：{exc}"}
 
             if local["mode"] != "git":
                 return {

@@ -1068,6 +1068,58 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
             assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v3\n"
             assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
 
+        # 3b. Built-in GitHub Releases + China mirror auto-fallback (direct timeout -> ghfast.top -> SHA-256 verified)
+        (app_root / "opticbench" / "version.json").write_text(
+            json.dumps({"version": "0.3.2", "release_repo": "example/OpticBench"}),
+            encoding="utf-8",
+        )
+        v33_zip = _make_zip(
+            {
+                "opticbench/server.py": b"# v4-mirror\n",
+                "opticbench/version.json": json.dumps({"version": "0.3.3", "release_repo": "example/OpticBench"}).encode("utf-8"),
+                "web/index.html": b"<h1>v4</h1>",
+            }
+        )
+        v33_sha = hashlib.sha256(v33_zip).hexdigest()
+        v33_manifest = json.dumps(
+            {
+                "version": "0.3.3",
+                "released_at": "2026-12-11",
+                "notes": "Mirror fallback release",
+                "package_url": "OpticBench-update-v0.3.3.zip",
+                "sha256": v33_sha,
+            }
+        ).encode("utf-8")
+        tried_urls: list[str] = []
+
+        def _fake_mirror_get(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+            tried_urls.append(url)
+            # Simulate direct github.com timeout/blocked
+            if url.startswith("https://github.com/"):
+                raise RuntimeError("timed out")
+            # First mirror serves manifest fine; for ZIP, simulate ghfast.top serving corrupted bytes -> fallback to gh-proxy.com!
+            if url.endswith("latest.json"):
+                return v33_manifest
+            if "ghfast.top" in url:
+                return b"CORRUPTED_PROXY_HTML"
+            if "gh-proxy.com" in url:
+                return v33_zip
+            raise RuntimeError("unreachable")
+
+        mgr_rel = UpdateManager(app_root)
+        assert mgr_rel.get_local_info()["mode"] == "release"
+        with patch("opticbench.updater._http_get_bounded", side_effect=_fake_mirror_get):
+            chk_m = mgr_rel.check_for_updates()
+            assert chk_m["ok"] is True and chk_m["mode"] == "release" and chk_m["has_update"] is True
+            assert "ghfast.top" in chk_m["channel_label"]
+            app_m = mgr_rel.apply_update(install_deps=False)
+            assert app_m["ok"] is True and app_m["updated"] is True and app_m["new_version"] == "0.3.3"
+            assert "gh-proxy.com" in app_m["source"]
+            assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v4-mirror\n"
+            assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
+        assert any(u.startswith("https://github.com/") for u in tried_urls)
+        assert any("ghfast.top" in u for u in tried_urls) and any("gh-proxy.com" in u for u in tried_urls)
+
     # 4. API token enforcement for new LensBench & universal updater endpoints
     client = TestClient(srv.app)
     r_lb_get = client.get("/api/settings/lensbench")
