@@ -9,7 +9,7 @@
 ## 环境要求
 
 - **操作系统**：Windows 10 / 11（桌面模式依赖系统自带 Edge WebView2）
-- **Python**：3.10 – 3.12（推荐 **Python 3.12**，安装时务必勾选 **Add python.exe to PATH**）
+- **Python**：**原生兼容 Python 3.10（含 3.10.11）– 3.12**（若本机已有 3.10+ / Conda 环境且受安全策略限制无法升级，无需升级，直接复用即可；若未加入 PATH，可通过环境变量 `OPTICBENCH_PYTHON` 指定 `python.exe` / `pythonw.exe` 路径）
 - **Git**（推荐）：用于拉取代码与界面顶部「一键检测更新」
 - **仿真引擎**（按需配置，可独立使用）：
   - **LensBench**（推荐日常仿真与快速扫描）：默认路径 `E:\LensBench\bridge\lb.exe`，可通过环境变量 `LENSBENCH_EXE` 指定自定义位置
@@ -133,7 +133,7 @@ python run_opticbench.py
 
 | 现象 / 报错信息 | 常见原因 | 解决方法 |
 | --- | --- | --- |
-| 弹出 Windows Script Host 错误 **`80070002`** / 系统找不到指定的文件 | 找不到 `pythonw.exe`（未安装 Python 或未加入 PATH） | 安装 Python 3.12（勾选 Add to PATH），重开终端执行 `where.exe pythonw` 确认有输出 |
+| 弹出 Windows Script Host 错误 **`80070002`** 或 **`Python Not Found`** | 找不到 `pythonw.exe`（未安装 Python，或受限主机上的已有 Python 3.10+ / Conda 未加入 PATH） | 1. 新机安装 Python 3.10–3.12 并勾选 Add to PATH；<br>2. 受限服务器若已有 Python（如 3.10.11 / Conda），直接执行 `setx OPTICBENCH_PYTHON "你的路径\pythonw.exe"`，无需升级即可双击启动 |
 | 启动异常：**`No module named 'uvicorn'`**（或 `fastapi` / `webview`） | 1. 尚未安装依赖；<br>2. 本机装了多个 Python，`pip` 装到的环境与 `OpticBench.vbs` 调用的 `pythonw.exe` 不是同一个 | 先运行 `where.exe pythonw` 记下第一行路径，再用该路径同目录的 `python.exe` 安装依赖，例如：<br>`& "C:\...\Python312\python.exe" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt` |
 | 界面提示**连接不上 LensBench** | 未配置 `LENSBENCH_EXE`，或只拷贝了 `lb.exe` 漏掉 `bridge/` 下其他文件 | 确认 `bridge/` 完整目录存在，执行 `setx LENSBENCH_EXE "你的路径\bridge\lb.exe"` 后重启 OpticBench |
 | 首次连接 LensBench 等待时间较长（约 30–60 秒） | LensBench 冷启动首次预热 | 正常现象，界面会显示实时预热秒数，完成后后续仿真秒级响应 |
