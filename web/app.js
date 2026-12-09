@@ -4879,7 +4879,7 @@ function _renderUpdateCapsule() {
 
   if (chk && chk.has_update) {
     dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
-    lbl.textContent = chk.mode === "feed" && chk.remote_version
+    lbl.textContent = (chk.mode === "release" || chk.mode === "feed") && chk.remote_version
       ? `新版本 v${chk.remote_version}`
       : `有 ${chk.behind_count || 1} 个更新`;
     btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/80 border border-emerald-500 text-xs text-emerald-200 hover:text-white transition";
@@ -4894,7 +4894,7 @@ function _renderUpdateCapsule() {
   }
 
   const verTag = local.app_version ? ` v${local.app_version}` : "";
-  dot.className = (local.mode === "feed" || local.mode === "git")
+  dot.className = (local.mode === "release" || local.mode === "feed" || local.mode === "git")
     ? "w-2 h-2 rounded-full bg-emerald-500/80"
     : "w-2 h-2 rounded-full bg-sky-500/80";
   lbl.textContent = `更新${verTag}`;
@@ -4940,12 +4940,14 @@ function _renderUpdateModalBody() {
   const btnRestart = document.getElementById("btnRestartApp");
 
   if (modeBadge) {
-    if (local.mode === "feed") {
-      modeBadge.textContent = "只读静态源";
+    if (local.mode === "release") {
+      modeBadge.textContent = chk && chk.channel_label ? `Releases · ${chk.channel_label}` : "GitHub Releases + 国内镜像";
+    } else if (local.mode === "feed") {
+      modeBadge.textContent = "自定义只读源";
     } else if (local.mode === "git") {
       modeBadge.textContent = `Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`;
     } else {
-      modeBadge.textContent = "离线包 / 独立部署";
+      modeBadge.textContent = "离线包模式";
     }
   }
   if (verEl) {
@@ -4975,19 +4977,20 @@ function _renderUpdateModalBody() {
     }
   }
   if (archiveGuide) {
-    archiveGuide.classList.toggle("hidden", local.mode === "feed" || local.mode === "git");
+    archiveGuide.classList.toggle("hidden", local.mode === "release" || local.mode === "feed" || local.mode === "git");
   }
 
   if (remEl) {
     if (!chk) {
       remEl.textContent = local.mode === "archive"
-        ? "未配置在线更新源；可直接点击「导入更新包 (.zip)」离线升级。"
-        : "尚未联网检查，点击「检查更新」获取最新状态。";
+        ? "未配置在线更新源；可展开下方高级选项导入离线 .zip 更新包。"
+        : "点击「检查更新」自动检测最新发行版（直连不通将自动切换国内镜像）。";
     } else if (chk.ok === false) {
       remEl.textContent = chk.error || "检查更新失败";
     } else if (chk.has_update) {
-      remEl.textContent = chk.mode === "feed"
-        ? `发现新版本 v${chk.remote_version || "—"}（${chk.remote_date || "最新发行"}）`
+      const ch = chk.channel_label ? ` · ${chk.channel_label}` : "";
+      remEl.textContent = (chk.mode === "release" || chk.mode === "feed")
+        ? `发现新版本 v${chk.remote_version || "—"}（${chk.remote_date || "最新发行"}${ch}）`
         : `落后远程 ${chk.behind_count} 个提交（最新：${chk.remote_short_sha || "—"}）`;
     } else {
       remEl.textContent = chk.message || "已是最新版本";
@@ -5034,11 +5037,11 @@ function _renderUpdateModalBody() {
 
   // Action buttons visibility
   if (btnApply) {
-    const showApply = (local.mode === "feed" || local.mode === "git") && chk && chk.has_update;
+    const showApply = (local.mode === "release" || local.mode === "feed" || local.mode === "git") && chk && chk.has_update;
     btnApply.classList.toggle("hidden", !showApply);
     btnApply.disabled = !(showApply && chk.can_auto_update);
-    btnApply.textContent = local.mode === "feed" ? "⬇ 下载并安全更新" : "⬇ 一键快进更新";
-    btnApply.title = (chk && chk.block_reason) ? chk.block_reason : "只读获取更新并保留本地 data/ 数据";
+    btnApply.textContent = (local.mode === "release" || local.mode === "feed") ? "⬇ 一键下载更新" : "⬇ 一键快进更新";
+    btnApply.title = (chk && chk.block_reason) ? chk.block_reason : "只读下载并校验 SHA-256，保留本地 data/ 数据";
   }
   if (btnRestart) {
     const showRestart = !!(app && app.updated);
@@ -5069,10 +5072,10 @@ async function openUpdateModal() {
   _setUpdateBanner(null, "");
   await loadLocalUpdateStatus();
   _renderUpdateModalBody();
-  // Auto-check on open only when an online source (static feed or git) is active
+  // Auto-check on open when an online source (GitHub Releases / static feed / git) is active
   const mode = _updateState.local?.mode;
   const lastAt = _updateState.last_check?.checked_at || 0;
-  if ((mode === "feed" || mode === "git") && (!_updateState.last_check || (Date.now() / 1000 - lastAt) > 60)) {
+  if ((mode === "release" || mode === "feed" || mode === "git") && (!_updateState.last_check || (Date.now() / 1000 - lastAt) > 60)) {
     await checkForUpdatesNow();
   }
 }
