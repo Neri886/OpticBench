@@ -114,12 +114,13 @@ python run_opticbench.py
 
 ---
 
-## 日常更新（开箱一键更新 · 免 Git · 国内镜像自动回退）
+## 日常更新（自动分流：普通用户免 Git 一键更新 / 协作开发者 Git 快进同步）
 
-普通用户**无需安装 Git、无需登录账号、也无需手动配置更新地址**，点击顶部右侧的 **版本状态胶囊按钮** 即可像常规桌面软件一样一键更新（全程严格保护本地 `data/` 与 `.venv/`）：
+点击顶部右侧的 **版本状态胶囊按钮** 即可安全更新（全程严格保护本地 `data/` 与 `.venv/`）：
 
-- **默认一键在线更新（GitHub Releases + 国内加速镜像自动回退）**：点击「🔍 检查更新」→「⬇ 一键下载更新」→「↻ 立即重启应用生效」。软件先尝试直连 GitHub Releases，若超时或受限会自动切换国内加速镜像（`ghfast.top` / `gh-proxy.com` / `ghproxy.net`）下载并强制校验 SHA-256。
-- **离线更新包升级（断网/内测兜底）**：在更新弹窗展开「⚙ 高级选项」→「📦 选择本地更新包 (.zip)」，可直接导入 `OpticBench-update-v*.zip` 原地热更新，也可填入自定义静态 `latest.json` 地址。
+- **压缩包部署（普通开源用户，免 Git / 免登录）**：自动走内置的 **GitHub Releases + 国内加速镜像自动回退**（`ghfast.top` / `gh-proxy.com` / `ghproxy.net`），强制校验 SHA-256，点击「🔍 检查更新」→「⬇ 一键下载更新」→「↻ 立即重启应用生效」。
+- **Git 克隆部署（作者与受邀协作老师维护测试）**：目录包含 `.git` 时自动切换为 **Git 模式**，直接复用本机 Git 凭据连接私有或公开仓库，执行 `git fetch` 与安全的 `git pull --ff-only`（有未提交修改自动阻止覆盖）。
+- **离线更新包 / 自定义更新源（断网或内网兜底）**：展开更新弹窗底部的「⚙ 高级选项」，支持直接导入本地 `OpticBench-update-v*.zip` 或填写自定义只读 `latest.json` 地址。
 
 > **维护者自动发版**：已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，更新 `opticbench/version.json` 版本号并推送标签即可全自动构建并发布 GitHub Release：
 > ```powershell

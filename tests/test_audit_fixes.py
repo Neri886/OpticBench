@@ -1120,6 +1120,9 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
         assert any(u.startswith("https://github.com/") for u in tried_urls)
         assert any("ghfast.top" in u for u in tried_urls) and any("gh-proxy.com" in u for u in tried_urls)
 
+        # 3c. Current real repo (.git + version.json with release_repo) must auto-select 'git' mode for team/private collaboration
+        assert srv.update_manager.get_local_info()["mode"] == "git"
+
     # 4. API token enforcement for new LensBench & universal updater endpoints
     client = TestClient(srv.app)
     r_lb_get = client.get("/api/settings/lensbench")
