@@ -1,30 +1,108 @@
 # OpticBench — 实验室可视化光路搭台、双引擎仿真与开放式 AI 光学工作台
 
-面向光学实验室的 Windows 桌面 / 本地 Web 一体化平台：支持**积木式光路搭建、88 款轴锥镜与 20,000+ 现货镜头库、联网光学模型下载入库、样品培养皿环境建模、LensBench + Zemax OpticStudio (ZOS-API / POP Z-Scan) 双仿真引擎、双引擎 1D/2D 自动化参数扫描、可扩展专项指标包，以及基于 DeepSeek-Harness 微内核架构的开放式 AI 光学 Agent（支持热插拔 Plugins 与 `SKILL.md`）**。
+面向光学实验室的 Windows 桌面 / 本地 Web 一体化平台：支持**积木式光路搭建、88 款轴锥镜与 21,000+ 现货镜头库、联网光学模型检索与入库、样品培养皿环境建模、LensBench + Zemax OpticStudio (ZOS-API / POP Z-Scan) 双仿真引擎、双引擎 1D/2D/3D 自动化参数扫描、可导出代码规则的可扩展专项指标包、界面一键检测更新，以及基于 DeepSeek-Harness 微内核架构的开放式 AI 光学 Agent（支持热插拔 Plugins 与 `SKILL.md`）**。
 
-> 完整操作指南、AI 提示词示例、插件/Skill 开发方式与错误码速查请直接阅读 👉 [**USAGE.md（详细使用说明书）**](USAGE.md)
+> 完整操作指南、AI 提示词示例、插件/Skill 开发方式与错误码速查请阅读 👉 [**USAGE.md（详细使用说明书）**](USAGE.md)
+
+---
 
 ## 环境要求
 
-- Windows 10/11（桌面模式依赖系统自带 Edge WebView2）
-- Python 3.10+（推荐 3.12）
-- 仿真引擎（可独立使用）：
-  - **Zemax OpticStudio**（用于深度仿真、POP 物理光学传播与 Zemax 扫描，需本机已安装 OpticStudio 及 `pythonnet`）
-  - **LensBench**（可选，默认 `E:\LensBench\bridge\lb.exe`，可用环境变量 `LENSBENCH_EXE` 覆盖）
+- **操作系统**：Windows 10 / 11（桌面模式依赖系统自带 Edge WebView2）
+- **Python**：3.10 – 3.12（推荐 **Python 3.12**，安装时务必勾选 **Add python.exe to PATH**）
+- **Git**（推荐）：用于拉取代码与界面顶部「一键检测更新」
+- **仿真引擎**（按需配置，可独立使用）：
+  - **LensBench**（推荐日常仿真与快速扫描）：默认路径 `E:\LensBench\bridge\lb.exe`，可通过环境变量 `LENSBENCH_EXE` 指定自定义位置
+  - **Zemax OpticStudio**（可选，用于深度复核、POP 物理光学传播与 Zemax 扫描）：需本机已安装 OpticStudio 及 `pythonnet`
 
-安装 Python 依赖：
+---
+
+## 新电脑完整安装步骤（Windows）
+
+### 第 1 步：安装 Python 与 Git
+
+在 PowerShell 中可直接用 `winget` 一键安装（若本机已有可跳过）：
 
 ```powershell
-pip install -r requirements.txt
+# 安装 Python 3.12（推荐）
+winget install -e --id Python.Python.3.12
+
+# 安装 Git（用于克隆仓库与后续一键更新）
+winget install -e --id Git.Git
 ```
 
-## 快速启动
+> **重要**：安装完成后**必须关闭并重新打开一个新的 PowerShell 窗口**，再运行下方命令验证环境变量已生效：
+>
+> ```powershell
+> where.exe pythonw
+> python --version
+> git --version
+> ```
+>
+> 若系统弹出 Microsoft Store 提示，请到 Windows「设置 → 应用 → 高级应用设置 → 应用执行别名」中关闭 `python.exe` / `python3.exe`。
+
+### 第 2 步：获取 OpticBench
+
+#### 方式 A：通过 Git 克隆（推荐，支持界面一键检查/拉取更新）
+
+```powershell
+git clone https://github.com/Neri886/OpticBench.git
+cd OpticBench
+```
+
+#### 方式 B：解压发布包 `OpticBench.zip`（离线开箱即用）
+
+直接将 `OpticBench.zip` 解压到本地目录（例如 `D:\Neri\OpticBench`）。
+
+> **关于本地镜头库 (`data/catalog.sqlite`)**：
+> - `OpticBench.zip` 发布包已内置整理好的 21,000+ 现货镜头库（`data/catalog.sqlite`），解压即用；
+> - Git 仓库默认不跟踪 `data/`（避免把本地凭据、会话日志和大型数据库提交进历史）。使用 `git clone` 首次部署时，可从发布包或旧电脑复制 `data\catalog.sqlite` 到新目录的 `data\` 下，或在软件内点击「＋ 添加元件」同步本机 Zemax `Stockcat` / 导入 `.ZMF` / 使用「🌐 联网搜/下载模型」。
+>
+> **从旧目录迁移 `data/` 到新目录（PowerShell 示例）**：
+> ```powershell
+> Copy-Item D:\Neri\OpticBench_old\data D:\Neri\OpticBench\data -Recurse -Force
+> ```
+> *(注意：源路径末尾不要加 `\*`，否则目标 `data` 目录尚未存在时会报 `CopyContainerItemToLeafError`。)*
+
+### 第 3 步：安装 Python 依赖
+
+进入项目根目录后，使用 **`python -m pip`** 安装（确保与 `OpticBench.vbs` 调用的是同一个 Python 解释器；国内环境推荐清华镜像源）：
+
+```powershell
+# 标准安装（包含 Zemax ZOS-API 所需的 pythonnet）
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+```
+
+如果本机**不需要 Zemax**，或某些 Python 版本安装 `pythonnet` 报错，可仅安装核心依赖：
+
+```powershell
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn pydantic httpx numpy python-multipart pywebview
+```
+
+安装完成后可快速自检核心模块：
+
+```powershell
+python -c "import fastapi, uvicorn, webview, httpx, numpy; print('Dependencies OK')"
+```
+
+### 第 4 步：配置 LensBench 仿真引擎（如使用 LensBench）
+
+1. 将完整的 **`bridge/`** 目录整体拷贝到本机（例如 `D:\LensBench\bridge\`）。**注意**：不能只拷贝单个 `lb.exe`，必须保留同目录下的 `engine/`、`python311.dll`、`libssl-3-x64.dll` 等全部依赖文件。
+2. 如果路径不是默认的 `E:\LensBench\bridge\lb.exe`，设置永久环境变量并**重开窗口 / 重启软件**：
+
+```powershell
+setx LENSBENCH_EXE "D:\LensBench\bridge\lb.exe"
+```
+
+---
+
+## 启动方式
 
 ### 方式一：原生桌面应用（推荐）
 
 直接双击根目录下的 [`OpticBench.vbs`](OpticBench.vbs) 即可无黑框启动并置顶显示独立桌面窗口（100% 本地离线静态资源）。
 
-如需生成桌面快捷方式：
+如需在桌面创建快捷方式：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1
@@ -38,19 +116,44 @@ python run_opticbench.py
 
 启动后访问 `http://127.0.0.1:8765`。
 
+---
+
+## 日常更新
+
+- **界面一键更新（推荐）**：通过 `git clone` 部署的目录，可直接点击软件顶部右侧的 **版本状态胶囊按钮** →「检查更新」→「立即更新」，自动执行安全的 `git pull --ff-only`、必要时同步依赖并平滑重启（`data/` 目录的本地配置、API 密钥与镜头库不受影响）。
+- **命令行更新**：
+  ```powershell
+  git pull --ff-only
+  python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+  ```
+
+---
+
+## 常见启动报错速查
+
+| 现象 / 报错信息 | 常见原因 | 解决方法 |
+| --- | --- | --- |
+| 弹出 Windows Script Host 错误 **`80070002`** / 系统找不到指定的文件 | 找不到 `pythonw.exe`（未安装 Python 或未加入 PATH） | 安装 Python 3.12（勾选 Add to PATH），重开终端执行 `where.exe pythonw` 确认有输出 |
+| 启动异常：**`No module named 'uvicorn'`**（或 `fastapi` / `webview`） | 1. 尚未安装依赖；<br>2. 本机装了多个 Python，`pip` 装到的环境与 `OpticBench.vbs` 调用的 `pythonw.exe` 不是同一个 | 先运行 `where.exe pythonw` 记下第一行路径，再用该路径同目录的 `python.exe` 安装依赖，例如：<br>`& "C:\...\Python312\python.exe" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt` |
+| 界面提示**连接不上 LensBench** | 未配置 `LENSBENCH_EXE`，或只拷贝了 `lb.exe` 漏掉 `bridge/` 下其他文件 | 确认 `bridge/` 完整目录存在，执行 `setx LENSBENCH_EXE "你的路径\bridge\lb.exe"` 后重启 OpticBench |
+| 首次连接 LensBench 等待时间较长（约 30–60 秒） | LensBench 冷启动首次预热 | 正常现象，界面会显示实时预热秒数，完成后后续仿真秒级响应 |
+| 提示**`git` 无法识别为 cmdlet/程序** | 未安装 Git 或安装后未重开终端 | 执行 `winget install -e --id Git.Git` 并关闭重开 PowerShell |
+
+> 更多运行日志位于项目目录的 `data\opticbench_desktop.log`。
+
+---
+
 ## 核心能力一览
 
-1. **积木式光路搭台与样品环境建模**：支持单/多波长光源、多视场、内置 7 款实验室单片/消色差胶合轴锥镜，并支持导入外部厂商商业现货镜头库（导入 Thorlabs/Edmund/Asphericon 等 `.ZMF` 后可扩展至 20,000+ 型号与 88+ 轴锥镜）、理想物镜/基础件、上传 `.zmx` 自动拆系统、以及 **空气 / 培养皿+溶液 / 直接液浸** 三模式一键对比。
-
-> **说明（关于外部厂商镜头库数据）**：为尊重第三方版权并保持发布包轻量，本仓库与 `OpticBench.zip` 不捆绑商业厂商 `.ZMF` 数据库。首次在新机器启动时自动包含 7 款内置轴锥镜；在界面点击「＋ 添加元件」即可一键同步本机 Zemax `Stockcat`、上传厂商 `.ZMF`/`.zip` 或通过「🌐 联网搜/下载模型」按需入库。
+1. **积木式光路搭台与样品环境建模**：支持单/多波长光源（含权重）、多视场（角度 / 物高 / 近轴像高 / 实际像高）、内置 7 款实验室单片/消色差胶合轴锥镜、21,000+ 商用现货镜头库导入与检索、上传 `.zmx` 自动拆系统、以及 **空气 / 培养皿+溶液 / 直接液浸** 三模式一键对比。
 2. **双引擎深度仿真（LensBench + Zemax OpticStudio ZOS-API）**：
    - 纯 Python 原生 `.zmx` 编译器（完全不依赖 LensBench 登录状态）；
    - Zemax 原生核心复核（Hexapolar 点列图 + Airy 圆、2D 波前 OPD、真 Strehl Huygens PSF、FFT/Huygens MTF、色焦移）与 **Zemax vs LensBench 并排对比表**；
    - Zemax 异步 **POP 物理光学传播与轴向多平面 Z-Scan**（$I(x,z)$ 热图、$\text{FWHM}(z)$ 演化曲线、2D/1D 交互剖面与 CSV 导出）。
-3. **1 nm 高精度色差分析 & 双引擎 1D/2D 自动化参数扫描**：支持任意元件偏心/倾斜/间距与样品皿参数扫描，内置 **自动回退引擎（LensBench → Zemax）** 与统一错误码追踪（`OB-SWEEP-*`）。
+3. **透明可审的指标规则 & 1D/2D/3D 自动化参数扫描**：支持分波长通用指标与贝塞尔等专项指标包，所有指标均可在界面查看带中文物理量释义的等效 Python 计算规则并一键导出 `.py`；支持双元件耦合偏差的 3D 曲面/网格与热图扫描。
 4. **DeepSeek-Harness 微内核 AI 光学 Agent**：
-   - 20 项全站工具（搭台、双引擎仿真、POP、色差、扫描、专项包热创建、联网找镜头与下载入库、解析速算、技能管理）；
-   - 6 档模型思考强度调节、连接实测诊断、多行自适应输入框、可复制 Markdown 干净中文输出与 Append-Only JSONL 会话日志；
+   - 全站工具闭环（搭台、双引擎仿真、POP、色差、扫描、专项包热创建、规则自查、联网找镜头/解析 PDF 规格书与下载入库、解析速算、技能管理）；
+   - 6 档模型思考强度调节、连接实测诊断、独立 DPAPI 加密凭据、实时进度与可中断取消；
    - **开放扩展生态**：支持热插拔外部 Python / HTTP 插件（见 [`plugins/README.md`](plugins/README.md)）与可复用 Markdown Skills（`skills/*/SKILL.md`）。
 
 ## 运行测试
@@ -61,4 +164,5 @@ python tests\test_v2_gates.py
 python tests\test_zemax_engine.py
 python tests\test_ai_agent.py
 python tests\test_harness_and_sweep.py
+python tests\test_audit_fixes.py
 ```
