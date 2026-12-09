@@ -7,10 +7,12 @@ import hashlib
 import html
 import io
 import ipaddress
+import json
 import os
 import re
 import socket
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
@@ -36,7 +38,25 @@ _THORLABS_PART_RE = re.compile(
 )
 _EDMUND_PART_RE = re.compile(r"#?(\d{2}-\d{3})\b")
 _MODEL_LINK_RE = re.compile(
-    r'href\s*=\s*["\']([^"\']+(?:\.zmx|\.zmf|zemax[^"\']*\.zip|optical[^"\']*\.zip)[^"\']*)["\']',
+    r'(?:href|data-href|data-url|url)\s*[:=]\s*["\']([^"\']+(?:\.zmx|\.zmf|zemax[^"\']*\.zip|optical[^"\']*\.zip)[^"\']*)["\']',
+    re.IGNORECASE,
+)
+_RAW_MODEL_URL_RE = re.compile(
+    r'["\']((?:https?:\\?/\\?/|\\?/)[^"\'\s<>]{3,300}?(?:\.zmx|\.zmf|zemax[^"\'\s<>]*\.zip|optical[^"\'\s<>]*\.zip)(?:\?[^"\'\s<>]*)?)["\']',
+    re.IGNORECASE,
+)
+_PDF_URL_RE = re.compile(
+    r'["\']((?:https?:\\?/\\?/|\\?/)[^"\'\s<>]{3,300}?\.pdf(?:\?[^"\'\s<>]*)?)["\']',
+    re.IGNORECASE,
+)
+_OPTICAL_SPEC_KEYWORDS = (
+    "radius", "curvature", "focal length", "efl", "bfl", "center thickness",
+    "edge thickness", "substrate", "material", "glass", "diameter", "conic",
+    "r1", "r2", "n-bk7", "bk7", "uvfs", "fused silica", "caf2", "znse",
+    "曲率", "焦距", "厚度", "材料", "玻璃", "口径", "基底",
+)
+_GLASS_HINT_RE = re.compile(
+    r"\b(N-BK7|BK7|N-SF11|N-SF6HT|N-SF5|N-LAK22|N-LASF9|N-BAF10|N-SK16|N-SSK8|FUSED\s*SILICA|UVFS|CAF2|ZNSE|MGF2|SAPPHIRE|SILICON|GERMANIUM|H-K9L|H-ZF\d+[A-Z]?|B270|D263)\b",
     re.IGNORECASE,
 )
 
@@ -221,25 +241,302 @@ def _strip_html(raw_html: str) -> str:
     return cleaned.strip()
 
 
+def _unescape_embedded_url(raw_u: str) -> str:
+    s = html.unescape(raw_u or "").strip()
+    s = s.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+    return s
+
+
 def _extract_model_links(raw_html: str, base_url: str) -> list[str]:
+    """Scan HTML attributes AND embedded script/JSON strings for .zmx / .zmf / Zemax .zip links."""
     found: list[str] = []
     seen: set[str] = set()
-    for m in _MODEL_LINK_RE.finditer(raw_html):
-        href = html.unescape(m.group(1)).strip()
+
+    def _add(raw_href: str) -> None:
+        href = _unescape_embedded_url(raw_href)
+        if not href:
+            return
         abs_url = urljoin(base_url, href)
         if abs_url not in seen and abs_url.startswith(("http://", "https://")):
             seen.add(abs_url)
             found.append(abs_url)
+
+    for m in _MODEL_LINK_RE.finditer(raw_html):
+        _add(m.group(1))
+    for m in _RAW_MODEL_URL_RE.finditer(raw_html):
+        _add(m.group(1))
     # Also scan generic hrefs mentioning zemax & download/file
     for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', raw_html, re.IGNORECASE):
-        href = html.unescape(m.group(1)).strip()
+        href = _unescape_embedded_url(m.group(1))
         hl = href.lower()
         if any(k in hl for k in (".zmx", ".zmf")) or ("zemax" in hl and any(k in hl for k in (".zip", "download", "doc", "file"))):
-            abs_url = urljoin(base_url, href)
-            if abs_url not in seen and abs_url.startswith(("http://", "https://")):
-                seen.add(abs_url)
-                found.append(abs_url)
+            _add(href)
     return found[:12]
+
+
+def _extract_pdf_links(raw_html: str, base_url: str) -> list[str]:
+    """Extract likely datasheet/drawing PDF links from HTML attributes and embedded JSON."""
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for m in _PDF_URL_RE.finditer(raw_html):
+        href = _unescape_embedded_url(m.group(1))
+        abs_url = urljoin(base_url, href)
+        if abs_url in seen or not abs_url.startswith(("http://", "https://")):
+            continue
+        seen.add(abs_url)
+        low = abs_url.lower()
+        # Prioritize datasheet / drawing / spec PDFs over generic catalogs/policies
+        score = 2
+        if any(k in low for k in ("spec", "datasheet", "drawing", "autocad", "zemax", "lens", "thorcat", "document")):
+            score = 0
+        elif any(k in low for k in ("privacy", "terms", "rohs", "reach", "cert", "manual", "safety")):
+            score = 5
+        scored.append((score, abs_url))
+    scored.sort(key=lambda x: (x[0], len(x[1])))
+    return [u for _, u in scored[:8]]
+
+
+def _collect_optical_json_lines(obj: Any, out: list[str], *, path: str = "", depth: int = 0) -> None:
+    if depth > 7 or len(out) >= 80:
+        return
+    if isinstance(obj, dict):
+        # Detect typical spec row dicts like {"name": "Radius of Curvature R1", "value": "77.3 mm"}
+        k_low = {str(k).lower(): k for k in obj.keys()}
+        name_k = next((k_low[c] for c in ("name", "label", "property", "spec", "title", "key") if c in k_low), None)
+        val_k = next((k_low[c] for c in ("value", "val", "text", "specvalue", "content") if c in k_low), None)
+        if name_k is not None and val_k is not None:
+            nk = str(obj.get(name_k) or "").strip()
+            vv = obj.get(val_k)
+            if nk and isinstance(vv, (str, int, float)) and str(vv).strip():
+                joined = f"{nk}: {vv}"
+                if any(kw in joined.lower() for kw in _OPTICAL_SPEC_KEYWORDS):
+                    out.append(joined[:180])
+        for k, v in obj.items():
+            ks = str(k)
+            if isinstance(v, (str, int, float)):
+                sv = str(v).strip()
+                if sv and len(sv) <= 220:
+                    comb = f"{ks}: {sv}"
+                    if any(kw in comb.lower() for kw in _OPTICAL_SPEC_KEYWORDS):
+                        out.append(comb[:200])
+            elif isinstance(v, (dict, list)):
+                _collect_optical_json_lines(v, out, path=f"{path}.{ks}" if path else ks, depth=depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:60]:
+            _collect_optical_json_lines(item, out, path=path, depth=depth + 1)
+
+
+def _extract_embedded_json_specs(raw_html: str) -> list[str]:
+    """Extract optical specification lines hidden in JSON-LD, __NEXT_DATA__, or inline script JSON."""
+    candidates: list[str] = []
+    # 1. JSON-LD blocks
+    for m in re.finditer(
+        r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        candidates.append(m.group(1).strip())
+    # 2. Next.js / Nuxt / Redux embedded state blocks
+    for m in re.finditer(
+        r'<script[^>]*id=["\'](?:__NEXT_DATA__|__NUXT_DATA__)["\'][^>]*>(.*?)</script>',
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        candidates.append(m.group(1).strip())
+    for m in re.finditer(
+        r'(?:__INITIAL_STATE__|__PRELOADED_STATE__|productSpecs|specifications)\s*=\s*(\{.*?\});',
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        if len(m.group(1)) <= 400_000:
+            candidates.append(m.group(1).strip())
+
+    lines: list[str] = []
+    for raw_json in candidates[:8]:
+        if not raw_json or len(raw_json) > 600_000:
+            continue
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            continue
+        _collect_optical_json_lines(parsed, lines)
+
+    # Deduplicate preserving order
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for ln in lines:
+        norm = re.sub(r"\s+", " ", ln).strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            dedup.append(norm)
+    return dedup[:40]
+
+
+def _extract_optical_hints(text: str) -> dict[str, Any]:
+    """Heuristically highlight candidate optical prescription numbers & glass materials in text."""
+    if not text:
+        return {}
+    hints: dict[str, Any] = {}
+    glasses: list[str] = []
+    for m in _GLASS_HINT_RE.finditer(text):
+        g = re.sub(r"\s+", " ", m.group(1).upper()).strip()
+        if g not in glasses:
+            glasses.append(g)
+    if glasses:
+        hints["materials"] = glasses[:8]
+
+    patterns = {
+        "efl_matches": r"(?:EFL|Effective\s+Focal\s+Length|Focal\s+Length|焦距)\s*[:=]?\s*([+-]?\d+(?:\.\d+)?\s*(?:mm|cm))",
+        "radius_matches": r"(?:Radius\s+of\s+Curvature|R1|R2|R3|曲率半径)\s*[:=]?\s*(?:R\d\s*[:=]?\s*)?([+-]?\d+(?:\.\d+)?\s*mm|∞|inf(?:inity)?|flat|plano)",
+        "thickness_matches": r"(?:Center\s+Thickness|CT|中心厚度)\s*[:=]?\s*(\d+(?:\.\d+)?\s*mm)",
+        "diameter_matches": r"(?:Diameter|Outer\s+Diameter|口径|直径)\s*[:=]?\s*[ØΦ]?\s*(\d+(?:\.\d+)?\s*(?:mm|inch|\"))",
+    }
+    for key, pat in patterns.items():
+        vals: list[str] = []
+        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+            v = re.sub(r"\s+", " ", m.group(0)).strip()
+            if v not in vals:
+                vals.append(v)
+        if vals:
+            hints[key] = vals[:6]
+    return hints
+
+
+def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000) -> str:
+    """Zero-dependency pure-Python best-effort PDF text extractor (supports uncompressed & FlateDecode streams)."""
+    chunks: list[str] = []
+
+    def _decode_pdf_str(s: bytes) -> str:
+        # Unescape basic PDF literal string escapes
+        out = bytearray()
+        i = 0
+        n = len(s)
+        while i < n:
+            b = s[i]
+            if b == 92 and i + 1 < n:  # backslash
+                nxt = s[i + 1]
+                esc_map = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+                if nxt in esc_map:
+                    out.append(esc_map[nxt])
+                    i += 2
+                    continue
+                if nxt in (40, 41, 92):
+                    out.append(nxt)
+                    i += 2
+                    continue
+            out.append(b)
+            i += 1
+        return out.decode("latin-1", errors="ignore")
+
+    def _scan_content(content: bytes) -> None:
+        # Match literal text operators: (text) Tj or [(text) -20 (text2)] TJ
+        for m in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", content):
+            txt = _decode_pdf_str(m.group(1)).strip()
+            if txt:
+                chunks.append(txt)
+        for m in re.finditer(rb"\[(.*?)\]\s*TJ", content, flags=re.DOTALL):
+            parts = [_decode_pdf_str(sm.group(1)) for sm in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", m.group(1))]
+            joined = "".join(parts).strip()
+            if joined:
+                chunks.append(joined)
+
+    for sm in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_pdf, flags=re.DOTALL):
+        body = sm.group(1)
+        if len(body) > 4 * 1024 * 1024:
+            continue
+        decoded = body
+        try:
+            decoded = zlib.decompress(body)
+        except Exception:
+            pass
+        if b"Tj" in decoded or b"TJ" in decoded:
+            _scan_content(decoded)
+        if sum(len(c) for c in chunks) >= max_chars:
+            break
+
+    text = "\n".join(chunks)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text)
+    return text.strip()[:max_chars]
+
+
+def _extract_pdf_text(raw_pdf: bytes, max_chars: int = 12000) -> tuple[str, str]:
+    """Extract text from PDF bytes using best available installed library with zero-dep fallback."""
+    # 1. pypdf / PyPDF2
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(io.BytesIO(raw_pdf))
+            pages = [(p.extract_text() or "") for p in reader.pages[:12]]
+            txt = "\n".join(p for p in pages if p.strip()).strip()
+            if txt:
+                return txt[:max_chars], mod_name
+        except Exception:
+            pass
+
+    # 2. PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore[import-not-found]
+        with fitz.open(stream=raw_pdf, filetype="pdf") as doc:
+            pages = [doc[i].get_text("text") for i in range(min(len(doc), 12))]
+            txt = "\n".join(p for p in pages if p.strip()).strip()
+            if txt:
+                return txt[:max_chars], "pymupdf"
+    except Exception:
+        pass
+
+    # 3. pdfplumber
+    try:
+        import pdfplumber  # type: ignore[import-not-found]
+        with pdfplumber.open(io.BytesIO(raw_pdf)) as pdf:
+            pages = [(p.extract_text() or "") for p in pdf.pages[:12]]
+            txt = "\n".join(p for p in pages if p.strip()).strip()
+            if txt:
+                return txt[:max_chars], "pdfplumber"
+    except Exception:
+        pass
+
+    # 4. pdfminer.six
+    try:
+        from pdfminer.high_level import extract_text as pdfminer_extract  # type: ignore[import-not-found]
+        txt = (pdfminer_extract(io.BytesIO(raw_pdf), maxpages=12) or "").strip()
+        if txt:
+            return txt[:max_chars], "pdfminer"
+    except Exception:
+        pass
+
+    # 5. Pure-Python fallback
+    return _extract_pdf_text_fallback(raw_pdf, max_chars=max_chars), "builtin_fallback"
+
+
+def _detect_empty_or_js_shell(clean_text: str, raw_html: str, embedded_specs: list[str], model_links: list[str]) -> tuple[bool, bool]:
+    """Return (is_js_shell, is_bot_blocked) for fetched HTML pages."""
+    low_text = (clean_text or "").lower()
+    low_html = (raw_html or "")[:20000].lower()
+
+    bot_markers = (
+        "just a moment...",
+        "checking your browser",
+        "attention required! | cloudflare",
+        "cf-browser-verification",
+        "access denied",
+        "verify you are human",
+        "captcha",
+        "pardon our interruption",
+    )
+    is_bot_blocked = any(m in low_text or m in low_html for m in bot_markers)
+
+    js_markers = (
+        "enable javascript",
+        "javascript is required",
+        "please turn on javascript",
+        "you need to enable javascript",
+    )
+    has_optical_signal = bool(model_links or embedded_specs or _extract_optical_hints(clean_text))
+    is_js_shell = (not has_optical_signal) and (
+        len(clean_text.strip()) < 350 or any(m in low_text for m in js_markers)
+    )
+    return is_js_shell, is_bot_blocked
 
 
 def _search_via_tavily(query: str, max_results: int) -> list[dict[str, Any]]:
@@ -533,6 +830,27 @@ def web_search_optics(
 
     hints = _vendor_candidate_hints(q)
     seen_urls = {r["url"] for r in results}
+
+    # If a specific part number is recognized and no direct .zmx/.zmf/.zip/.pdf hit was found yet,
+    # also probe GitHub public optical repositories for that exact part number's .zmx prescription.
+    has_direct_doc = any(
+        r.get("is_direct_model") or str(r.get("url") or "").lower().endswith(".pdf")
+        for r in results
+    )
+    if not has_direct_doc and provider_used != "github":
+        part_m = _THORLABS_PART_RE.search(q) or _EDMUND_PART_RE.search(q)
+        if part_m:
+            part_tok = part_m.group(1).upper()
+            if part_tok != "N-BK7":
+                try:
+                    gh_hits = _search_via_github(f"{part_tok} zmx", 4)
+                    for gh in gh_hits:
+                        if gh["url"] not in seen_urls:
+                            results.insert(0, gh)
+                            seen_urls.add(gh["url"])
+                except Exception:
+                    pass
+
     for h in hints:
         if h["url"] not in seen_urls:
             results.append(h)
@@ -544,34 +862,95 @@ def web_search_optics(
         "effective_query": search_q,
         "provider": provider_used or ("vendor_hint" if results else "none"),
         "count": len(results),
-        "results": results[: max_n + 2],
+        "results": results[: max_n + 4],
         "errors": errors if not results else [],
     }
 
 
-def web_fetch_page(url: str, *, max_chars: int = 7000) -> dict[str, Any]:
-    """Fetch a public webpage with hop-by-hop SSRF validation and strict 2 MB streaming limit."""
-    final_url, ct, enc, raw_bytes = _safe_stream_get(url, max_bytes=2 * 1024 * 1024, timeout_s=20.0)
-    if final_url.lower().endswith((".zmx", ".zmf", ".zip")) or "application/zip" in ct:
+def web_fetch_page(
+    url: str,
+    *,
+    max_chars: int = 7000,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch a public webpage or static PDF datasheet with DNS-pinned SSRF guard and structured extraction."""
+    is_likely_pdf = urlparse((url or "").strip()).path.lower().endswith(".pdf")
+    cap_bytes = 10 * 1024 * 1024 if is_likely_pdf else 3 * 1024 * 1024
+    final_url, ct, enc, raw_bytes = _safe_stream_get(url, max_bytes=cap_bytes, timeout_s=22.0, client=client)
+
+    # Case A: Binary optical model (.zmx/.zmf/.zip)
+    if final_url.lower().endswith((".zmx", ".zmf", ".zip")) or "application/zip" in ct or _looks_like_zmx_bytes(raw_bytes):
         return {
             "ok": True,
             "url": final_url,
             "content_type": ct,
             "is_binary_model": True,
+            "is_pdf": False,
             "model_links": [final_url],
+            "pdf_links": [],
             "text_preview": f"该链接为光学模型文件（{len(raw_bytes)} 字节），请直接调用 download_and_import_lens 导入镜头库。",
         }
 
+    # Case B: Static PDF datasheet / engineering drawing
+    if final_url.lower().endswith(".pdf") or "application/pdf" in ct or raw_bytes[:5] == b"%PDF-":
+        lim = max(500, min(int(max_chars), 12000))
+        pdf_text, extractor = _extract_pdf_text(raw_bytes, max_chars=lim)
+        opt_hints = _extract_optical_hints(pdf_text)
+        out_pdf: dict[str, Any] = {
+            "ok": True,
+            "url": final_url,
+            "content_type": ct or "application/pdf",
+            "is_binary_model": False,
+            "is_pdf": True,
+            "pdf_extractor": extractor,
+            "model_links": [],
+            "pdf_links": [final_url],
+            "optical_hints": opt_hints,
+            "text_preview": pdf_text[:lim],
+        }
+        if not pdf_text.strip():
+            out_pdf["hint"] = "该 PDF 可能是扫描图片版或加密字体编码，纯文本提取为空；建议用户直接查看图纸并粘贴 R1/R2/CT/材料参数，或从官网下载 .zmx 导入。"
+        return out_pdf
+
+    # Case C: HTML webpage — extract embedded JSON specs, model links & PDF links BEFORE stripping <script>
     text_html = raw_bytes.decode(enc, errors="replace")
     model_links = _extract_model_links(text_html, final_url)
+    pdf_links = _extract_pdf_links(text_html, final_url)
+    embedded_specs = _extract_embedded_json_specs(text_html)
     clean_text = _strip_html(text_html)
+    is_js_shell, is_bot_blocked = _detect_empty_or_js_shell(clean_text, text_html, embedded_specs, model_links)
+
+    lim = max(500, min(int(max_chars), 12000))
+    combined_preview = clean_text
+    if embedded_specs:
+        spec_block = "【页面内嵌结构化规格字段】\n" + "\n".join(embedded_specs)
+        combined_preview = f"{spec_block}\n\n【网页可见正文】\n{clean_text}" if clean_text else spec_block
+
+    opt_hints = _extract_optical_hints(combined_preview)
+    hint = ""
+    if model_links:
+        hint = f"已从页面源码/脚本中发现 {len(model_links)} 个 Zemax 模型下载链接，请优先调用 download_and_import_lens 导入。"
+    elif pdf_links and (is_js_shell or not opt_hints):
+        hint = f"网页正文为动态渲染壳或缺少完整曲率表，但发现了 {len(pdf_links)} 个静态 PDF 规格书/图纸链接，请优先调用 web_fetch_page 读取首个 PDF 链接。"
+    elif is_bot_blocked:
+        hint = f"该页面触发了站点反爬或人机验证（{final_url}），禁止绕过；请改搜 GitHub/PDF 规格书，或直接把该官方链接发给用户手动下载 .zmx/.zip 拖入左侧导入框。"
+    elif is_js_shell:
+        hint = f"该页面为 JS 动态渲染空壳，纯 HTTP 无法拿到完整曲率/厚度/材料表；建议改搜该型号的 .zmx / PDF 规格书，或直接请用户打开 {final_url} 下载 Zemax(.zmx/.zip) 导入，或粘贴曲率/厚度/材料参数由 import_lens_from_datasheet 入库。"
+
     return {
         "ok": True,
         "url": final_url,
         "content_type": ct,
         "is_binary_model": False,
+        "is_pdf": False,
+        "is_js_shell": is_js_shell,
+        "is_bot_blocked": is_bot_blocked,
         "model_links": model_links,
-        "text_preview": clean_text[: max(500, min(int(max_chars), 12000))],
+        "pdf_links": pdf_links,
+        "embedded_specs": embedded_specs[:20],
+        "optical_hints": opt_hints,
+        "hint": hint,
+        "text_preview": combined_preview[:lim],
     }
 
 
@@ -749,10 +1128,16 @@ def download_and_import_lens(
                 "error": f"在网页中发现了 {len(model_links)} 个疑似模型链接，但下载解析均失败（{last_err}）。可改用 web_fetch_page 读取规格后调用 import_lens_from_datasheet 入库。",
                 "model_links": model_links[:5],
             }
+        pdf_links = _extract_pdf_links(text_html, final_url)
         return {
             "ok": False,
-            "error": "该网页中未找到直接的 .zmx/.zmf/.zip 下载链接。建议先用 web_fetch_page 读取该页面的曲率/厚/材料参数，再调用 import_lens_from_datasheet 入库。",
+            "error": (
+                f"该网页中未找到直接的 .zmx/.zmf/.zip 下载链接"
+                f"{f'，但发现了 {len(pdf_links)} 个 PDF 规格书/图纸链接' if pdf_links else ''}。"
+                "建议先用 web_fetch_page 读取内嵌规格或 PDF 规格书，再调用 import_lens_from_datasheet 入库；若为 JS 动态页，请向用户提供此官方链接由其下载 .zmx 拖入导入。"
+            ),
             "page_url": final_url,
+            "pdf_links": pdf_links[:5],
         }
 
     return {"ok": False, "error": f"无法识别该链接的文件类型（Content-Type: {ct}）。"}

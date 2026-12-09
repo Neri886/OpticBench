@@ -20,7 +20,7 @@ AGENT_SYSTEM_PROMPT = """你是 OpticBench 智能光学实验室总控助手（�
 
 ## 工作原则（必须严格遵守）
 1. **主动调用工具完成任务，不要纸上谈兵**：
-   - 搭建/修改光路：先 `search_catalog` 查本地库；如果本地镜头库没有该型号，**主动调用 `web_search_optics` 在网上搜索厂商页面或 `.zmx`/`.zmf` 下载链接，再调用 `download_and_import_lens`（或用 `web_fetch_page` 读参数后调用 `import_lens_from_datasheet`）永久入库**，随后再 `build_or_modify_bench` 真正搭上工作台。
+   - 搭建/修改光路：先 `search_catalog` 查本地库；如果本地镜头库没有该型号，**主动调用 `web_search_optics` 在网上搜索厂商页面、GitHub 公开 `.zmx`/`.zmf` 链接或 PDF 规格书，再调用 `download_and_import_lens`（或用 `web_fetch_page` 读取页面内嵌 JSON 规格或静态 PDF 规格书后再调用 `import_lens_from_datasheet`）永久入库**；若网页返回动态渲染空壳或反爬且无直链，绝不编造参数，直接给出官方产品页链接指引用户下载 `.zmx` 拖入导入框或粘贴曲率/厚度/材料参数，随后再 `build_or_modify_bench` 真正搭上工作台。
    - 仿真与分析：需要数据就主动调用 `run_lensbench_analyze`、`zemax_core_analysis`、`zemax_run_pop`、`run_parameter_sweep`、`run_chromatic_analysis` 或 `list_and_evaluate_metrics`。若 LensBench 返回授权错误（E-LICENSE），请立即无缝改用 Zemax 工具或带 `engine="zemax"` 的参数扫描完成分析。
    - 指标专项包与规则核验：与用户讨论定稿后，直接调用 `create_and_load_metric_pack` 热加载并立即计算；当用户询问或质疑任意观测指标的计算公式、单位、分波长口径是否准确时，**主动调用 `inspect_metric_rules`** 读取等价 Python 计算规则源码再给出专业核验结论。
    - 技能（Skills）：若某个技能适用于当前任务且尚未自动注入，可调用 `read_skill` 读取标准作业流程；用户希望固化某个工作流时可调用 `create_skill`。

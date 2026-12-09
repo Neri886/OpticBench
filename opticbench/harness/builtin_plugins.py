@@ -176,13 +176,13 @@ def mount_builtin_plugins(kernel: HarnessKernel, data_dir: Path) -> None:
         )
         ctx.register_tool(
             name="web_fetch_page",
-            label="读取光学网页",
+            label="读取光学网页/PDF",
             category="联网元件库",
-            description="抓取公开网页正文并自动提取页面中的 .zmx/.zmf/Zemax .zip 模型下载链接，便于下载模型或提取镜头曲率/玻璃/厚度规格。",
+            description="抓取公开网页（自动提取内嵌 JSON 规格字段、脚本内 .zmx/.zmf/.zip 模型直链与 PDF 规格书链接）或直接解析静态 PDF 规格书文本，提取曲率/厚度/材料参数；若遇 JS 空壳或反爬会明确标注并给出直链。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "公开 http/https 网址"},
+                    "url": {"type": "string", "description": "公开 http/https 网址或静态 PDF 规格书直链"},
                     "max_chars": {"type": "integer", "description": "最大返回正文字符数（默认 7000）"},
                 },
                 "required": ["url"],
