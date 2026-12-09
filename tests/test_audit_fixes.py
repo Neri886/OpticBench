@@ -737,6 +737,97 @@ def test_9_codex_v3_re_audit_fixes() -> None:
     print("[PASS] Codex v3 Re-Audit: All 5 findings (fidelity, key binding, cancel isolation, security/DNS pin, rule parity) verified.")
 
 
+def test_10_web_catalog_plan_a_extraction() -> None:
+    import zlib
+    from opticbench.web_catalog import (
+        _extract_embedded_json_specs,
+        _extract_model_links,
+        _extract_optical_hints,
+        _extract_pdf_links,
+        _extract_pdf_text_fallback,
+        web_fetch_page,
+    )
+
+    # 1. Embedded JSON specs + escaped script links (.zmx/.zip & .pdf) extracted BEFORE stripping <script>
+    spa_html = """<!doctype html><html><head>
+      <script type="application/ld+json">
+        {"@type": "Product", "name": "LA1433", "additionalProperty": [
+          {"name": "Effective Focal Length", "value": "150.0 mm"},
+          {"name": "Radius of Curvature R1", "value": "77.3 mm"},
+          {"name": "Center Thickness", "value": "3.6 mm"},
+          {"name": "Substrate", "value": "N-BK7"}
+        ]}
+      </script>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"downloads":{"zemax":"https:\\/\\/93.184.216.34\\/thorcat\\/LA1433-Zemax(ZMX).zip","drawing":"\\/documents\\/LA1433-AutoCADPDF.pdf"}}}
+      </script>
+    </head><body><div id="root"></div></body></html>"""
+
+    models = _extract_model_links(spa_html, "https://93.184.216.34/thorproduct.cfm?partnumber=LA1433")
+    pdfs = _extract_pdf_links(spa_html, "https://93.184.216.34/thorproduct.cfm?partnumber=LA1433")
+    specs = _extract_embedded_json_specs(spa_html)
+    assert any("LA1433-Zemax(ZMX).zip" in u for u in models), models
+    assert any("LA1433-AutoCADPDF.pdf" in u for u in pdfs), pdfs
+    assert any("77.3 mm" in s for s in specs) and any("N-BK7" in s for s in specs), specs
+
+    # 2. Static PDF datasheet extraction (both full pipeline & zero-dependency fallback)
+    stream_body = zlib.compress(
+        b"BT /F1 12 Tf (Part LA1433 Plano-Convex Lens) Tj "
+        b"(Diameter: 25.4 mm  EFL: 150.0 mm  R1: 77.3 mm  Center Thickness: 3.6 mm  Material: N-BK7) Tj ET"
+    )
+    minimal_pdf = (
+        b"%PDF-1.4\n1 0 obj << /Length "
+        + str(len(stream_body)).encode()
+        + b" /Filter /FlateDecode >>\nstream\n"
+        + stream_body
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    fb_txt = _extract_pdf_text_fallback(minimal_pdf)
+    assert "77.3 mm" in fb_txt and "N-BK7" in fb_txt, fb_txt
+    hints = _extract_optical_hints(fb_txt)
+    assert "N-BK7" in (hints.get("materials") or [])
+    assert hints.get("radius_matches") and hints.get("thickness_matches") and hints.get("efl_matches"), hints
+
+    # 3. web_fetch_page handles SPA JSON page, PDF datasheet, and empty JS/bot-blocked shell cleanly
+    def _mock_web(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p.endswith(".pdf"):
+            return httpx.Response(200, content=minimal_pdf, headers={"Content-Type": "application/pdf"})
+        if "spa" in p:
+            return httpx.Response(200, content=spa_html.encode("utf-8"), headers={"Content-Type": "text/html"})
+        if "cf" in p:
+            return httpx.Response(
+                200,
+                content=b"<html><body><h1>Just a moment...</h1><p>Checking your browser</p></body></html>",
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(
+            200,
+            content=b'<html><body><noscript>Please enable JavaScript</noscript><a href="/docs/spec.pdf">PDF</a></body></html>',
+            headers={"Content-Type": "text/html"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_mock_web), follow_redirects=False) as cli:
+        res_spa = web_fetch_page("https://93.184.216.34/spa", client=cli)
+        assert res_spa["ok"] and res_spa["is_js_shell"] is False
+        assert any("LA1433-Zemax(ZMX).zip" in u for u in res_spa["model_links"])
+        assert "77.3 mm" in res_spa["text_preview"]
+
+        res_pdf = web_fetch_page("https://93.184.216.34/LA1433.pdf", client=cli)
+        assert res_pdf["ok"] and res_pdf["is_pdf"] is True
+        assert "77.3 mm" in res_pdf["text_preview"] and "N-BK7" in (res_pdf["optical_hints"].get("materials") or [])
+
+        res_js = web_fetch_page("https://93.184.216.34/empty", client=cli)
+        assert res_js["ok"] and res_js["is_js_shell"] is True
+        assert any(u.endswith("/docs/spec.pdf") for u in res_js["pdf_links"])
+        assert "PDF" in res_js["hint"]
+
+        res_cf = web_fetch_page("https://93.184.216.34/cf", client=cli)
+        assert res_cf["ok"] and res_cf["is_bot_blocked"] is True and "禁止绕过" in res_cf["hint"]
+
+    print("[PASS] Plan A Web Catalog: Embedded JSON specs, script .zmx/.pdf links, PDF parsing & JS/bot shell hints verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -746,6 +837,7 @@ def main() -> None:
     test_7_lensbench_breaker_and_ai_cancel()
     test_8_metric_rules_field_types_and_clean_copy()
     test_9_codex_v3_re_audit_fixes()
+    test_10_web_catalog_plan_a_extraction()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 
