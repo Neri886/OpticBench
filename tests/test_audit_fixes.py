@@ -828,6 +828,98 @@ def test_10_web_catalog_plan_a_extraction() -> None:
     print("[PASS] Plan A Web Catalog: Embedded JSON specs, script .zmx/.pdf links, PDF parsing & JS/bot shell hints verified.")
 
 
+def test_11_self_updater_and_security() -> None:
+    import os
+    import subprocess
+    from fastapi.testclient import TestClient
+    from opticbench.updater import UpdateManager, _sanitize_remote_url
+    from opticbench import server as srv
+
+    # 1. Remote URL credential sanitizer never leaks PAT/password
+    assert _sanitize_remote_url("https://user:ghp_secret123@github.com/Neri886/OpticBench.git") == "https://github.com/Neri886/OpticBench"
+    assert _sanitize_remote_url("git@github.com:Neri886/OpticBench.git") == "https://github.com/Neri886/OpticBench"
+
+    # 2. Archive mode (no .git) reports cleanly without crashing
+    with tempfile.TemporaryDirectory(prefix="ob_upd_arch_") as td:
+        mgr_arch = UpdateManager(Path(td))
+        st_arch = mgr_arch.get_status()
+        assert st_arch["ok"] is True and st_arch["local"]["mode"] == "archive"
+        chk_arch = mgr_arch.check_for_updates()
+        assert chk_arch["ok"] is True and chk_arch["has_update"] is False and chk_arch["can_auto_update"] is False
+        app_arch = mgr_arch.apply_update()
+        assert app_arch["ok"] is False
+
+    # 3. Full local bare-repo Git check -> dirty-tree block -> clean ff-only pull -> data/ preserved
+    with tempfile.TemporaryDirectory(prefix="ob_upd_git_") as td:
+        td_p = Path(td)
+        bare = td_p / "origin.git"
+        work_a = td_p / "work_a"
+        work_b = td_p / "work_b"
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Tester",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Tester",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+
+        def _g(args: list[str], cwd: Path) -> None:
+            r = subprocess.run(["git", *args], cwd=str(cwd), env=git_env, capture_output=True, text=True)
+            assert r.returncode == 0, f"git {args} failed: {r.stderr}"
+
+        bare.mkdir()
+        _g(["init", "--bare", "-b", "main"], bare)
+        _g(["clone", str(bare), str(work_a)], td_p)
+        _g(["checkout", "-b", "main"], work_a)
+        (work_a / ".gitignore").write_text("data/\n", encoding="utf-8")
+        (work_a / "app.py").write_text("VERSION = 1\n", encoding="utf-8")
+        _g(["add", "."], work_a)
+        _g(["commit", "-m", "initial commit"], work_a)
+        _g(["push", "-u", "origin", "main"], work_a)
+
+        _g(["clone", str(bare), str(work_b)], td_p)
+        # Create local user data/ file that MUST survive update untouched
+        (work_b / "data").mkdir()
+        (work_b / "data" / "catalog.sqlite").write_text("LOCAL_CATALOG_DATA", encoding="utf-8")
+
+        # Push a new commit from work_a to bare origin
+        (work_a / "app.py").write_text("VERSION = 2\n", encoding="utf-8")
+        _g(["add", "app.py"], work_a)
+        _g(["commit", "-m", "feat: upgrade to v2"], work_a)
+        _g(["push", "origin", "main"], work_a)
+
+        mgr = UpdateManager(work_b)
+        # Dirty working tree must detect update but BLOCK auto-update
+        (work_b / "app.py").write_text("VERSION = 999\n", encoding="utf-8")
+        chk_dirty = mgr.check_for_updates()
+        assert chk_dirty["ok"] is True and chk_dirty["has_update"] is True and chk_dirty["behind_count"] == 1
+        assert chk_dirty["can_auto_update"] is False and "未提交" in chk_dirty["block_reason"]
+        app_dirty = mgr.apply_update(install_deps=False)
+        assert app_dirty["ok"] is False and "未提交" in app_dirty["error"]
+
+        # Clean tree -> check & apply succeeds cleanly, sets restart_required=True, keeps data/ intact
+        _g(["checkout", "--", "app.py"], work_b)
+        chk_clean = mgr.check_for_updates()
+        assert chk_clean["ok"] is True and chk_clean["can_auto_update"] is True
+        assert chk_clean["pending_commits"][0]["subject"] == "feat: upgrade to v2"
+
+        app_ok = mgr.apply_update(install_deps=False)
+        assert app_ok["ok"] is True and app_ok["updated"] is True
+        assert app_ok["restart_required"] is True and "app.py" in app_ok["changed_files"]
+        assert (work_b / "app.py").read_text(encoding="utf-8") == "VERSION = 2\n"
+        assert (work_b / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "LOCAL_CATALOG_DATA"
+
+    # 4. API security: GET status is read-only; POST check/apply/restart require session token
+    client = TestClient(srv.app)
+    r_st = client.get("/api/system/update/status")
+    assert r_st.status_code == 200 and r_st.json()["ok"] is True
+    for ep in ("/api/system/update/check", "/api/system/update/apply", "/api/system/restart"):
+        r_no_tok = client.post(ep)
+        assert r_no_tok.status_code == 403, f"{ep} must require session token, got {r_no_tok.status_code}"
+
+    print("[PASS] Feature: Self-updater (git ff-only, dirty guard, data/ preservation, archive mode & token auth) verified.")
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -838,6 +930,7 @@ def main() -> None:
     test_8_metric_rules_field_types_and_clean_copy()
     test_9_codex_v3_re_audit_fixes()
     test_10_web_catalog_plan_a_extraction()
+    test_11_self_updater_and_security()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 
