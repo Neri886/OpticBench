@@ -1,6 +1,6 @@
 # OpticBench — 实验室可视化光路搭台、双引擎仿真与开放式 AI 光学工作台
 
-面向光学实验室的 Windows 桌面 / 本地 Web 一体化平台：支持**积木式光路搭建、88 款轴锥镜与 21,000+ 现货镜头库、联网光学模型检索与入库、样品培养皿环境建模、LensBench + Zemax OpticStudio (ZOS-API / POP Z-Scan) 双仿真引擎、双引擎 1D/2D/3D 自动化参数扫描、可导出代码规则的可扩展专项指标包、界面一键检测更新，以及基于 DeepSeek-Harness 微内核架构的开放式 AI 光学 Agent（支持热插拔 Plugins 与 `SKILL.md`）**。
+面向光学实验室的 Windows 桌面应用：支持**积木式光路搭建、88 款轴锥镜与 21,000+ 现货镜头库、联网光学模型检索与入库、样品培养皿环境建模、LensBench + Zemax OpticStudio (ZOS-API / POP Z-Scan) 双仿真引擎、双引擎 1D/2D/3D 自动化参数扫描、可导出代码规则的可扩展专项指标包、界面一键检测更新，以及基于 DeepSeek-Harness 微内核架构的开放式 AI 光学 Agent（支持热插拔 Plugins 与 `SKILL.md`）**。
 
 > 完整操作指南、AI 提示词示例、插件/Skill 开发方式与错误码速查请阅读 👉 [**USAGE.md（详细使用说明书）**](USAGE.md)
 
@@ -94,7 +94,7 @@ python -c "import fastapi, uvicorn, webview, httpx, numpy; print('Dependencies O
 
 ## 启动方式
 
-### 方式一：原生桌面应用（推荐）
+### 方式一：原生桌面应用
 
 直接双击根目录下的 [`OpticBench.vbs`](OpticBench.vbs) 即可无黑框启动并置顶显示独立桌面窗口（100% 本地离线静态资源）。
 
@@ -104,13 +104,13 @@ python -c "import fastapi, uvicorn, webview, httpx, numpy; print('Dependencies O
 powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1
 ```
 
-### 方式二：命令行 + 浏览器模式
+也可运行 `python launch_opticbench.pyw`。两个入口都启动同一个桌面应用：本机回环后端随窗口启动和退出，界面使用 pywebview + Edge WebView2，缓存位于 `data/webview2_cache`。窗口启动失败时请按弹窗提示修复依赖。
 
-```powershell
-python run_opticbench.py
-```
+### 项目工作区与长期记忆
 
-启动后访问 `http://127.0.0.1:8765`。
+首次启动自动创建“默认项目”。切换项目后，对比工具和 AI 接续该项目的记录。可从左侧项目栏管理，也可使用带 `X-OpticBench-Token` 的本机 API 管理。
+
+每个项目独立保存光路、分析摘要、界面状态、方案快照、AI 对话和长期记忆。复制项目会一并复制这些数据，之后互不影响。可让 AI 记住设计约束和已验证的仿真结论；清空对话不会清除这些记忆。详见 [使用手册](USAGE.md)。
 
 ---
 
@@ -124,7 +124,7 @@ python run_opticbench.py
 
 > **维护者自动发版**：已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，更新 `opticbench/version.json` 版本号并推送标签即可全自动构建并发布 GitHub Release：
 > ```powershell
-> git tag v0.3.1
+> git tag v0.4.0
 > git push origin main --tags
 > ```
 > 本地手工构建三件套（完整包 + 轻量更新包 + `latest.json`）：`python scripts/build_release.py`。
@@ -144,6 +144,13 @@ python run_opticbench.py
 > 更多运行日志位于项目目录的 `data\opticbench_desktop.log`。
 
 ---
+
+## 0.4.0 · 统一桌面工作台
+
+- 三栏可拖动调宽，左侧项目栏可折叠。悬停光路间隙插入元件，旁路保留间距，支持撤销 / 重做。
+- 全局光学知识库与项目局部知识库分离。AI 支持 SSE 流式回复、多模态附件、按 Token 预算滚动压缩、长输出暂存（Spool）、Python 沙箱、MCP 客户端与只读 Subagent。
+- 轴锥分析提供 Nyquist 采样与 PSF 窗口保护。上传实拍照片或二维 CSV/TSV，用 `lab-beam-diagnostics` 对照 Huygens / POP 排查光斑。
+- 项目卡片 **📄** 下载离线 HTML 报告，Shift + 点击下载 Markdown；**⬇** 导出 `.obproj.zip`，侧栏 **⬆ 导入** 恢复为独立新项目。
 
 ## 核心能力一览
 

@@ -374,11 +374,48 @@ def _format_cb_line(
     return "  ".join(tokens)
 
 
+def materialize_active_bench(spec: BenchSpec) -> tuple[BenchSpec, list[str]]:
+    """Return a BenchSpec with bypassed elements skipped while preserving total axial air path."""
+    if not any(el.bypassed for el in spec.elements):
+        return spec, []
+
+    active_elements: list[ElementSpec] = []
+    bypassed_names: list[str] = []
+    carried_air = 0.0
+
+    for el in spec.elements:
+        if el.bypassed:
+            bypassed_names.append(el.name)
+            surfs = expand_element_surfaces(el)
+            axial_len = sum(abs(s.thickness_after_mm or 0.0) for s in surfs[:-1])
+            carried_air += float(el.spacing_before_mm) + axial_len
+            continue
+        if abs(carried_air) > 1e-12:
+            active_elements.append(el.model_copy(update={"spacing_before_mm": float(el.spacing_before_mm) + carried_air}))
+            carried_air = 0.0
+        else:
+            active_elements.append(el)
+
+    ip = spec.image_plane
+    if abs(carried_air) > 1e-12 and active_elements:
+        ch = ip.chamber
+        if ch.mode == "dish_liquid":
+            ip = ip.model_copy(update={"chamber": ch.model_copy(update={"air_gap_before_mm": float(ch.air_gap_before_mm) + carried_air})})
+        elif ch.mode == "air" and not ip.auto_focus:
+            ip = ip.model_copy(update={"distance_mm": float(ip.distance_mm) + carried_air})
+
+    active_spec = spec.model_copy(update={"elements": active_elements, "image_plane": ip})
+    note = f"已旁路跳过 {len(bypassed_names)} 个元件（保留轴向空气距）：{', '.join(bypassed_names[:4])}"
+    return active_spec, [note]
+
+
 def compile_bench(spec: BenchSpec) -> CompiledBench:
     """Compile a validated BenchSpec into a LensBench .lens text document."""
     warnings: list[str] = []
     canonical_json = json.dumps(spec.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
     spec_sha = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()[:16]
+    spec, bypass_notes = materialize_active_bench(spec)
+    warnings.extend(bypass_notes)
 
     lines: list[str] = []
     safe_title = spec.title.replace('"', "'").replace("\n", " ")
@@ -401,6 +438,8 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
     if src.telecentric:
         ap_parts.append("telecentric")
     lines.append(" ".join(ap_parts))
+    if src.apodization_type == "cosine_cubed" or (src.apodization_type == "gaussian" and src.apodization_factor > 0):
+        warnings.append("LensBench 几何光线不按光瞳切趾加权；请用 Zemax Huygens PSF / POP 分析切趾的波动效应。")
 
     # Wavelengths
     for idx, w in enumerate(src.wavelengths_um):
@@ -449,6 +488,7 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
     # We keep a list of mutable surface dicts so we can cleanly assign trailing air gaps
     emitted: list[dict[str, Any]] = []
     prop_sign = 1.0  # flips after MIRROR
+    last_is_mirror = False
 
     def _add_raw(line_builder) -> int:
         nonlocal surf_idx
@@ -513,7 +553,8 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
                 )
             else:
                 # Last physical surface of element
-                if norm_glass == "MIRROR":
+                last_is_mirror = norm_glass == "MIRROR"
+                if last_is_mirror:
                     prop_sign = -prop_sign
                 if use_cb:
                     # Return along tilted local axis from tilted rear vertex back to tilted pivot
@@ -576,15 +617,15 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
             custom_vd=chamber.custom_medium_vd,
         )
         if emitted:
-            if has_coordbreak and spec.elements and spec.elements[-1].pose.is_nonzero():
-                # CB cannot carry glass; add a flat interface at nominal rear vertex
+            if last_is_mirror or spec.elements[-1].pose.is_nonzero():
+                # Add a flat liquid boundary without replacing the mirror or pose return.
                 n_iface = _add_raw(
                     lambda n, t, g, m=med: f'surf {n}  T={t if isinstance(t, str) else _fmt_num(t)}  glass={m}  comment="Immersion Medium"'
                 )
                 chamber_surfaces.append(n_iface)
             else:
                 emitted[-1]["trailing_glass"] = med
-            if use_solve_focus:
+            if use_solve_focus and not last_is_mirror:
                 emitted[-1]["trailing_t"] = "solve(focus)"
             else:
                 emitted[-1]["trailing_t"] = emitted[-1]["trailing_t"] + prop_sign * chamber.depth_in_medium_mm
@@ -787,6 +828,7 @@ def _emit_zmx_surface(
 
 def compile_bench_to_zmx(spec: BenchSpec) -> str:
     """Compile BenchSpec directly to an OpticStudio-compatible .zmx file (pure Python, offline)."""
+    spec, _ = materialize_active_bench(spec)
     lines: list[str] = [
         "VERS 240100 1 1",
         "MODE SEQ",
@@ -803,6 +845,12 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
         lines.append(f"FNUM {src.aperture_value:.10g} 0")
     else:
         lines.append("FLOA")
+
+    if src.apodization_type == "cosine_cubed" or (src.apodization_type == "gaussian" and src.apodization_factor > 0):
+        apod_code = 1 if src.apodization_type == "gaussian" else 2
+        lines.append(f"APOD {apod_code} {src.apodization_factor:.10g}")
+        # OpticStudio's native ZMX record stores the same settings in reverse order.
+        lines.append(f"GFAC {src.apodization_factor:.10g} {apod_code}")
 
     if src.afocal_image:
         lines.append("AFOC 1")
@@ -861,7 +909,7 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
         if seg.surf_type == "paraxial":
             stype = "PARAXIAL"
             parms[1] = float(seg.paraxial_f_mm or 100.0)
-            parms[2] = 1.0
+            parms[2] = 0.0
         elif seg.surf_type == "evenasph":
             stype = "EVENASPH"
             even_map = {"a2": 1, "a4": 2, "a6": 3, "a8": 4, "a10": 5, "a12": 6, "a14": 7, "a16": 8}
@@ -973,7 +1021,7 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
             custom_vd=chamber.custom_medium_vd,
         )
         if len(raw_surfs) > 1:
-            if raw_surfs[-1]["stype"] == "COORDBRK":
+            if raw_surfs[-1]["stype"] == "COORDBRK" or raw_surfs[-1].get("glass") == "MIRROR":
                 raw_surfs.append(
                     {
                         "stype": "STANDARD",

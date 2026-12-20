@@ -1,4 +1,4 @@
-"""Backend manager for the isolated Zemax ZOS-API worker, POP jobs, and LensBench comparison."""
+"""Backend manager for the isolated Zemax ZOS-API worker and analysis jobs."""
 
 from __future__ import annotations
 
@@ -19,7 +19,16 @@ from typing import Any, Callable
 
 from .engine import SimulationService, _extract_scalar_from_analysis
 from .errors import record_error
-from .models import BenchSpec, ZemaxCoreRequest, ZemaxPopRequest
+from .models import BenchSpec, ZemaxCoreRequest, ZemaxHuygensRequest, ZemaxPopRequest
+
+MAX_ACTIVE_SCAN_JOBS = 2
+MAX_TERMINAL_SCAN_JOBS = 6
+_ACTIVE_SCAN_STATUSES = {"queued", "running"}
+_STALE_SCAN_MODEL = "OB-ZMX-409: Zemax 当前加载的模型已变更，请重新同步工作台光路后再扫描。"
+
+
+class _StaleScanModelError(RuntimeError):
+    pass
 
 
 def _compute_spec_sha256(spec: BenchSpec) -> str:
@@ -31,7 +40,7 @@ class ZemaxService:
     """Thread-safe controller for the on-demand Zemax OpticStudio ZOS-API worker.
 
     Guarantees:
-    - Atomic lock across write -> load_zmx -> core_analysis / run_pop with unique per-sync .zmx files
+    - Atomic lock across write -> load_zmx -> analysis with unique per-sync .zmx files
       and spec_sha256 identity tagging (prevents concurrent cross-contamination).
     - Background stderr drain + queue-based bounded timeouts on handshake, RPC, and disconnect.
     """
@@ -63,9 +72,12 @@ class ZemaxService:
         self._last_synced_zmx: Path | None = None
         self._last_synced_spec: BenchSpec | None = None
         self._active_spec_sha: str | None = None
+        self._loaded_spec_sha256: str | None = None
+        self._model_revision = uuid.uuid4().hex
 
         self._pop_jobs: dict[str, dict[str, Any]] = {}
-        self._pop_lock = threading.Lock()
+        self._huygens_jobs: dict[str, dict[str, Any]] = {}
+        self._scan_jobs_lock = threading.Lock()
         atexit.register(self.disconnect)
 
     @property
@@ -116,6 +128,10 @@ class ZemaxService:
     def _is_proc_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _invalidate_model_identity(self) -> None:
+        self._active_spec_sha = self._loaded_spec_sha256 = None
+        self._model_revision = uuid.uuid4().hex
+
     def _kill_proc_now(self, proc: subprocess.Popen[str] | None = None) -> None:
         target = proc if proc is not None else self._proc
         if target is not None:
@@ -133,7 +149,7 @@ class ZemaxService:
             self._proc = None
             self._out_q = None
             self._connected = False
-            self._active_spec_sha = None
+            self._invalidate_model_identity()
             self._last_info = {"connected": False, "mode": "disconnected"}
 
     def _stderr_tail(self) -> str:
@@ -142,6 +158,7 @@ class ZemaxService:
     def _spawn_worker_locked(self, handshake_timeout_s: float = 25.0) -> None:
         if self._is_proc_alive():
             return
+        self._invalidate_model_identity()
         worker_script = Path(__file__).resolve().parent / "zemax_worker.py"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         env = os.environ.copy()
@@ -218,6 +235,7 @@ class ZemaxService:
         params: dict[str, Any] | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
         timeout_s: float = 90.0,
+        max_total_s: float | None = None,
     ) -> dict[str, Any]:
         if not self._is_proc_alive() or self._out_q is None:
             self._spawn_worker_locked()
@@ -233,8 +251,17 @@ class ZemaxService:
             raise RuntimeError(err["display"])
 
         deadline = time.monotonic() + max(1.0, float(timeout_s))
+        hard_deadline = time.monotonic() + float(max_total_s) if max_total_s else None
         while True:
-            rem = deadline - time.monotonic()
+            now = time.monotonic()
+            rem = deadline - now
+            if hard_deadline is not None:
+                rem = min(rem, hard_deadline - now)
+                if now >= hard_deadline:
+                    self._kill_proc_now()
+                    raise RuntimeError(
+                        f"Zemax 指令 {cmd} 总耗时超过上限 ({max_total_s:.0f}s)，已自动回收工作进程，请适当降低采样率或平面数。"
+                    )
             if rem <= 0:
                 err_tail = self._stderr_tail()
                 self._kill_proc_now()
@@ -270,7 +297,10 @@ class ZemaxService:
                 continue
             if msg.get("id") == req_id:
                 if not msg.get("ok"):
-                    raise RuntimeError(str(msg.get("error") or "Zemax 执行失败"))
+                    error = str(msg.get("error") or "Zemax 执行失败")
+                    if cmd in ("run_pop", "run_huygens_psf") and msg.get("traceback"):
+                        error += "\n" + str(msg["traceback"])
+                    raise RuntimeError(error)
                 return msg.get("result") or {}
 
     def status(self) -> dict[str, Any]:
@@ -347,6 +377,7 @@ class ZemaxService:
         zmx_text = self.sim_service.export_zmx(spec)
         out_path = self.jobs_root / f"synced_{spec_sha}_{uuid.uuid4().hex[:6]}.zmx"
         out_path.write_text(zmx_text, encoding="utf-8")
+        self._invalidate_model_identity()
         info = self._rpc_locked(
             "load_zmx",
             {"path": str(out_path), "label": f"{spec.title} (来自工作台)"},
@@ -355,7 +386,7 @@ class ZemaxService:
         self._last_info = info
         self._last_synced_zmx = out_path
         self._last_synced_spec = spec
-        self._active_spec_sha = spec_sha
+        self._active_spec_sha = self._loaded_spec_sha256 = spec_sha
         self._prune_old_synced_files()
         return dict(info), spec_sha
 
@@ -365,6 +396,7 @@ class ZemaxService:
         with self._lock:
             info, spec_sha = self._sync_bench_locked(spec)
             info["spec_sha256"] = spec_sha
+            info["model_revision"] = self._model_revision
             return self._decorate_status(info)
 
     def load_uploaded_file(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
@@ -378,12 +410,13 @@ class ZemaxService:
             if not self._connected:
                 raise RuntimeError("请先点击「连接 Zemax 引擎」再加载镜头文件。")
             out_path.write_bytes(raw_bytes)
+            self._invalidate_model_identity()
             info = self._rpc_locked("load_zmx", {"path": str(out_path), "label": safe_name}, timeout_s=30.0)
             self._last_info = info
             self._last_synced_zmx = out_path
             self._last_synced_spec = None
             self._active_spec_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
-            return self._decorate_status(info)
+            return self._decorate_status({**info, "spec_sha256": None, "model_revision": self._model_revision})
 
     def open_in_gui(self) -> dict[str, Any]:
         self._require_enabled("在 OpticStudio 中打开光路")
@@ -527,37 +560,123 @@ class ZemaxService:
 
     # --- Asynchronous POP Job Runner ---
     def start_pop_job(self, req: ZemaxPopRequest) -> dict[str, Any]:
-        self._require_enabled("Zemax POP 物理光学传播")
+        return self._start_scan_job(req, self._pop_jobs, "run_pop", "zpop", "POP")
+
+    def get_pop_job(self, job_id: str) -> dict[str, Any]:
+        return self._get_scan_job(self._pop_jobs, job_id, "POP")
+
+    def cancel_pop_job(self, job_id: str) -> dict[str, Any]:
+        return self._cancel_scan_job(self._pop_jobs, job_id, "POP")
+
+    def start_huygens_job(self, req: ZemaxHuygensRequest) -> dict[str, Any]:
+        return self._start_scan_job(req, self._huygens_jobs, "run_huygens_psf", "zhpsf", "惠更斯 PSF")
+
+    def get_huygens_job(self, job_id: str) -> dict[str, Any]:
+        return self._get_scan_job(self._huygens_jobs, job_id, "惠更斯 PSF")
+
+    def cancel_huygens_job(self, job_id: str) -> dict[str, Any]:
+        return self._cancel_scan_job(self._huygens_jobs, job_id, "惠更斯 PSF")
+
+    def run_huygens_psf_sync(self, req: ZemaxHuygensRequest, timeout_s: float = 180.0) -> dict[str, Any]:
+        """Run Huygens PSF synchronously; timeout_s bounds worker inactivity."""
+        self._require_enabled("Zemax 惠更斯 PSF")
+        with self._lock:
+            return self._run_scan_locked("run_huygens_psf", req, timeout_s=timeout_s, max_total_s=240.0)
+
+    def _run_scan_locked(
+        self, cmd: str, req: ZemaxPopRequest | ZemaxHuygensRequest, *,
+        timeout_s: float, max_total_s: float | None = None, cancel_file: Path | None = None,
+        on_progress: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         if not self._connected:
             raise RuntimeError("请先点击「连接 Zemax 引擎」。")
-        job_id = f"zpop-{uuid.uuid4().hex[:10]}"
+        if req.sync_from_spec and req.spec is not None:
+            self._sync_bench_locked(req.spec)
+        elif not req.sync_from_spec and req.expected_spec_sha256 is not None:
+            if self._loaded_spec_sha256 != req.expected_spec_sha256:
+                raise _StaleScanModelError(_STALE_SCAN_MODEL)
+        spec_sha, revision = self._loaded_spec_sha256, self._model_revision
+        params = req.model_dump(mode="json", exclude={"spec", "sync_from_spec", "expected_spec_sha256"})
+        if cancel_file is not None:
+            params["cancel_file"] = str(cancel_file)
+        result = self._rpc_locked(cmd, params, on_progress=on_progress, timeout_s=timeout_s, max_total_s=max_total_s)
+        result["spec_sha256"] = spec_sha
+        result["model_revision"] = revision
+        # The browser sends thin snapshots without the original per-plane box_um.
+        best = (result.get("axial_summary") or {}).get("best_plane_index", result.get("best_plane_index"))
+        planes = result.get("planes") or []
+        if type(best) is int and 0 <= best < len(planes) and planes[best].get("box_um") is not None:
+            result.setdefault("config", {})["window_um"] = planes[best]["box_um"]
+        if cmd == "run_huygens_psf" and isinstance(req, ZemaxHuygensRequest):
+            from .fast_rail import analyze_axicon_huygens_guard
+            guard = analyze_axicon_huygens_guard(
+                req.spec,
+                int(req.pupil_sampling),
+                int(req.image_sampling),
+                float(req.image_delta_um),
+                wave_index=int(req.wave_index),
+            )
+            result["sampling_guard"] = guard
+            if guard.get("warnings"):
+                existing = list(result.get("warnings") or [])
+                for w in guard["warnings"]:
+                    if w not in existing:
+                        existing.append(w)
+                result["warnings"] = existing
+        return result
+
+    def _prune_scan_jobs_locked(self) -> None:
+        for jobs in (self._pop_jobs, self._huygens_jobs):
+            terminal = [jid for jid, job in jobs.items() if job["status"] not in _ACTIVE_SCAN_STATUSES]
+            for jid in terminal[:-MAX_TERMINAL_SCAN_JOBS]:
+                del jobs[jid]
+
+    def _start_scan_job(
+        self, req: ZemaxPopRequest | ZemaxHuygensRequest,
+        jobs: dict[str, dict[str, Any]], cmd: str, prefix: str, label: str,
+    ) -> dict[str, Any]:
+        self._require_enabled("Zemax POP 物理光学传播" if cmd == "run_pop" else f"Zemax {label}")
+        if not self._connected:
+            raise RuntimeError("请先点击「连接 Zemax 引擎」。")
+        job_id = f"{prefix}-{uuid.uuid4().hex[:10]}"
         cancel_file = self.jobs_root / f"{job_id}.cancel"
-        if cancel_file.exists():
-            cancel_file.unlink()
         total = req.num_planes if req.z_scan else 1
         job = {
             "job_id": job_id,
-            "status": "running",
+            "status": "running",  # The existing polling API uses running for queued work too.
             "done": 0,
             "total": total,
             "progress_pct": 0.0,
-            "message": "正在启动 Zemax POP 物理光学传播...",
+            "message": f"Zemax {label} 任务已排队...",
             "started_at": time.time(),
             "elapsed_s": 0.0,
             "result": None,
             "error": None,
             "cancel_file": str(cancel_file),
         }
-        with self._pop_lock:
-            self._pop_jobs[job_id] = job
+        with self._scan_jobs_lock:
+            self._prune_scan_jobs_locked()
+            active = sum(
+                j["status"] in _ACTIVE_SCAN_STATUSES
+                for group in (self._pop_jobs, self._huygens_jobs) for j in group.values()
+            )
+            if active >= MAX_ACTIVE_SCAN_JOBS:
+                raise RuntimeError("OB-ZMX-429: 当前已有多个 Zemax 扫描任务正在运行或排队，请等待完成或先取消后再试。")
+            jobs[job_id] = job
+            initial = {k: v for k, v in job.items() if k != "cancel_file"}
+
+        def _update(**changes: Any) -> None:
+            with self._scan_jobs_lock:
+                job.update(changes)
 
         def _worker() -> None:
             t0 = time.perf_counter()
+            result = None
+            error = error_id = None
             try:
                 def _on_prog(done: int, tot: int, msg: str) -> None:
                     pct = round(done / max(tot, 1) * 100.0, 1)
-                    self._update_pop_job(
-                        job_id,
+                    _update(
                         done=done,
                         total=tot,
                         progress_pct=pct,
@@ -565,88 +684,61 @@ class ZemaxService:
                         elapsed_s=round(time.perf_counter() - t0, 2),
                     )
 
-                # Hold ONE atomic lock across sync + run_pop so concurrent requests cannot swap models!
+                # A concurrent request cannot swap the model between sync and analysis.
                 with self._lock:
-                    if not self._connected:
-                        raise RuntimeError("请先点击「连接 Zemax 引擎」。")
-                    expected_sha = self._active_spec_sha
-                    if req.sync_from_spec and req.spec is not None:
-                        self._update_pop_job(job_id, message="正在同步工作台光路到 Zemax...")
-                        _, expected_sha = self._sync_bench_locked(req.spec)
-                    res = self._rpc_locked(
-                        "run_pop",
-                        {
-                            "start_surface": req.start_surface,
-                            "end_surface": req.end_surface,
-                            "wave_index": req.wave_index,
-                            "field_index": req.field_index,
-                            "sampling": req.sampling,
-                            "beam_type": req.beam_type,
-                            "waist_mm": req.waist_mm,
-                            "init_width_mm": req.init_width_mm,
-                            "data_type": req.data_type,
-                            "output_box_um": req.output_box_um,
-                            "auto_resample_intermediate": req.auto_resample_intermediate,
-                            "use_angular_spectrum": req.use_angular_spectrum,
-                            "z_scan": req.z_scan,
-                            "dz_start_mm": req.dz_start_mm,
-                            "dz_end_mm": req.dz_end_mm,
-                            "num_planes": req.num_planes,
-                            "cancel_file": str(cancel_file),
-                        },
-                        on_progress=_on_prog,
-                        timeout_s=180.0,
-                    )
-                    res["spec_sha256"] = expected_sha
-                cancelled = cancel_file.exists()
-                self._update_pop_job(
-                    job_id,
-                    status="cancelled" if cancelled else "done",
-                    progress_pct=100.0 if not cancelled else job.get("progress_pct", 0.0),
-                    elapsed_s=round(time.perf_counter() - t0, 2),
-                    message="POP 传播已完成" if not cancelled else "已取消（已保留已完成平面）",
-                    result=res,
-                )
+                    if not cancel_file.exists():
+                        _update(message=f"正在运行 Zemax {label}...")
+                        result = self._run_scan_locked(
+                            cmd, req, on_progress=_on_prog, timeout_s=180.0, max_total_s=240.0, cancel_file=cancel_file,
+                        )
             except Exception as exc:
-                self._update_pop_job(
-                    job_id,
-                    status="error",
-                    elapsed_s=round(time.perf_counter() - t0, 2),
-                    error=str(exc),
-                    message=f"POP 运行失败: {exc}",
-                )
+                err = record_error("OB-ZMX-500", str(exc), exc=exc, context={"job_id": job_id})
+                error_id = err["trace_id"]
+                message = _STALE_SCAN_MODEL if isinstance(exc, _StaleScanModelError) else f"{label} 扫描失败，请查看诊断日志。"
+                error = f"{message}（诊断 ID: #{error_id}）"
             finally:
-                try:
-                    if cancel_file.exists():
-                        cancel_file.unlink()
-                except Exception:
-                    pass
+                with self._scan_jobs_lock:
+                    cancelled = cancel_file.exists()
+                    try:
+                        cancel_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    job.update(
+                        status="error" if error else "cancelled" if cancelled else "done",
+                        progress_pct=job["progress_pct"] if error or cancelled else 100.0,
+                        elapsed_s=round(time.perf_counter() - t0, 2),
+                        message=error or ("已取消" if cancelled else f"{label} 分析已完成"),
+                        result=result,
+                        error=error,
+                        error_id=error_id,
+                    )
+                    jobs[job_id] = jobs.pop(job_id)  # Order terminal retention by completion.
+                    self._prune_scan_jobs_locked()
 
-        threading.Thread(target=_worker, daemon=True).start()
-        return self.get_pop_job(job_id)
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except RuntimeError:
+            with self._scan_jobs_lock:
+                del jobs[job_id]
+            raise
+        return initial
 
-    def _update_pop_job(self, job_id: str, **kwargs: Any) -> None:
-        with self._pop_lock:
-            j = self._pop_jobs.get(job_id)
-            if j is not None:
-                j.update(kwargs)
-
-    def get_pop_job(self, job_id: str) -> dict[str, Any]:
-        with self._pop_lock:
-            j = self._pop_jobs.get(job_id)
+    def _get_scan_job(self, jobs: dict[str, dict[str, Any]], job_id: str, label: str) -> dict[str, Any]:
+        with self._scan_jobs_lock:
+            j = jobs.get(job_id)
             if j is None:
-                raise KeyError(f"未找到 POP 任务: {job_id}")
+                raise KeyError(f"未找到 {label} 任务: {job_id}")
             out = {k: v for k, v in j.items() if k != "cancel_file"}
-            if out["status"] == "running":
+            if out["status"] in _ACTIVE_SCAN_STATUSES:
                 out["elapsed_s"] = round(time.time() - out["started_at"], 2)
             return out
 
-    def cancel_pop_job(self, job_id: str) -> dict[str, Any]:
-        with self._pop_lock:
-            j = self._pop_jobs.get(job_id)
+    def _cancel_scan_job(self, jobs: dict[str, dict[str, Any]], job_id: str, label: str) -> dict[str, Any]:
+        with self._scan_jobs_lock:
+            j = jobs.get(job_id)
             if j is None:
-                raise KeyError(f"未找到 POP 任务: {job_id}")
-            cf = Path(j["cancel_file"])
-            cf.write_text("cancel", encoding="utf-8")
-            j["message"] = "正在取消 POP 扫描..."
+                raise KeyError(f"未找到 {label} 任务: {job_id}")
+            if j["status"] in _ACTIVE_SCAN_STATUSES:
+                Path(j["cancel_file"]).write_text("cancel", encoding="utf-8")
+                j["message"] = f"正在取消 {label} 扫描..."
             return {k: v for k, v in j.items() if k != "cancel_file"}

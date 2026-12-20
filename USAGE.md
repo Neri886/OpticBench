@@ -1,6 +1,6 @@
 # OpticBench 使用说明书
 
-> **OpticBench** 是面向光学实验室的桌面 / 本地 Web 一体化平台：集**积木式光路搭台、样品池环境建模、双仿真引擎（LensBench + Zemax OpticStudio ZOS-API）、自动化敏感度扫描、可扩展指标专项包，以及基于 DeepSeek-Harness 微内核的开放式 AI 光学 Agent** 于一体。
+> **OpticBench** 是面向光学实验室的桌面应用：集**积木式光路搭台、样品池环境建模、双仿真引擎（LensBench + Zemax OpticStudio ZOS-API）、自动化敏感度扫描、可扩展指标专项包，以及基于 DeepSeek-Harness 微内核的开放式 AI 光学 Agent** 于一体。
 
 ---
 
@@ -30,12 +30,23 @@
   - **LensBench（快速几何/色差引擎）**：默认路径 `E:\LensBench\bridge\lb.exe`，可通过环境变量 `LENSBENCH_EXE` 指定自定义路径；若离线或授权过期，纯 Python `.zmx` 导出、Zemax 面板与双引擎自动扫描仍可 100% 正常工作。
 
 ### 1.2 启动方式
-- **原生桌面应用（推荐）**：直接双击根目录的 `OpticBench.vbs` 即可无黑框弹出独立桌面窗口（自动置顶，单实例防重开；如需桌面快捷方式可运行 `powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1`）。
-- **命令行 + 浏览器模式**：
-  ```powershell
-  python run_opticbench.py
-  ```
-  启动后浏览器访问 `http://127.0.0.1:8765`。
+- **原生桌面应用**：直接双击根目录的 `OpticBench.vbs` 即可无黑框弹出独立桌面窗口（自动置顶，单实例防重开；如需桌面快捷方式可运行 `powershell -ExecutionPolicy Bypass -File .\create_shortcut.ps1`）。
+也可运行 `python launch_opticbench.pyw`。两个入口都启动同一个桌面应用：本机回环后端随窗口启动和退出，界面使用 pywebview + Edge WebView2，缓存位于 `data/webview2_cache`。窗口启动失败时请按弹窗提示修复依赖。
+
+### 1.3 统一桌面与项目工作区（0.4.0）
+
+拖动左右分隔条调整项目、光路和 AI 三栏宽度，双击还原。左栏可收起，点击顶部项目名重新展开。悬停元件间的箭头，点「＋」插入；「旁路」暂跳过元件但保留参数与间距。用「撤销 / 重做」回看修改。
+
+- **交报告**：项目卡片点 📄 导出可离线打印的 HTML，按住 Shift 点击导出 Markdown。报告含处方、快轨、最近分析、方案、项目知识及有限的 AI 结论，不含完整日志。
+- **迁移项目**：点 ⬇ 下载 `.obproj.zip`。侧栏「⬆ 导入」校验后新建并切换，不覆盖原项目。上限：压缩 50 MiB、解压 120 MiB、300 项。包内含会话、附件和项目局部知识库，不含全局知识库与 Spool；分享前检查敏感信息，只导入可信来源。
+- **使用 AI**：SSE 流式显示回复；可添加多模态附件，切换全局光学知识库与项目局部知识库。按 Token 预算滚动压缩历史，超长工具输出写入 Spool，可用 `read_spool` 分段读取。Python 沙箱只读取显式指定的附件与暂存输出；还可接入 MCP 客户端、委派只读 Subagent。
+
+首次启动自动创建“默认项目”。切换项目后，对比工具和 AI 接续该项目的记录。也可通过带 `X-OpticBench-Token` 的本机 API 管理。
+
+1. 用 `GET /api/projects` 查看项目及活动 ID。用 `POST /api/projects` 提交名称 `name`；指定 `copy_from_id` 可独立复制原工作区、快照、对话和记忆。新建后通过 `POST /api/projects/{id}/activate` 切换并读取完整状态。
+2. 在 `/api/projects/{id}` 下用 `PUT /workspace` 局部保存光路、分析和界面状态。AI 实际应用的光路及分析会自动保存，预览不覆盖原光路。大矩阵不作为原始实验数据归档。
+3. AI 可用 `memory_save` 记录光学约束、已核实选型及仿真结论，用 `memory_search` 回顾，用 `memory_delete` 删除失效记录。通过 `/memories` 可检索、修改或置顶；每个项目最多 200 条，优先保留置顶项。
+4. 长对话自动压缩，也可 `POST /session/compact`。摘要仅影响后续模型上下文，不删除原对话；`POST /session/clear` 清空项目对话，但保留光路、快照和长期记忆。项目数据在 `data/projects/`；删除项目前请先备份。
 
 ---
 
@@ -145,12 +156,14 @@
 
 ### 7.2 开放技能（`skills/*/SKILL.md` 目录）
 - 采用标准 YAML Frontmatter + Markdown 格式，支持**关键词自动激活**或直接在对话框输入 `/技能名` 显式调用：
+  - `lab-beam-diagnostics`：上传未饱和相机图（PNG/JPEG/WEBP/BMP/TIFF，需 Pillow）或无表头二维强度 CSV/TSV，输入「实拍光斑诊断，目标面每像素 1.2 µm」。工具 `analyze_lab_beam_image` 给出主瓣 FWHM、暗环、旁瓣、椭圆率与不对称度；未标定时用 px。先核对轴锥 Nyquist 采样和 PSF 窗口警告，再和同波长、同探测面的 Huygens / POP 对比。空心环不当作中心主瓣，排障建议须逐项复测。
   - `bessel-beam-design`：轴锥镜贝塞尔光束设计与 POP 评估流程
   - `web-lens-sourcing`：本地缺件时的联网检索与模型入库流程
   - `tolerance-sweep-analysis`：装调公差与敏感度扫描流程
 - 可在扩展中心在线新建、编辑、启停、删除或重新扫描，也可让 AI 助手调用 `create_skill` 自动沉淀团队 SOP。
 
 ### 7.3 Append-Only 会话日志
+- 项目对话从 `data/projects/<id>/session.jsonl` 恢复，模型读取压缩摘要和此后的对话、工具执行摘要。清空项目对话不删除下述独立诊断日志。
 - 所有对话的技能激活、工具调用参数、耗时与输出自动追加记录到 `data/sessions/*.jsonl`，可在 **「📜 会话日志」** 中随时回放排障。
 
 ---

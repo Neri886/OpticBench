@@ -1,7 +1,8 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "channel": "stable",
-  "released_at": "2026-12-09",
+  "released_at": "2026-12-20",
   "release_repo": "Neri886/OpticBench",
-  "notes": "支持全盘自动检索 LensBench (lb.exe) 并记忆；内置 GitHub Releases + 国内镜像自动回退只读一键更新。"
+  "release_public_key": "",
+  "notes": "统一三栏桌面与多项目管理，支持离线报告、项目包迁移、双层知识库和多模态 AI 工具；新增实拍光斑诊断与轴锥 PSF 采样保护。"
 }

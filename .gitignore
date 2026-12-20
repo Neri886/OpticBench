@@ -21,8 +21,11 @@ data/test_jobs/
 data/*.log
 data/*.jsonl
 data/sessions/
+data/knowledge/
+data/projects/
 data/web_downloads/
 data/harness_state.json
+data/mcp_servers.json
 data/app_settings.json
 data/app_settings.json.tmp
 data/ai_credentials.dpapi.json

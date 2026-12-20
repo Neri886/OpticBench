@@ -13,7 +13,8 @@ Safety guarantees:
 - Local `data/` (catalog.sqlite, encrypted API credentials, app_settings, sessions, logs),
   `.venv/`, `venv/`, `.git/`, and `dist/` are NEVER overwritten or deleted.
 - ZIP archives undergo strict Zip-Slip, symlink, root-signature (`opticbench/server.py` &
-  `web/index.html`), and optional SHA-256 verification before a single file is written.
+  `web/index.html`), and online packages require SHA-256 verification before any write.
+- Release mirrors can only supply manifests signed by the locally pinned publisher.
 - Never leaks embedded credentials from git remote URLs or feed URLs to UI or logs.
 """
 
@@ -48,6 +49,97 @@ MAX_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_UPDATE_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB
 PROTECTED_TOP_DIRS = frozenset({"data", ".git", ".venv", "venv", "dist", "__pycache__"})
 REQUIRED_SIGNATURES = ("opticbench/server.py", "web/index.html")
+_SIGNED_MANIFEST_FIELDS = ("version", "tag", "release_date", "package_name", "sha256", "size_bytes", "download_url")
+_MIRROR_TRUST_ERROR = "已拒绝第三方镜像提供的更新清单：缺少可验证的发布者 Ed25519 签名。请使用 GitHub 直连或离线上传 ZIP 更新包。"
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, -1, _P) % _P
+_IDENTITY = (0, 1, 1, 0)
+
+
+def _manifest_signing_bytes(manifest: dict[str, Any]) -> bytes:
+    fields = {key: manifest[key] for key in _SIGNED_MANIFEST_FIELDS}
+    if any(not isinstance(value, str) or not value.strip()
+           for key, value in fields.items() if key != "size_bytes"):
+        raise ValueError("签名清单的文本字段不能为空")
+    if type(fields["size_bytes"]) is not int or fields["size_bytes"] <= 0:
+        raise ValueError("签名清单的 size_bytes 必须是正整数")
+    return json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _ed25519_decode(encoded: bytes) -> tuple[int, ...]:
+    bits = int.from_bytes(encoded, "little")
+    y, sign = bits & ((1 << 255) - 1), bits >> 255
+    if len(encoded) != 32 or y >= _P:
+        raise ValueError("非规范的 Ed25519 点编码")
+    y2 = y * y
+    x2 = (y2 - 1) * pow((_D * y2 + 1) % _P, -1, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if (x * x - x2) % _P or (not x and sign):
+        raise ValueError("无效的 Ed25519 点")
+    if (x & 1) != sign:
+        x = _P - x
+    return x, y, 1, x * y % _P
+
+
+def _ed25519_encode(point: tuple[int, ...]) -> bytes:
+    x, y, z, _ = point
+    inv = pow(z, -1, _P)
+    return ((y * inv % _P) | ((x * inv % _P & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_add(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    # RFC 8032 section 5.1.4: extended Edwards coordinates.
+    ax, ay, az, at = a
+    bx, by, bz, bt = b
+    u, v = (ay - ax) * (by - bx), (ay + ax) * (by + bx)
+    w, z = 2 * _D * at * bt, 2 * az * bz
+    e, f, g, h = v - u, z - w, z + w, v + u
+    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+
+
+def _ed25519_mul(scalar: int, point: tuple[int, ...]) -> tuple[int, ...]:
+    result = _IDENTITY
+    while scalar:
+        if scalar & 1:
+            result = _ed25519_add(result, point)
+        point = _ed25519_add(point, point)
+        scalar >>= 1
+    return result
+
+
+_BASE = _ed25519_decode(bytes.fromhex("58" + "66" * 31))
+
+
+def _ed25519_challenge(data: bytes) -> int:
+    return int.from_bytes(hashlib.sha512(data).digest(), "little") % _L
+
+
+def verify_manifest_signature(manifest: dict[str, Any], public_key_hex: str) -> bool:
+    """Verify canonical manifest JSON using strict Ed25519 point and scalar checks."""
+    try:
+        public = bytes.fromhex(public_key_hex)
+        sig = bytes.fromhex(manifest["signature_ed25519"])
+        if len(sig) != 64:
+            return False
+        a, r = _ed25519_decode(public), _ed25519_decode(sig[:32])
+        identity = _ed25519_encode(_IDENTITY)
+        s = int.from_bytes(sig[32:], "little")
+        if s >= _L or public == identity or _ed25519_encode(_ed25519_mul(_L, a)) != identity:
+            return False
+        h = _ed25519_challenge(sig[:32] + public + _manifest_signing_bytes(manifest))
+        return _ed25519_encode(_ed25519_mul(s, _BASE)) == _ed25519_encode(_ed25519_add(r, _ed25519_mul(h, a)))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _authenticate_manifest(manifest: dict[str, Any], public_key: str, *, from_mirror: bool = False) -> None:
+    if (from_mirror or public_key) and not (public_key and verify_manifest_signature(manifest, public_key)):
+        raise ValueError(_MIRROR_TRUST_ERROR if from_mirror else "更新清单的发布者 Ed25519 签名缺失或无效。")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", str(manifest.get("sha256") or "").strip()):
+        raise ValueError("更新清单缺少有效的 SHA-256 校验值。")
 
 
 def _get_gh_mirror_routes() -> list[tuple[str, str]]:
@@ -139,6 +231,7 @@ def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> di
         "channel": "stable",
         "released_at": "",
         "release_repo": "",
+        "release_public_key": "",
         "notes": "",
     }
     if vfile.is_file():
@@ -153,6 +246,8 @@ def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> di
                     meta["released_at"] = str(raw["released_at"]).strip()
                 if raw.get("release_repo"):
                     meta["release_repo"] = str(raw["release_repo"]).strip().strip("/")
+                if raw.get("release_public_key"):
+                    meta["release_public_key"] = str(raw["release_public_key"]).strip()
                 if raw.get("notes"):
                     meta["notes"] = str(raw["notes"]).strip()
         except Exception:
@@ -160,13 +255,25 @@ def read_version_metadata(root_dir: Path, fallback_version: str = "0.3.0") -> di
     return meta
 
 
-def _http_get_bounded(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+def _http_get_bounded(
+    url: str, *, max_bytes: int, timeout_s: float = 25.0, github_repo: str = "",
+) -> bytes:
     """Download a static HTTP/HTTPS resource with strict size limit and scheme validation."""
     parts = urlsplit((url or "").strip())
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         raise ValueError("仅支持 http:// 或 https:// 协议的静态更新源地址")
+    def _check_github_hop(request: httpx.Request) -> None:
+        hop = request.url
+        github_release = hop.host == "github.com" and hop.path.startswith(f"/{github_repo}/releases/")
+        github_asset = hop.host in {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+        if hop.scheme != "https" or hop.port not in (None, 443) or not (github_release or github_asset):
+            raise ValueError("GitHub 更新清单重定向离开了受信任的 HTTPS 发布地址。")
+
     buf = bytearray()
-    with httpx.Client(follow_redirects=True, timeout=timeout_s, headers={"User-Agent": "OpticBench-Updater/1.0"}) as cli:
+    with httpx.Client(
+        follow_redirects=True, timeout=timeout_s, headers={"User-Agent": "OpticBench-Updater/1.0"},
+        event_hooks={"request": [_check_github_hop]} if github_repo else None,
+    ) as cli:
         with cli.stream("GET", url) as resp:
             if resp.status_code >= 400:
                 raise RuntimeError(f"下载失败（HTTP {resp.status_code}）")
@@ -397,7 +504,7 @@ class UpdateManager:
         release_repo: str = "",
     ) -> dict[str, Any]:
         remote_ver = str(manifest.get("version") or "").strip()
-        pkg_raw = str(manifest.get("package_url") or manifest.get("package_name") or "").strip()
+        pkg_raw = str(manifest.get("download_url") or manifest.get("package_url") or manifest.get("package_name") or "").strip()
         if not remote_ver or not pkg_raw:
             res = {
                 "ok": False,
@@ -408,7 +515,7 @@ class UpdateManager:
                 "local": local,
                 "feed_url": _sanitize_remote_url(feed_url),
                 "channel_label": channel_label,
-                "error": "更新清单缺少必填字段（version / package_url）",
+                "error": "更新清单缺少必填字段（version / download_url）",
             }
             with self._state_lock:
                 self._last_check = res
@@ -420,7 +527,7 @@ class UpdateManager:
             canonical_pkg_url = urljoin(feed_url, pkg_raw)
 
         sha256 = str(manifest.get("sha256") or "").strip().lower()
-        released_at = str(manifest.get("released_at") or "").strip()
+        released_at = str(manifest.get("release_date") or manifest.get("released_at") or "").strip()
         notes = str(manifest.get("notes") or "").strip()
         changelog = manifest.get("changelog")
         pending_items: list[dict[str, str]] = []
@@ -481,6 +588,7 @@ class UpdateManager:
             manifest = json.loads(raw.decode("utf-8"))
             if not isinstance(manifest, dict):
                 raise ValueError("更新清单 JSON 必须是对象")
+            _authenticate_manifest(manifest, read_version_metadata(self.root_dir)["release_public_key"])
         except Exception as exc:
             res = {
                 "ok": False,
@@ -517,13 +625,16 @@ class UpdateManager:
         per_try = max(4.0, min(8.0, timeout_s / max(1, len(routes))))
         errors: list[str] = []
         saw_404 = False
+        refused_mirror = False
+        public_key = read_version_metadata(self.root_dir)["release_public_key"]
 
         for url, label, prefix in routes:
             try:
-                raw = _http_get_bounded(url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=per_try)
+                raw = _http_get_bounded(url, max_bytes=MAX_MANIFEST_BYTES, timeout_s=per_try, github_repo="" if prefix else release_repo)
                 manifest = json.loads(raw.decode("utf-8"))
                 if not isinstance(manifest, dict) or not manifest.get("version"):
                     raise ValueError("返回内容不是有效的 latest.json 清单")
+                _authenticate_manifest(manifest, public_key, from_mirror=bool(prefix))
                 return self._parse_manifest_result(
                     manifest,
                     mode="release",
@@ -536,11 +647,14 @@ class UpdateManager:
                 )
             except Exception as exc:
                 msg_e = str(exc)
+                refused_mirror |= msg_e == _MIRROR_TRUST_ERROR
                 if "HTTP 404" in msg_e:
                     saw_404 = True
                 errors.append(f"{label}: {msg_e}")
 
-        if saw_404:
+        if refused_mirror:
+            err_msg = _MIRROR_TRUST_ERROR
+        elif saw_404:
             err_msg = (
                 f"未检测到已发布的公开 Release（{release_repo}）。"
                 "若仓库当前仍为私有（Private）或尚未发布首个 Release，请在 GitHub 公开仓库并发布版本后重试；"
@@ -568,7 +682,7 @@ class UpdateManager:
         canonical_pkg_url: str,
         *,
         preferred_prefix: str = "",
-        expected_sha256: str = "",
+        expected_sha256: str,
         timeout_s: float = 90.0,
     ) -> tuple[bytes, str]:
         routes = _build_github_release_routes(
@@ -579,13 +693,14 @@ class UpdateManager:
         per_try = max(15.0, min(45.0, timeout_s))
         errors: list[str] = []
         exp = (expected_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", exp):
+            raise ValueError("Release 更新包缺少可信的 SHA-256 校验值。")
         for url, label, _ in routes:
             try:
                 data = _http_get_bounded(url, max_bytes=MAX_UPDATE_ZIP_BYTES, timeout_s=per_try)
-                if exp:
-                    actual = hashlib.sha256(data).hexdigest().lower()
-                    if actual != exp:
-                        raise ValueError(f"SHA-256 不匹配（期望 {exp[:12]}...，实际 {actual[:12]}...）")
+                actual = hashlib.sha256(data).hexdigest()
+                if actual != exp:
+                    raise ValueError(f"SHA-256 不匹配（期望 {exp[:12]}...，实际 {actual[:12]}...）")
                 return data, label
             except Exception as exc:
                 errors.append(f"{label}: {exc}")
@@ -1051,18 +1166,11 @@ class UpdateManager:
 def schedule_app_restart(root_dir: Path, *, cleanup_fn: Any = None, delay_s: float = 0.6) -> dict[str, Any]:
     """Schedule a clean detached respawn + exit of the current OpticBench process."""
     root = root_dir.resolve()
-    argv0 = Path(sys.argv[0]).name.lower() if sys.argv else ""
-    is_desktop = "launch_opticbench" in argv0
-
-    if is_desktop:
-        py_exe = Path(sys.executable)
-        pyw = py_exe.with_name("pythonw.exe")
-        launcher_exe = str(pyw if pyw.exists() else py_exe)
-        respawn_cmd = [launcher_exe, str(root / "launch_opticbench.pyw")]
-        respawn_delay = 1.6
-    else:
-        respawn_cmd = [sys.executable, str(root / "run_opticbench.py")]
-        respawn_delay = 1.2
+    py_exe = Path(sys.executable)
+    pyw = py_exe.with_name("pythonw.exe")
+    launcher_exe = str(pyw if pyw.exists() else py_exe)
+    respawn_cmd = [launcher_exe, str(root / "launch_opticbench.pyw")]
+    respawn_delay = 1.6
 
     def _do_restart() -> None:
         time.sleep(max(0.2, delay_s))
@@ -1097,10 +1205,6 @@ def schedule_app_restart(root_dir: Path, *, cleanup_fn: Any = None, delay_s: flo
     threading.Thread(target=_do_restart, daemon=True, name="opticbench-restart").start()
     return {
         "ok": True,
-        "mode": "desktop" if is_desktop else "web",
-        "message": (
-            "正在重启 OpticBench 桌面端，当前窗口关闭后约 2 秒新窗口将自动打开..."
-            if is_desktop
-            else "正在重启 OpticBench 本地服务，页面将在数秒后自动重连刷新..."
-        ),
+        "mode": "desktop",
+        "message": "正在重启 OpticBench 桌面端，当前窗口关闭后约 2 秒新窗口将自动打开...",
     }

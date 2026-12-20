@@ -9,6 +9,21 @@
   <style>
     body { background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; user-select: text; -webkit-user-select: text; }
     #aiMessages, #aiMessages * { user-select: text; -webkit-user-select: text; }
+    #snapshotDialog::backdrop { background: rgb(2 6 23 / .76); backdrop-filter: blur(3px); }
+    .pane-splitter { flex: 0 0 6px; cursor: col-resize; touch-action: none; background: #0f172a; position: relative; }
+    .pane-splitter::after { content: ""; position: absolute; inset: calc(50% - 22px) 2px; border-radius: 2px; background: #475569; }
+    .pane-splitter:hover, .pane-splitter:active { background: #2563eb80; }
+    .pane-splitter:hover::after, .pane-splitter:active::after { background: #93c5fd; }
+    #aiKnowledgePanel button[aria-pressed="true"] { background: #312e81; color: #e0e7ff; }
+    #projectSidebar .btn, #aiKnowledgePanel .btn { font-size: 12px; padding: 4px 9px; }
+    .project-item { transition: background-color .12s, border-color .12s; }
+    .project-item .project-item-actions { opacity: 0.72; transition: opacity .12s; }
+    .project-item:hover .project-item-actions, .project-item:focus-within .project-item-actions, .project-item.is-active .project-item-actions { opacity: 1; }
+    .project-action { padding: 2px 6px; border-radius: 5px; color: #cbd5e1; font-size: 11px; cursor: pointer; }
+    .project-action:hover { background: #334155; color: white; }
+    .project-action.danger { color: #fda4af; }
+    .project-action.danger:hover { background: #7f1d1d; color: #ffe4e6; }
+    .project-action.primary { color: #7dd3fc; background: #0c4a6e; }
     #aiInput { resize: none; min-height: 38px; max-height: 160px; line-height: 1.45; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; }
     .card-sub { background: #0f172a; border: 1px solid #334155; border-radius: 8px; }
@@ -26,6 +41,17 @@
     .badge { font-size: 11px; padding: 2px 6px; border-radius: 999px; font-weight: 600; }
     .bench-track::-webkit-scrollbar { height: 8px; }
     .bench-track::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+    .bench-slot { position: relative; }
+    .bench-insert-btn { opacity: 0; transform: scale(0.85); pointer-events: none; transition: opacity .15s ease, transform .15s ease, background-color .15s ease; }
+    .bench-slot:hover .bench-insert-btn,
+    .bench-slot:focus-within .bench-insert-btn,
+    .bench-el-card:hover + .bench-slot .bench-insert-btn,
+    .bench-slot:has(+ .bench-el-card:hover) .bench-insert-btn { opacity: 1; transform: scale(1); pointer-events: auto; }
+    #opticalRailSvg { display: block; width: 100%; height: 256px; touch-action: none; user-select: none; cursor: grab; }
+    #opticalRailSvg.is-panning { cursor: grabbing; }
+    #opticalRailSvg [data-rail-handle] { cursor: ew-resize; outline: none; }
+    #opticalRailSvg [data-rail-handle]:focus rect { stroke: #f8fafc; stroke-width: 2; }
+    #opticalRailSvg .rail-label { paint-order: stroke; stroke: #0b1324; stroke-width: 3px; }
     .pz-viewport { position: relative; overflow: hidden; cursor: grab; user-select: none; touch-action: none; background: #ffffff; }
     .pz-viewport:active { cursor: grabbing; }
     .pz-stage { transform-origin: 0 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
@@ -41,6 +67,14 @@
       <div>
         <div class="font-bold text-slate-100 leading-tight">OpticBench</div>
         <div class="text-xs text-slate-400">实验室积木式光路搭台 · 样品环境 · 自动化仿真</div>
+      </div>
+      <div class="flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs gap-0.5">
+        <button id="btnProjectSwitcher" type="button" disabled aria-expanded="true" aria-controls="projectSidebar" title="展开或收起左侧项目列表" class="flex items-center gap-1.5 px-2 py-1 rounded-md text-sky-200 hover:bg-slate-800 hover:text-white transition">
+          <span id="projectSidebarToggleIcon" class="text-slate-400 text-[11px]">◧</span>
+          <span id="activeProjectName" class="truncate max-w-36 font-medium">加载项目…</span>
+        </button>
+        <button id="btnProjectQuickAddTop" type="button" disabled title="新建项目" aria-label="新建项目" class="px-2 py-1 rounded-md text-sky-300 hover:bg-sky-700 hover:text-white font-bold leading-none transition">＋</button>
+        <span id="projectSaveBadge" class="px-1.5 text-[10px] text-slate-400" role="status"></span>
       </div>
       <div id="statusPill" class="ml-2 flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
         <button id="btnLensbenchConfig" type="button" onclick="openLensBenchModal()" class="inline-flex items-center gap-1.5 hover:text-white transition" title="点击查看或扫描本机 LensBench (lb.exe) 路径">
@@ -73,29 +107,73 @@
     </div>
 
     <div id="benchTopActions" class="flex flex-wrap items-center gap-2">
-      <select id="presetSelect" class="inp text-xs max-w-xs"></select>
-      <button onclick="loadSelectedPreset()" class="btn btn-ghost text-xs">载入模板</button>
       <button onclick="runAnalyze()" id="btnAnalyze" class="btn btn-primary text-xs">▶ 运行体检</button>
       <button onclick="runCompareChamber()" id="btnCompare" class="btn btn-emerald text-xs">⚖ 空气 vs 样品环境</button>
+      <button onclick="saveSchemeSnapshot()" class="btn btn-ghost text-xs">📌 存为对比方案</button>
+      <span id="schemeBenchStatus" class="text-xs text-slate-400" role="status"></span>
       <button onclick="exportZmx()" class="btn btn-ghost text-xs">导出 .zmx</button>
       <button onclick="toggleLensCodeModal(true)" class="btn btn-ghost text-xs">查看 .lens</button>
       <button onclick="toggleAiDrawer()" class="btn bg-violet-600 hover:bg-violet-700 text-white text-xs">✦ AI 助手</button>
     </div>
   </header>
 
-  <!-- Main Content + Optional AI Drawer -->
+  <!-- Collapsible Project Sidebar + Main Content + Optional AI Drawer -->
   <div class="flex-1 flex min-h-0 overflow-hidden">
-    <main class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+    <aside id="projectSidebar" aria-label="项目列表" class="w-[260px] shrink-0 h-full min-h-0 bg-slate-900/95 border-r border-slate-800 flex flex-col">
+      <div class="shrink-0 px-3 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="text-xs font-semibold text-slate-200">项目列表</span>
+          <span id="projectCountBadge" class="badge bg-slate-800 text-slate-400">0</span>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <input id="projectImportInput" type="file" accept=".zip,.obproj.zip" hidden>
+          <button id="btnProjectImport" type="button" disabled title="导入 .obproj.zip 为新项目" class="px-1 py-0.5 rounded-md text-sky-200 hover:bg-slate-800 text-xs">⬆ 导入</button>
+          <button id="btnProjectQuickAdd" type="button" disabled title="新建项目" aria-label="新建项目" class="px-2 py-0.5 rounded-md bg-sky-600/90 hover:bg-sky-500 text-white text-xs font-semibold transition">＋ 新建</button>
+          <button id="btnProjectSidebarClose" type="button" title="收起项目列表" aria-label="收起项目列表" class="px-1.5 py-0.5 rounded-md text-slate-400 hover:bg-slate-800 hover:text-white text-xs transition">«</button>
+        </div>
+      </div>
+
+      <form id="projectForm" class="hidden shrink-0 p-2.5 border-b border-slate-800 bg-slate-950/70 space-y-2 text-xs">
+        <div class="flex items-center justify-between text-[11px] text-slate-400">
+          <span id="projectFormTitle" class="font-medium text-sky-300">新建项目</span>
+          <button id="projectCancelEdit" type="button" class="text-slate-400 hover:text-white">✕</button>
+        </div>
+        <input id="projectName" class="inp w-full text-xs" required maxlength="120" placeholder="输入项目名称…" aria-label="项目名称" />
+        <textarea id="projectDescription" class="inp w-full text-xs" rows="2" maxlength="4000" placeholder="项目说明（选填）" aria-label="项目描述"></textarea>
+        <label class="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+          <input id="projectCopyBench" type="checkbox" class="accent-sky-500" />
+          <span>复制当前光路作为起点</span>
+        </label>
+        <div class="flex items-center justify-end gap-1.5">
+          <button id="projectFormCancelBtn" type="button" class="btn btn-ghost text-xs">取消</button>
+          <button id="projectSubmit" type="submit" class="btn btn-primary text-xs">创建项目</button>
+        </div>
+      </form>
+
+      <div id="projectNotice" class="hidden shrink-0 px-3 py-1.5 text-[11px] text-amber-300 bg-amber-950/30 border-b border-slate-800" role="status"></div>
+
+      <div id="projectList" class="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5 text-xs"></div>
+
+      <div class="shrink-0 px-3 py-2 border-t border-slate-800/80 text-[10px] text-slate-500 leading-snug">
+        每个项目独立保存光路、方案对照、AI 会话与局部知识库。
+      </div>
+    </aside>
+
+    <div id="resizerLeft" role="separator" aria-label="调整项目栏宽度" aria-orientation="vertical" class="pane-splitter" title="拖动调整宽度 · 双击复位"></div>
+    <main class="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 space-y-4">
       <!-- ==================== TAB 1: LENSBENCH WORKBENCH ==================== -->
       <div id="viewBench" class="space-y-4">
       <!-- Section 1: Optical Bench Track -->
       <section class="card p-4">
         <div class="flex items-center justify-between mb-3">
           <div class="flex items-center gap-2">
-            <h2 class="font-semibold text-slate-100">1. 光具座搭台（从左到右：光源 → 元件链 → 成像环境）</h2>
+            <h2 class="font-semibold text-slate-100">光具座搭台（从左到右：光源 → 元件链 → 成像环境）</h2>
             <span id="benchHashBadge" class="badge bg-slate-800 text-slate-400">未编译</span>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <button id="btnBenchUndo" type="button" onclick="undoBenchEdit()" disabled class="btn btn-ghost text-xs disabled:opacity-40" title="撤回上一步光路修改 (Ctrl+Z)">↶ 撤回</button>
+            <button id="btnBenchRedo" type="button" onclick="redoBenchEdit()" disabled class="btn btn-ghost text-xs disabled:opacity-40" title="重做已撤回的光路修改 (Ctrl+Y)">↷ 重做</button>
+            <button onclick="loadStarterPreset()" class="btn btn-ghost text-xs" title="载入简单的单透镜入门光路（532nm 平凸聚焦），方便快速熟悉操作">↺ 示例光路</button>
             <button onclick="openAddElementModal('stock')" class="btn btn-primary text-xs">＋ 添加光学元件</button>
             <button onclick="openAddElementModal('upload')" class="btn btn-ghost text-xs">⬆ 导入自有 .zmx</button>
           </div>
@@ -113,7 +191,7 @@
       <!-- Section 2: Diagnostics & Plots -->
       <section class="card p-4 space-y-4">
         <div class="flex items-center justify-between">
-          <h2 class="font-semibold text-slate-100">2. 光路预览与系统体检</h2>
+          <h2 class="font-semibold text-slate-100">光路预览与系统体检</h2>
           <span id="evidenceText" class="text-xs text-slate-400"></span>
         </div>
 
@@ -129,6 +207,61 @@
             <button onclick="document.getElementById('compareBox').classList.add('hidden')" class="text-xs text-slate-400 hover:text-white">关闭</button>
           </div>
           <div id="compareTable" class="overflow-x-auto text-xs"></div>
+        </div>
+
+        <div class="card-sub p-3 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-sky-300">🎚 实验室光学滑轨（拖动调位 · 少光瞳极速追迹）</h3>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <select id="fastRailMode" class="inp text-xs" aria-label="滑动模式">
+                <option value="single">单件滑动（下游固定）</option>
+                <option value="cascade">联动平移（间距固定）</option>
+              </select>
+              <select id="fastRailPupils" class="inp text-xs" aria-label="光瞳射线数">
+                <option value="5">5 条</option>
+                <option value="7" selected>7 条（含近轴）</option>
+                <option value="9">9 条</option>
+              </select>
+              <div class="inline-flex items-center gap-0.5 rounded-md border border-slate-700 bg-slate-900/80 px-1 py-0.5 text-[11px]" title="滚轮缩放（Shift 仅缩 Z 轴，Alt 仅缩 Y 轴）；拖动空白处或中键平移；双击复位">
+                <button id="fastRailZoomOut" class="px-1.5 py-0.5 rounded text-slate-300 hover:bg-slate-800 hover:text-white" type="button" aria-label="缩小滑轨视图">－</button>
+                <span id="fastRailZoomBadge" class="min-w-[42px] text-center font-mono text-slate-300">100%</span>
+                <button id="fastRailZoomIn" class="px-1.5 py-0.5 rounded text-slate-300 hover:bg-slate-800 hover:text-white" type="button" aria-label="放大滑轨视图">＋</button>
+                <button id="fastRailZoomReset" class="px-1.5 py-0.5 rounded text-slate-400 hover:bg-slate-800 hover:text-white" type="button" aria-label="重置滑轨视图">↺</button>
+              </div>
+              <button id="fastRailAlign" class="btn btn-ghost text-xs disabled:opacity-40" type="button" disabled>🎯 像面对准贝塞尔/焦点中点</button>
+              <button onclick="if (!document.getElementById('btnAnalyze').disabled) runAnalyze()" class="btn btn-primary text-xs" type="button">▶ 精密体检复核</button>
+            </div>
+          </div>
+          <svg id="opticalRailSvg" class="rounded-md bg-[#0b1324]" aria-label="可拖动的光学滑轨（Z，Y 截面）"></svg>
+          <div id="fastRailFocusReadout" class="flex flex-wrap items-center gap-1.5 rounded-md border border-slate-800/90 bg-slate-950/60 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
+            <span class="text-slate-500">几何焦点读数：等待光路追迹…</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
+            <span class="inline-flex items-center gap-1 text-sky-300" title="入瞳最外缘光线 (±1.0)"><i class="inline-block w-3 h-0.5 bg-sky-400"></i>边缘光线</span>
+            <span class="inline-flex items-center gap-1 text-emerald-300" title="入瞳一半半径光线 (±0.5)"><i class="inline-block w-3 h-0.5 bg-emerald-400"></i>中间光瞳</span>
+            <span class="inline-flex items-center gap-1 text-amber-300" title="贴近光轴中心光线 (±0.001)"><i class="inline-block w-3 h-0.5 bg-amber-400"></i>近轴光线</span>
+            <span class="inline-flex items-center gap-1 text-slate-400" title="入瞳中心主光线 (0)"><i class="inline-block w-3 border-t border-dashed border-slate-400"></i>主光线</span>
+            <span id="fastRailAxiconLegend" class="hidden inline-flex items-center gap-x-3">
+              <span class="inline-flex items-center gap-1 text-cyan-300" title="轴锥镜出射后首次交汇形成的原始无衍射段"><i class="inline-block w-2.5 h-2.5 rounded-xs bg-cyan-400/30 border border-cyan-400/70"></i>初始贝塞尔区</span>
+              <span class="inline-flex items-center gap-1 text-violet-300" title="越过初始贝塞尔区后发散形成的空心圆环区"><i class="inline-block w-2.5 h-2.5 rounded-xs bg-violet-400/15 border border-dashed border-violet-400/80"></i>成环区</span>
+              <span class="inline-flex items-center gap-1 text-amber-200" title="经后级透镜中继后最终生成的贝塞尔区间"><i class="inline-block w-2.5 h-2.5 rounded-xs bg-amber-400/30 border border-amber-400/70"></i>中继贝塞尔区</span>
+            </span>
+            <span class="text-slate-500 ml-auto">滚轮缩放（Shift=仅Z / Alt=仅Y）· 拖空白平移 · 双击复位</span>
+          </div>
+          <div id="fastRailTune" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300">
+            <span id="fastRailSelection" class="font-semibold text-sky-200">选择一个滑块</span>
+            <label><span id="fastRailTuneLabel">前间距</span>
+              <input id="fastRailGap" type="number" min="0" step="0.1" class="inp w-24" disabled /> mm
+            </label>
+            <input id="fastRailRange" type="range" min="0" step="0.1" class="w-40 accent-sky-500" aria-label="微调间距" disabled />
+            <label>步进
+              <select id="fastRailStep" class="inp text-xs">
+                <option value="0.1">0.1 mm</option><option value="0.5">0.5 mm</option>
+                <option value="1">1 mm</option><option value="5">5 mm</option>
+              </select>
+            </label>
+          </div>
+          <div id="fastRailStatus" class="border-t border-slate-800 pt-2 text-xs text-slate-300" role="status">等待光路数据…</div>
         </div>
 
         <!-- Native Data-Space Interactive Plots (Plotly / WebGL, zero screenshot overlap) -->
@@ -262,11 +395,70 @@
         </details>
       </section>
 
+      <section id="schemeCompareCard" class="card p-4 space-y-3" aria-labelledby="schemeCompareTitle">
+        <div>
+          <h2 id="schemeCompareTitle" class="font-semibold text-slate-100">⚖ 方案快照与 A/B 指标对比</h2>
+          <p class="text-xs text-slate-400 mt-0.5">保留最近 16 个方案，重启后清空。可自由勾选几何/波动/体检指标，并支持手动或由 AI 助手写入自定义指标。</p>
+        </div>
+        <form class="card-sub p-3 flex flex-wrap items-end gap-3 text-xs" onsubmit="event.preventDefault(); runSchemeComparison()">
+          <label class="space-y-1 flex-1 min-w-36">方案 A<select id="schemeCompareA" class="inp w-full" required onchange="onSchemeCompareSelectionChange()"></select></label>
+          <label class="space-y-1 flex-1 min-w-36">方案 B<select id="schemeCompareB" class="inp w-full" required onchange="onSchemeCompareSelectionChange()"></select></label>
+          <button id="btnRunSchemeCompare" type="submit" class="btn btn-primary text-xs" disabled>运行 A/B 对比</button>
+        </form>
+        <div class="card-sub p-3 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-emerald-300">对比观测指标（可多选，勾选即同步刷新对比表）</span>
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button type="button" class="btn btn-ghost text-[11px] py-0.5 px-2" onclick="selectSchemeMetricsPreset('recommended')">默认推荐</button>
+              <button type="button" class="btn btn-ghost text-[11px] py-0.5 px-2" onclick="selectSchemeMetricsPreset('available')">全选有数据</button>
+              <button type="button" class="btn btn-ghost text-[11px] py-0.5 px-2" onclick="selectSchemeMetricsPreset('none')">清空</button>
+              <button type="button" class="btn btn-ghost text-[11px] py-0.5 px-2 text-violet-300" onclick="toggleSchemeCustomMetricForm()">＋ 写入自定义指标</button>
+            </div>
+          </div>
+          <div id="schemeCompareMetricsGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-1.5 text-xs max-h-44 overflow-y-auto">
+            <span class="text-slate-500 col-span-full">正在加载可选指标…</span>
+          </div>
+          <form id="schemeCustomMetricForm" class="hidden border-t border-slate-800 pt-2.5 grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs items-end" onsubmit="event.preventDefault(); submitSchemeCustomMetric()">
+            <label class="space-y-0.5 sm:col-span-2">写入目标方案
+              <select id="schemeCustomTarget" class="inp w-full text-xs"></select>
+            </label>
+            <label class="space-y-0.5 sm:col-span-2">指标名称
+              <input id="schemeCustomLabel" type="text" required placeholder="如：主瓣/一旁瓣能量比" class="inp w-full text-xs" />
+            </label>
+            <label class="space-y-0.5">数值
+              <input id="schemeCustomValue" type="number" step="any" required placeholder="实测数值" class="inp w-full text-xs" />
+            </label>
+            <label class="space-y-0.5">单位（可选）
+              <input id="schemeCustomUnit" type="text" placeholder="µm / % / dB" class="inp w-full text-xs" />
+            </label>
+            <label class="space-y-0.5 sm:col-span-2">配对键名（可选，两方案一致即配对）
+              <input id="schemeCustomKey" type="text" placeholder="留空按名称自动生成" class="inp w-full text-xs" />
+            </label>
+            <label class="space-y-0.5 sm:col-span-3">定义或计算说明（可选）
+              <input id="schemeCustomDesc" type="text" placeholder="如：主瓣包围能量 / 第一旁瓣峰值" class="inp w-full text-xs" />
+            </label>
+            <div class="flex gap-1.5">
+              <button type="submit" class="btn btn-primary text-xs py-1 flex-1">写入</button>
+              <button type="button" class="btn btn-ghost text-xs py-1" onclick="toggleSchemeCustomMetricForm(false)">取消</button>
+            </div>
+          </form>
+        </div>
+        <p id="schemeCompareStatus" class="text-xs text-slate-400" role="status"></p>
+        <ul id="schemeCompareWarnings" class="hidden list-disc rounded-lg bg-amber-950/60 border border-amber-700/60 py-2 pl-7 pr-3 text-xs text-amber-200" role="status"></ul>
+        <div id="schemeCompareTable" class="overflow-x-auto text-xs"></div>
+        <ul id="schemeCompareHighlights" class="list-disc pl-5 space-y-1 text-sm text-slate-200"></ul>
+        <div id="schemeComparePlots" class="hidden grid gap-3 xl:grid-cols-3">
+          <div id="schemeCompareRadialPlot" class="min-w-0 h-[300px] rounded-lg border border-slate-800"></div>
+          <div id="schemeCompareEncircledPlot" class="min-w-0 h-[300px] rounded-lg border border-slate-800"></div>
+          <div id="schemeCompareAxialPlot" class="min-w-0 h-[300px] rounded-lg border border-slate-800"></div>
+        </div>
+      </section>
+
       <!-- Section 3: Chromatic Aberration Spectral Analysis (1nm-step curves) -->
       <section class="card p-4 space-y-4 border-amber-700/30">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 class="font-semibold text-slate-100">3. 色差光谱分析（1 nm 步长轴向色焦移 · 多指标光谱曲线 · 垂轴/纵向色差）</h2>
+            <h2 class="font-semibold text-slate-100">色差光谱分析（1 nm 步长轴向色焦移 · 多指标光谱曲线 · 垂轴/纵向色差）</h2>
             <p class="text-xs text-slate-400">支持任意波段与步长（默认 1 nm），同时追踪焦点偏移、RMS/GEO 光斑、波前 OPD、Strehl、纵向球色差及轴锥无衍射色差</p>
           </div>
           <div class="flex items-center gap-2">
@@ -354,7 +546,7 @@
       <section class="card p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 class="font-semibold text-slate-100">4. 自动化因素敏感度扫描（1D 曲线 / 2D 热力图）</h2>
+            <h2 class="font-semibold text-slate-100">自动化因素敏感度扫描（1D 曲线 / 2D 热力图）</h2>
             <p class="text-xs text-slate-400">任意组合：元件偏心/倾斜/间距、光源波长/孔径、样品皿壁厚/倾斜/溶液折射率 × 多种成像与光强指标</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -504,7 +696,7 @@
         <section class="card p-4 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 class="font-semibold text-slate-100">1. Zemax 原生核心复核与 LensBench 并排对比</h2>
+              <h2 class="font-semibold text-slate-100">Zemax 原生核心复核与 LensBench 并排对比</h2>
               <p class="text-xs text-slate-400 mt-0.5">直接调用 OpticStudio 原生分析（点列图、波前图、Huygens PSF、MTF、色焦移），并与工作台 LensBench 结果逐项核对偏差</p>
             </div>
             <button id="btnZemaxRunCore" onclick="runZemaxCoreAnalysis()" class="btn btn-primary text-xs">▶ 运行 Zemax 核心复核</button>
@@ -580,11 +772,79 @@
           </div>
         </section>
 
-        <!-- Section Z2: Physical Optics Propagation (POP) -->
         <section class="card p-4 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 class="font-semibold text-slate-100">2. POP 物理光学传播（单平面 & 轴向多平面 Z-Scan）</h2>
+              <h2 class="font-semibold text-slate-100">惠更斯 PSF 能量分布与轴向 Z-Scan</h2>
+              <p class="text-xs text-slate-400 mt-0.5">使用当前 Zemax 模型。修改光束切趾后请先同步工作台；轴向 Bessel 分析请选轴上视场，光强不作逐面归一化。</p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button onclick="saveSchemeSnapshot()" class="btn btn-ghost text-xs">📌 存为对比方案</button>
+              <button type="button" onclick="showSchemeComparison()" class="btn btn-ghost text-xs">⚖ 查看 A/B 对比</button>
+              <span id="zSchemeSaveStatus" class="self-center text-xs text-slate-400" role="status"></span>
+            </div>
+          </div>
+          <form id="zHuygensForm" class="card-sub p-3 space-y-3 text-xs" onsubmit="event.preventDefault(); runZemaxHuygens(this)">
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <label class="space-y-1">波长<select id="zHuygensWave" name="wave_index" required class="inp w-full"></select></label>
+              <label class="space-y-1">视场<select id="zHuygensField" name="field_index" required class="inp w-full"></select></label>
+              <label class="space-y-1">光瞳采样
+                <select name="pupil_sampling" onchange="updateHuygensSamplingGuardUI()" class="inp w-full">
+                  <option value="32">32×32</option><option value="64" selected>64×64</option>
+                  <option value="128">128×128</option><option value="256">256×256</option>
+                </select>
+              </label>
+              <label class="space-y-1">像面采样
+                <select name="image_sampling" onchange="updateHuygensSamplingGuardUI()" class="inp w-full">
+                  <option value="32">32×32</option><option value="64">64×64</option>
+                  <option value="128" selected>128×128</option><option value="256">256×256</option>
+                </select>
+              </label>
+              <label class="space-y-1">像面间距 (µm，0=自动)
+                <input name="image_delta_um" type="number" min="0" max="500" step="any" value="0" required oninput="updateHuygensSamplingGuardUI()" class="inp w-full" />
+              </label>
+            </div>
+            <div id="huygensGuardBanner" class="hidden rounded-md border border-amber-700/60 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200 leading-relaxed"></div>
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="inline-flex items-center gap-1.5 text-sky-300">
+                <input name="z_scan" type="checkbox" checked onchange="toggleHuygensScan(this.checked)" />启用轴向 Z-Scan
+              </label>
+              <fieldset id="zHuygensScanFields" class="flex flex-wrap items-center gap-2">
+                <label>起点 (mm) <input name="dz_start_mm" type="number" min="-500" max="500" step="any" value="-5" required class="inp w-20" /></label>
+                <label>终点 (mm) <input name="dz_end_mm" type="number" min="-500" max="500" step="any" value="5" required class="inp w-20" /></label>
+                <label>平面数 <input name="num_planes" type="number" min="1" max="51" value="11" required class="inp w-16" /></label>
+              </fieldset>
+              <button id="btnZemaxRunHuygens" type="submit" class="btn btn-primary text-xs">▶ 运行惠更斯 PSF 能量分析</button>
+              <button id="btnZemaxCancelHuygens" type="button" onclick="cancelZemaxHuygens()" class="hidden btn btn-danger text-xs">✕ 取消</button>
+            </div>
+            <div id="zHuygensProgress" class="hidden space-y-1">
+              <progress id="zHuygensProgressBar" value="0" max="100" aria-label="惠更斯 PSF 计算进度" class="w-full h-2 accent-indigo-500"></progress>
+              <div id="zHuygensProgressMsg" role="status" class="text-slate-400"></div>
+            </div>
+          </form>
+          <p id="zHuygensStaleBadge" class="hidden badge bg-amber-950 text-amber-200 border border-amber-700/60" role="status">⚠ 当前展示为旧光路结果，请重新同步运行</p>
+          <ul id="zHuygensWarnings" class="hidden list-disc rounded-lg border border-amber-800 bg-amber-950/40 py-2 pl-7 pr-3 text-xs text-amber-200"></ul>
+          <div id="zHuygensResults" class="hidden space-y-3">
+            <div id="zHuygensCards" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5"></div>
+            <div class="card-sub p-3 space-y-2">
+              <label class="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+                Z 切片 <input id="zHuygensSlider" type="range" min="0" max="0" value="0" oninput="renderHuygensSlice(Number(this.value))" />
+                <span id="zHuygensSliceLabel"></span>
+              </label>
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                <div id="zHuygensHeatmap" class="w-full h-[340px] rounded-lg border border-slate-800"></div>
+                <div id="zHuygensRadial" class="w-full h-[340px] rounded-lg border border-slate-800"></div>
+              </div>
+              <div id="zHuygensAxial" class="w-full h-[400px] rounded-lg border border-slate-800"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section Z3: Physical Optics Propagation (POP) -->
+        <section class="card p-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="font-semibold text-slate-100">POP 物理光学传播（单平面 & 轴向多平面 Z-Scan）</h2>
               <p class="text-xs text-slate-400 mt-0.5">基于 Zemax 真实相干波前衍射传播，精确解析轴锥镜/贝塞尔光束轴向光场分布 I(x,z)、主瓣 FWHM(z) 与旁瓣环结构</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -674,7 +934,7 @@
           <!-- POP Progress Bar -->
           <div id="zPopProgWrap" class="hidden space-y-1">
             <div class="flex justify-between text-xs text-slate-300">
-              <span id="zPopProgMsg">准备 POP 传播...</span>
+              <span id="zPopProgMsg" role="status">准备 POP 传播...</span>
               <span id="zPopProgPct">0%</span>
             </div>
             <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
@@ -682,6 +942,7 @@
             </div>
           </div>
 
+          <p id="zPopStaleBadge" class="hidden badge bg-amber-950 text-amber-200 border border-amber-700/60" role="status">⚠ 当前展示为旧光路结果，请重新同步运行</p>
           <!-- POP Results -->
           <div id="zPopResultWrap" class="hidden space-y-4">
             <div id="zPopSummaryCards" class="grid grid-cols-2 sm:grid-cols-5 gap-2.5"></div>
@@ -721,7 +982,8 @@
     </main>
 
     <!-- Right AI Assistant Drawer (viewport-pinned like Antigravity side panel) -->
-    <aside id="aiDrawer" class="hidden w-[400px] shrink-0 h-full min-h-0 bg-slate-900 border-l border-slate-800 flex flex-col">
+    <div id="resizerRight" role="separator" aria-label="调整助手宽度" aria-orientation="vertical" class="pane-splitter hidden" title="拖动调整宽度 · 双击复位"></div>
+    <aside id="aiDrawer" class="hidden w-[420px] shrink-0 h-full min-h-0 bg-slate-900 border-l border-slate-800 flex flex-col">
       <div class="shrink-0 p-3 border-b border-slate-800 flex items-center justify-between">
         <div class="flex items-center gap-2">
           <div class="font-semibold text-sm text-violet-300">✦ AI 光学搭台与分析助手</div>
@@ -729,11 +991,29 @@
         </div>
         <div class="flex items-center gap-1.5">
           <button onclick="openHarnessModal()" title="管理 Harness 插件、Skills 与会话日志" class="text-xs text-emerald-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">⚡ 扩展</button>
-          <button onclick="clearAiChatHistory()" title="清空聊天记录开启新话题" class="text-xs text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">🗑</button>
           <button onclick="toggleAiConfig()" class="text-xs text-slate-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">⚙ API</button>
           <button onclick="toggleAiDrawer()" class="text-xs text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800">✕</button>
         </div>
       </div>
+
+      <div class="shrink-0 px-3 py-1.5 flex items-center gap-2 text-xs border-b border-slate-800">
+        <button id="btnAiKnowledgeToggle" class="project-action" aria-controls="aiKnowledgePanel" aria-expanded="false">📚 知识库 <span id="aiKnowledgeCountBadge" class="badge bg-violet-950 text-violet-200">0</span></button>
+        <button id="btnAiCompact" class="project-action" title="保留最近 6 轮，压缩更早的上下文">🗜 压缩</button>
+        <button id="btnAiClear" class="project-action ml-auto" title="清空会话，保留光路与项目局部知识库">🗑 清空会话</button>
+      </div>
+      <div id="aiClearConfirm" class="hidden shrink-0 p-2 bg-slate-950 text-xs text-amber-200">
+        清空会话？保留光路与项目局部知识库。
+        <button id="aiClearCancel" class="project-action">取消</button>
+        <button id="aiClearSubmit" class="project-action danger">确认清空</button>
+      </div>
+
+      <div class="flex shrink-0 px-3 py-1 bg-slate-950/50">
+        <span id="aiContextMeter" class="rounded-full px-2 py-0.5 bg-slate-800 text-[11px] text-slate-400">上下文 —</span>
+      </div>
+      <details id="aiPlanCard" open class="hidden shrink-0 max-h-[22%] overflow-y-auto px-3 py-2 text-xs border-b border-slate-800">
+        <summary class="cursor-pointer text-violet-200"></summary>
+        <ol class="space-y-1 mt-2 break-words"></ol>
+      </details>
 
       <!-- Optional API config panel -->
       <div id="aiConfigBox" class="hidden shrink-0 max-h-[50%] overflow-y-auto p-3 bg-slate-950 border-b border-slate-800 space-y-2 text-xs">
@@ -744,6 +1024,10 @@
           <button type="button" onclick="toggleAiKeyVisibility()" id="btnAiKeyEye" class="btn btn-ghost text-xs px-2" title="显示/隐藏密钥">👁</button>
         </div>
         <input id="aiModel" placeholder="Model (如 deepseek-chat / gpt-4o-mini)" class="inp w-full" />
+        <div class="grid grid-cols-2 gap-2 text-slate-400">
+          <label>上下文窗口（0 自动）<input id="aiContextWindow" type="number" min="0" value="0" class="inp w-full" /></label>
+          <label>压缩阈值（%）<input id="aiCompactTrigger" type="number" min="50" max="92" step="any" value="78" class="inp w-full" /></label>
+        </div>
         <div id="aiConfigStatus" class="hidden rounded-md p-2 text-[11px] leading-relaxed break-words select-text"></div>
         <div class="flex gap-2">
           <button type="button" id="btnAiTest" onclick="testAiConfig(false)" class="btn btn-ghost flex-1 text-xs">🔌 测试连接</button>
@@ -754,6 +1038,36 @@
           <button type="button" onclick="clearAiConfig()" class="text-slate-400 hover:text-red-300 underline">清空配置</button>
         </div>
       </div>
+
+      <section id="aiKnowledgePanel" class="hidden shrink-0 max-h-[45%] overflow-y-auto p-3 bg-slate-950 border-b border-slate-800 space-y-2 text-xs">
+        <div class="flex items-center justify-between">
+          <button id="kbGlobal" type="button" class="project-action" aria-pressed="false">全局光学知识库</button>
+          <button id="kbProject" type="button" class="project-action" aria-pressed="true">项目局部知识库</button>
+        </div>
+        <div class="flex gap-2">
+          <label class="project-action cursor-pointer">导入 .md / .txt<input type="file" class="hidden" id="kbUpload" accept=".md,.txt" /></label>
+          <button id="btnAiKnowledgeAdd" class="btn btn-ghost">+ 新增知识</button>
+        </div>
+        <div class="flex gap-2">
+          <input id="aiKnowledgeSearch" type="search" class="inp min-w-0 flex-1" placeholder="搜索标题或内容" aria-label="搜索知识" />
+          <select id="aiKnowledgeFilter" class="inp" aria-label="筛选分类"><option value="">全部</option></select>
+        </div>
+        <div class="flex flex-wrap gap-1" id="kbTags"></div>
+        <form id="aiKnowledgeForm" class="hidden card p-2 space-y-2">
+          <div class="flex gap-2">
+            <input id="aiKnowledgeTitle" required maxlength="200" class="inp min-w-0 flex-1" placeholder="知识标题" aria-label="知识标题" />
+            <select id="aiKnowledgeCategory" class="inp" aria-label="知识分类"></select>
+          </div>
+          <input id="kbEditTags" class="inp w-full" placeholder="标签，用逗号分隔" />
+          <textarea id="aiKnowledgeContent" required maxlength="1048576" rows="3" class="inp w-full" placeholder="知识内容" aria-label="知识内容"></textarea>
+          <div class="flex items-center gap-2">
+            <label class="mr-auto"><input id="aiKnowledgePinned" type="checkbox" /> 📌 置顶</label>
+            <button id="aiKnowledgeCancel" type="button" class="btn btn-ghost">取消</button>
+            <button class="btn btn-primary">保存</button>
+          </div>
+        </form>
+        <div id="aiKnowledgeList" class="space-y-2"></div>
+      </section>
 
       <div id="aiMessages" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs select-text">
         <div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed select-text">
@@ -783,12 +1097,15 @@
           </label>
           <span class="text-[10px] text-slate-500">Enter 发送</span>
         </div>
+        <div id="aiPendingAttachments" class="flex flex-wrap gap-1 max-h-28 overflow-auto"></div>
         <div class="flex items-end gap-2">
+          <input id="aiAttachInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.csv,.tsv,.txt,.md,.json,.pdf,.zmx">
+          <button type="button" class="btn btn-ghost h-[38px]" title="添加附件（支持粘贴图片或拖入文件）" aria-label="添加附件" onclick="byId('aiAttachInput').click()">📎</button>
           <textarea
             id="aiInput"
             rows="1"
             placeholder="输入搭光路或分析需求..."
-            class="inp flex-1 whitespace-pre-wrap break-words overflow-y-auto"
+            class="inp flex-1 min-w-0 whitespace-pre-wrap break-words overflow-y-auto"
             oninput="autoResizeAiInput(this)"
             onkeydown="handleAiInputKeydown(event)"
           ></textarea>
@@ -803,11 +1120,12 @@
   <div id="addModal" class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
     <div class="card w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-700 flex items-center justify-between">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <button id="tabBtnStock" onclick="switchAddTab('stock')" class="btn btn-primary text-xs">厂商现货库检索</button>
           <button id="tabBtnBasic" onclick="switchAddTab('basic')" class="btn btn-ghost text-xs">物镜 / 实验室基础件</button>
           <button id="tabBtnUpload" onclick="switchAddTab('upload')" class="btn btn-ghost text-xs">上传自有 .zmx</button>
           <button id="tabBtnWeb" onclick="switchAddTab('web')" class="btn btn-ghost text-xs">🌐 联网搜/下载模型</button>
+          <span id="addModalInsertHint" class="hidden badge bg-sky-900/80 text-sky-200 border border-sky-700/60"></span>
         </div>
         <button onclick="closeAddElementModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
       </div>
@@ -840,12 +1158,12 @@
 
         <!-- Catalog Updater / Importer -->
         <details class="card-sub p-2.5 border-slate-700/80 text-xs">
-          <summary class="cursor-pointer font-medium text-sky-300 select-none">📥 更新 / 导入厂商现货镜头库（支持 .ZMF 或官方 .zip 包）</summary>
+          <summary class="cursor-pointer font-medium text-sky-300 select-none">📥 更新 / 导入厂商现货镜头库（支持 .zmx、.ZMF 或官方 .zip 包）</summary>
           <div class="mt-2.5 space-y-2 text-[11px] text-slate-300">
             <div class="flex flex-wrap items-center gap-2">
               <label class="btn btn-emerald text-xs cursor-pointer">
-                ⬆ 上传 .ZMF / .zip 镜头库
-                <input id="catalogZmfInput" type="file" accept=".zmf,.ZMF,.zip,.ZIP" class="hidden" onchange="uploadCatalogZmf(this)" />
+                ⬆ 上传 .zmx / .ZMF / .zip 镜头库
+                <input id="catalogZmfInput" type="file" accept=".zmx,.ZMX,.zmf,.ZMF,.zip,.ZIP" class="hidden" onchange="uploadCatalogZmf(this)" />
               </label>
               <button onclick="syncLocalStockcat()" id="btnSyncStockcat" class="btn btn-ghost text-xs">🔄 同步本机 Zemax Stockcat 全量库</button>
               <span id="catalogUpdateStatus" class="text-slate-400"></span>
@@ -942,6 +1260,7 @@
           <button onclick="importWebLensUrl()" id="btnWebImport" class="btn btn-emerald text-xs shrink-0">⬇ 下载入库</button>
         </div>
         <div id="webLensStatus" class="hidden rounded-md p-2 text-[11px]"></div>
+        <div id="webLensAssist"></div>
         <div id="webLensResults" class="space-y-2 max-h-64 overflow-y-auto"></div>
       </div>
     </div>
@@ -956,10 +1275,37 @@
           <div class="flex items-center gap-1 ml-2">
             <button id="hTabBtnPlugins" onclick="switchHarnessTab('plugins')" class="btn btn-primary text-xs py-1">🧩 插件 (Plugins)</button>
             <button id="hTabBtnSkills" onclick="switchHarnessTab('skills')" class="btn btn-ghost text-xs py-1">📘 技能 (Skills)</button>
+            <button id="hTabBtnMcp" onclick="switchHarnessTab('mcp')" class="btn btn-ghost text-xs py-1">🔌 MCP 服务</button>
             <button id="hTabBtnSessions" onclick="switchHarnessTab('sessions')" class="btn btn-ghost text-xs py-1">📜 会话日志</button>
           </div>
         </div>
         <button onclick="closeHarnessModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+
+      <div id="hTabMcp" class="hidden p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+        <div class="text-amber-300">仅添加可信服务。stdio 会运行本机命令；启用后 AI 可调用该服务的工具。凭据保存在本机配置文件。</div>
+        <form id="mcpForm" class="card-sub p-3 space-y-2">
+          <div class="grid grid-cols-2 gap-2">
+            <label>服务 ID<input name="id" required pattern="[a-zA-Z0-9_\-]{1,48}" class="inp w-full" placeholder="optics"></label>
+            <label>显示名称<input name="name" class="inp w-full" placeholder="光学工具"></label>
+            <label>传输方式<select name="transport" class="inp w-full"><option value="stdio">stdio</option><option value="http">HTTP</option></select></label>
+            <label>超时（秒）<input name="timeout_s" type="number" required min="2" max="60" step="any" value="15" class="inp w-full"></label>
+          </div>
+          <div id="mcpStdioFields" class="grid grid-cols-2 gap-2">
+            <label>可执行文件<input name="command" class="inp w-full" placeholder="python"></label>
+            <label>参数（JSON 数组）<input name="args" class="inp w-full" placeholder='["server.py"]'></label>
+          </div>
+          <label id="mcpHttpFields" class="hidden">服务地址<input name="url" class="inp w-full" placeholder="http://127.0.0.1:8000/mcp"></label>
+          <label class="block"><span id="mcpSecretLabel">环境变量</span>（JSON 对象）
+            <input name="secrets" type="password" autocomplete="off" class="inp w-full" placeholder="{}">
+          </label>
+          <div class="flex items-center justify-between">
+            <label><input type="checkbox" name="enabled" checked> 保存后启用</label>
+            <button type="submit" class="btn btn-primary text-xs">添加服务</button>
+          </div>
+        </form>
+        <div id="mcpStatus" role="status" class="text-amber-300"></div>
+        <div id="mcpList" class="space-y-2"></div>
       </div>
 
       <!-- Plugins Tab -->
@@ -1251,6 +1597,20 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <input id="quickCatalogFileInput" type="file" accept=".zmx,.zmf,.zip" class="hidden" />
+  <dialog id="snapshotDialog" aria-label="存为对比方案" class="card m-auto p-4 text-slate-100">
+    <form id="snapshotForm" class="space-y-3">
+      <label class="block text-sm" for="snapshotName">对比方案名称</label>
+      <input id="snapshotName" class="inp w-80" required maxlength="120" />
+      <div class="flex justify-end gap-2">
+        <button id="snapshotCancel" type="button" class="btn btn-ghost">取消</button>
+        <button class="btn btn-primary">保存方案</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="projectToast" role="status" class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-[200] card py-2 px-4 text-sm text-amber-200 shadow-xl"></div>
+
+  <script src="/static/app.js?v=20261220c"></script>
 </body>
 </html>

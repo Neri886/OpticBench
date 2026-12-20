@@ -7,28 +7,39 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from copy import deepcopy
+from dataclasses import replace
+from functools import partial
 from typing import Any
 
-from ..ai_tools import AgentRunContext, build_bench_spec_from_args
+from ..ai_tools import AGENT_SYSTEM_PROMPT, AgentRunContext, build_bench_spec_from_args
 from ..models import AiChatRequest
+from .compaction import estimate_tokens, infer_context_window, is_context_overflow
 from .kernel import HarnessKernel
-from .model_adapter import OpenAICompatibleAdapter, diagnose_http_error, is_local_host, normalize_chat_endpoint
+from .subagent import run_child
+from .model_adapter import OpenAICompatibleAdapter, diagnose_http_error, is_local_host, normalize_chat_endpoint, vision_unsupported
 
 
-AGENT_SYSTEM_PROMPT = """你是 OpticBench 智能光学实验室总控助手（基于 Harness 微内核架构）。
-你可以通过已挂载插件提供的全部工具，直接操作整个光路工作台、双仿真引擎、指标专项包、网页光学搜索引擎、以及可热加载的 Skills / 插件生态。
-
-## 工作原则（必须严格遵守）
-1. **主动调用工具完成任务，不要纸上谈兵**：
-   - 搭建/修改光路：先 `search_catalog` 查本地库；如果本地镜头库没有该型号，**主动调用 `web_search_optics` 在网上搜索厂商页面、GitHub 公开 `.zmx`/`.zmf` 链接或 PDF 规格书，再调用 `download_and_import_lens`（或用 `web_fetch_page` 读取页面内嵌 JSON 规格或静态 PDF 规格书后再调用 `import_lens_from_datasheet`）永久入库**；若网页返回动态渲染空壳或反爬且无直链，绝不编造参数，直接给出官方产品页链接指引用户下载 `.zmx` 拖入导入框或粘贴曲率/厚度/材料参数，随后再 `build_or_modify_bench` 真正搭上工作台。
-   - 仿真与分析：需要数据就主动调用 `run_lensbench_analyze`、`zemax_core_analysis`、`zemax_run_pop`、`run_parameter_sweep`、`run_chromatic_analysis` 或 `list_and_evaluate_metrics`。若 LensBench 返回授权错误（E-LICENSE），请立即无缝改用 Zemax 工具或带 `engine="zemax"` 的参数扫描完成分析。
-   - 指标专项包与规则核验：与用户讨论定稿后，直接调用 `create_and_load_metric_pack` 热加载并立即计算；当用户询问或质疑任意观测指标的计算公式、单位、分波长口径是否准确时，**主动调用 `inspect_metric_rules`** 读取等价 Python 计算规则源码再给出专业核验结论。
-   - 技能（Skills）：若某个技能适用于当前任务且尚未自动注入，可调用 `read_skill` 读取标准作业流程；用户希望固化某个工作流时可调用 `create_skill`。
-2. **绝不编造参数与结果**：所有型号、曲率、焦距和仿真数值必须来自工具真实返回；无有效数据时坦诚说明并给出下一步操作。
-3. **回复极其简洁、说人话、直接给结论**：
-   - **禁止**在面向用户的回复中暴露内部代码字段名、英文下划线指标 ID（如 `bessel_geo_chromatic_shift_um`、`rms_spot_um`、`effective_fwhm` 等）、JSON 代码块或函数调用细节；一律翻译成清晰的中文光学名称（如"均方根弥散斑半径""主瓣半高全宽""多波长色移""Strehl 比"）。
-   - 控制在 3～6 行要点或简明小表，结构顺序：**做了什么 → 关键实测结论（带单位）→ 1～2 条可执行建议**。
-"""
+def _user_content(req, projects, pid):
+    text, images, metadata = req.message, [], []
+    image_bytes = 0
+    for aid in dict.fromkeys(req.attachment_ids):
+        if projects is None:
+            raise ValueError("附件需要项目上下文")
+        store = projects.attachments
+        item = store.get(pid, aid)
+        metadata.append({k: item[k] for k in ("id", "name", "kind", "media_type", "size_bytes")})
+        text += f"\n[attachment_id={aid} {item['name']} {item['media_type']} {item['size_bytes']} bytes]"
+        if item["kind"] == "image":
+            image_bytes += item["size_bytes"]
+            if image_bytes > 32 * 1024 * 1024:
+                raise ValueError("每轮图片总量不得超过 32 MB")
+            images.append({"type": "image_url", "image_url": {"url": store.to_image_data_url(pid, aid)}})
+        else:
+            text += "\n预览（可用 read_attachment 或 run_python_calc 读取）：\n" + item["preview_text"][:1500]
+    return ([{"type": "text", "text": text}, *images] if images else text), metadata
 
 
 def extract_json_block(text: str) -> dict[str, Any] | None:
@@ -60,7 +71,9 @@ def _summarize_tool_result(tool_name: str, res: dict[str, Any]) -> str:
         if cnt is None:
             b = res.get("bench") or res.get("spec") or {}
             cnt = len(b.get("elements") or [])
-        return f"已更新工作台（{cnt} 个元件）"
+        action = "已生成预览" if res.get("applied_to_workbench") is False else "已更新工作台"
+        names = "、".join(str(e.get("name", "")) for e in res.get("elements_overview", []))
+        return f"{action}（{cnt} 个元件）{names[:260]}"
     if tool_name == "zemax_core_analysis":
         s = res.get("summary") or {}
         effl = s.get("effl_mm", res.get("effl_mm"))
@@ -71,6 +84,21 @@ def _summarize_tool_result(tool_name: str, res: dict[str, Any]) -> str:
         s = res.get("summary") or {}
         fwhm = s.get("min_fwhm_um", res.get("min_fwhm_um"))
         return f"POP 完成（最窄 FWHM={fwhm}µm）" if fwhm is not None else "POP 传播完成"
+    if tool_name == "fast_rail_preview":
+        return (res.get("diagnostics") or {}).get("status_text") or "极速追迹完成"
+    if tool_name == "zemax_run_huygens_psf":
+        length = (res.get("axial_summary") or {}).get("bessel_fwhm_length_mm")
+        return f"惠更斯 PSF 完成（轴向半高长度 {length:.3g} mm）" if length is not None else "惠更斯 PSF 分析完成"
+    if tool_name == "manage_scheme_comparison":
+        if res.get("action") == "compare":
+            return f"已对比「{res['name_a']}」与「{res['name_b']}」"
+        if res.get("action") == "save":
+            return f"已保存「{res['snapshot']['name']}」"
+        if res.get("action") == "set_metrics":
+            return f"已写入「{res['snapshot']['name']}」自定义指标"
+        if res.get("action") == "catalog":
+            return f"可选对比指标 {len(res.get('metrics', []))} 项"
+        return "已删除方案快照" if res.get("action") == "delete" else f"列出 {len(res.get('snapshots', []))} 个方案"
     if tool_name == "run_lensbench_analyze":
         s = res.get("summary") or {}
         effl = s.get("effl_mm", res.get("effl_mm"))
@@ -104,7 +132,7 @@ class AgentLoop:
         self,
         kernel: HarnessKernel,
         model_adapter: OpenAICompatibleAdapter | None = None,
-        max_steps: int = 10,
+        max_steps: int = 30,
     ):
         self.kernel = kernel
         self.adapter = model_adapter or OpenAICompatibleAdapter()
@@ -116,6 +144,8 @@ class AgentLoop:
         ev = threading.Event()
         now = time.time()
         with self._runs_lock:
+            if self._runs.get(run_id, {}).get("status") == "running":
+                raise ValueError("run_id already active")
             # Keep bounded history of recent runs
             if len(self._runs) > 24:
                 finished = [
@@ -134,11 +164,17 @@ class AgentLoop:
                 "max_steps": self.max_steps,
                 "current_tool": None,
                 "current_label": "正在准备上下文...",
+                "sub_progress": "",
+                "sub_progress_pct": None,
+                "live_sync_rev": 0,
+                "live_bench_spec": None,
+                "live_fast_rail": None,
                 "steps_done": [],
                 "started_at": now,
                 "updated_at": now,
                 "cancel_event": ev,
                 "active_http_client": None,
+                "pending_approval": None,
             }
         return ev
 
@@ -146,6 +182,8 @@ class AgentLoop:
         with self._runs_lock:
             r = self._runs.get(run_id)
             if r is not None:
+                if "phase" in fields or r["cancel_event"].is_set():
+                    fields.update(sub_progress="", sub_progress_pct=None)
                 r.update(fields)
                 r["updated_at"] = time.time()
 
@@ -181,7 +219,7 @@ class AgentLoop:
                 if isinstance(ev, threading.Event):
                     ev.set()
                 active_client = r.get("active_http_client")
-                r["phase"] = "cancelling"
+                r.update(phase="cancelling", sub_progress="", sub_progress_pct=None)
                 r["current_label"] = "正在停止本轮任务..."
                 r["updated_at"] = time.time()
 
@@ -204,31 +242,154 @@ class AgentLoop:
             pass
         return {"ok": True, **self.get_run_status(run_id)}
 
-    def run_turn(self, req: AiChatRequest) -> dict[str, Any]:
+    def run_turn(self, req: AiChatRequest, on_event=None, *, stream_model=True) -> dict[str, Any]:
+        projects = getattr(self.kernel.services, "project_store", None)
+        if projects is None:
+            return self._run_turn(req, req.project_id, None, on_event, stream_model)
+        with projects.turn_scope(req.project_id) as pid:
+            return self._run_turn(req, pid, projects, on_event, stream_model)
+
+    def _run_turn(self, req: AiChatRequest, pid: str | None, projects: Any, on_event, stream_model) -> dict[str, Any]:
         services = self.kernel.services
+        content, attachments = _user_content(req, projects, pid)
+        vision_notice = ""
+        replay = projects.get_chat_transcript(pid, limit=0) if projects else None
         run_id = (getattr(req, "run_id", None) or "").strip() or f"airun-{uuid.uuid4().hex[:10]}"
         cancel_event = self._register_run(run_id)
+        live_sync_rev = 0
+
+        def emit(kind, payload):
+            if kind in ("approval_required", "approval_resolved"):
+                pending = payload if kind == "approval_required" else None
+                self._update_run(run_id, pending_approval=pending)
+            if on_event:
+                on_event(kind, payload)
+
+        emit("run_start", {"run_id": run_id, "project_id": pid, "max_steps": self.max_steps})
+
+        def progress(msg, pct):
+            self._update_run(run_id, sub_progress=str(msg)[:160], sub_progress_pct=pct)
+            emit("tool_progress", {"message": str(msg)[:160], "pct": pct})
+
         ctx = AgentRunContext(
             spec=req.spec,
+            project_id=pid,
             services=services,
             allow_auto_apply=req.allow_auto_apply,
             cancel_event=cancel_event,
+            progress_cb=progress,
+            event_cb=emit,
+            run_id=run_id,
+            approval_mode=req.approval_mode or "auto",
         )
         session_id = (
             self.kernel.session_store.normalize_session_id(req.session_id)
             if self.kernel.session_store
             else (req.session_id or "default")
         )
-        if self.kernel.session_store:
-            self.kernel.session_store.append(
-                session_id,
-                "turn_start",
-                {
-                    "user_message": req.message,
-                    "model": req.model or "",
-                    "reasoning_effort": req.reasoning_effort,
-                },
-            )
+        endpoint = normalize_chat_endpoint(req.api_base or "")
+        has_endpoint = bool(endpoint) and bool((req.model or "").strip()) and (
+            bool((req.api_key or "").strip()) or is_local_host(endpoint)
+        )
+
+        headers = {"Content-Type": "application/json"}
+        if (req.api_key or "").strip():
+            headers["Authorization"] = f"Bearer {req.api_key.strip()}"
+
+        if has_endpoint:
+            ctx.delegate = partial(run_child, self.kernel, self.adapter, ctx, dict(
+                endpoint=endpoint, headers=headers, model=req.model.strip(),
+                reasoning_effort=req.reasoning_effort, temperature=0.2))
+
+        def _bind_http_client(cli: Any) -> None:
+            with self._runs_lock:
+                rr = self._runs.get(run_id)
+                if rr is not None:
+                    rr["active_http_client"] = cli
+
+        compacted = None
+        window = infer_context_window(req.model, req.context_window_tokens)
+        threshold = int(window * req.compact_trigger_ratio)
+        spool = projects.spool(pid) if projects else None
+        bootstrap = req.history
+        summary_limit = 8000
+        tool_messages = []
+        flight = [{"role": "user", "content": content}]
+
+        def prompt(system):
+            messages = []
+            if replay and (replay["recent_turns"] or replay["compaction"]):
+                if replay["compaction_summary"]:
+                    system += "\n\n## 本项目历史摘要（仅供参考）\n" + replay["compaction_summary"][:summary_limit]
+                for turn in replay["recent_turns"]:
+                    messages.append({"role": "user", "content": turn["user"]})
+                    traces = "\n[工具执行] " + turn["tools"] if turn["tools"] else ""
+                    messages.append({"role": "assistant", "content": turn["reply"] + traces})
+            else:
+                messages = [{"role": h["role"], "content": h["content"]} for h in bootstrap
+                            if h.get("role") in ("user", "assistant") and h.get("content")]
+            return [{"role": "system", "content": system}, *messages, *flight]
+
+        def usage(tokens, source):
+            emit("context_usage", {"prompt_tokens": tokens, "context_window": window, "source": source})
+
+        def compact(emergency=False):
+            nonlocal compacted, replay, bootstrap, summary_limit
+            if emergency:
+                # Reduce only this run's prompt; keep the full rolling record on disk.
+                summary_limit = 2400
+            turns = replay["recent_turns"] if replay else []
+            keep = min(2 if emergency else 6, max(0, len(turns) - 1))
+            while keep and estimate_tokens(turns[-keep:]) > threshold // 2:
+                keep -= 1
+            if turns:
+                compacted = projects.compact_session(pid, keep_recent_turns=keep)
+                replay = projects.get_chat_transcript(pid, limit=0)
+            elif bootstrap:
+                bootstrap = bootstrap[-4:] if len(bootstrap) > 4 else []
+            if spool:
+                for _, message in tool_messages:
+                    spool.fold(message)
+            if emergency or turns or tool_messages or req.history:
+                emit("compacted", {**(compacted or {}), "emergency": emergency})
+
+        def record(kind, payload):
+            if kind == "tool_call":
+                tool = self.kernel.get_tool(payload["tool"])
+                emit("tool_start", {"step": payload["step"], "tool": payload["tool"],
+                                    "tool_call_id": payload.get("tool_call_id"),
+                                    "label": tool.label if tool else payload["tool"]})
+            elif kind == "tool_result":
+                emit("tool_result", payload)
+            if self.kernel.session_store:
+                self.kernel.session_store.append(session_id, kind, payload)
+            if projects:
+                projects.append_session_event(pid, kind, {**payload, "run_id": run_id})
+
+        def finish(output):
+            if vision_notice:
+                output["reply"] = vision_notice + "\n\n" + output["reply"]
+            output.update(run_id=run_id, project_id=pid, compacted=compacted)
+            if projects:
+                changed = ctx.spec != req.spec or "bench_spec" in ctx.ui_sync
+                patch = {}
+                if changed and ctx.allow_auto_apply:
+                    patch["bench_spec"] = ctx.spec.model_dump(mode="json")
+                if not changed or ctx.allow_auto_apply:
+                    for key in ("last_analysis", "last_zemax_core", "last_fast_rail"):
+                        if changed or getattr(ctx, key) is not None:
+                            patch[key] = getattr(ctx, key)
+                if patch:
+                    projects.save_workspace(pid, patch)
+                    projects.append_session_event(pid, "workspace_checkpoint", {"run_id": run_id, "fields": list(patch)})
+                projects.append_session_event(pid, "turn_end", {
+                    "run_id": run_id, "reply": output["reply"], "reasoning": output.get("reasoning"),
+                    "tool_traces": output["tool_trace"], "mode": output["mode"],
+                })
+            self._finish_turn(session_id, output, ctx)
+
+        record("turn_start", {"user_message": req.message, "attachments": attachments, "model": req.model or "",
+                              "reasoning_effort": req.reasoning_effort})
 
         self.kernel.emit(
             "before_turn",
@@ -243,27 +404,21 @@ class AgentLoop:
         )
         active_skill_names = [s.name for s in active_skills]
         for sk in active_skills:
-            if self.kernel.session_store:
-                self.kernel.session_store.append(
-                    session_id, "skill_loaded", {"name": sk.name, "triggers": sk.triggers}
-                )
-
-        endpoint = normalize_chat_endpoint(req.api_base or "")
-        has_endpoint = bool(endpoint) and bool((req.model or "").strip()) and (
-            bool((req.api_key or "").strip()) or is_local_host(endpoint)
-        )
+            record("skill_loaded", {"name": sk.name, "triggers": sk.triggers})
 
         if not has_endpoint:
+            count = estimate_tokens(prompt(AGENT_SYSTEM_PROMPT))
+            if count > threshold:
+                compact()
+                count = estimate_tokens(prompt(AGENT_SYSTEM_PROMPT))
+            usage(count, "estimate")
             self._update_run(run_id, phase="tool", step=1, current_label="运行本地规则引擎...")
-            out = self._run_offline_fallback(req, ctx, session_id, active_skill_names)
-            out["run_id"] = run_id
-            self._finish_turn(session_id, out, ctx)
-            self._update_run(run_id, status="done", phase="done", current_tool=None, current_label="已完成")
+            out = self._run_offline_fallback(req, ctx, session_id, active_skill_names, record)
+            finish(out)
+            status = "cancelled" if cancel_event.is_set() else "done"
+            self._update_run(run_id, status=status, phase=status, current_tool=None,
+                             current_label="已中止" if cancel_event.is_set() else "已完成")
             return out
-
-        headers = {"Content-Type": "application/json"}
-        if (req.api_key or "").strip():
-            headers["Authorization"] = f"Bearer {req.api_key.strip()}"
 
         # Build compact bench snapshot
         bench_summary = {"elements": [], "wavelengths_nm": [], "aperture_mm": None}
@@ -323,16 +478,88 @@ class AgentLoop:
             + f"\n已挂载插件数：{self.kernel.status().get('plugins_loaded', 0)}，可用工具数：{self.kernel.status().get('tools_total', 0)}"
         )
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
-
-        for h in (req.history or [])[-8:]:
-            role = h.get("role")
-            content = str(h.get("content") or "").strip()
-            if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content[:2500]})
-        messages.append({"role": "user", "content": req.message})
-
+        system = "\n\n".join(system_parts)
         tools_schema = self.kernel.get_openai_tool_schemas()
+        schema_tokens = estimate_tokens(tools_schema)
+        calibration = 0
+
+        def request_completion(messages):
+            options = dict(endpoint=endpoint, headers=headers, model=req.model.strip(), messages=messages,
+                           tools=tools_schema, tool_choice="none" if is_final_step else "auto",
+                           reasoning_effort=req.reasoning_effort, temperature=0.2, timeout=95.0,
+                           on_client_ready=_bind_http_client)
+            if stream_model and on_event and hasattr(self.adapter, "stream_chat_completion"):
+                return self.adapter.stream_chat_completion(**options, on_event=emit)
+            return self.adapter.chat_completion(**options)
+
+        def call_model(messages):
+            nonlocal vision_notice
+            try:
+                return request_completion(messages)
+            except Exception as exc:
+                if not isinstance(flight[0]["content"], list) or not vision_unsupported(exc):
+                    raise
+                vision_notice = "⚠ 当前模型不支持图片输入，已仅发送文字和附件描述，未分析图片内容。"
+                emit("tool_progress", {"message": vision_notice, "pct": 0})
+                flight[0] = {"role": "user", "content": content[0]["text"] + "\n" + vision_notice}
+                return request_completion(prompt(system))
+
+        def execute(call, parallel=False):
+            _, name, args, tool = call
+            t0 = time.perf_counter()
+            owner = worker.track_owner(run_id) if hasattr(worker, "track_owner") else nullcontext()
+            # Some readers cache previews or emit plan progress. Stage those
+            # per call so a faster later answer cannot overwrite an earlier one.
+            local = ctx
+            with owner:
+                if parallel:
+                    local = replace(ctx, ui_sync={}, tool_trace=[])
+                    if name == "update_plan":
+                        local.event_cb = None
+                    res = self.kernel.execute_tool(name, args, local, expected=tool, parallel=True)
+                else:
+                    res = self.kernel.execute_tool(name, args, ctx)
+            return res, int((time.perf_counter() - t0) * 1000), local
+
+        def dispatch(calls, step_no):
+            # A write is a barrier on both sides. Only the coordinator records
+            # events and appends results; map yields in input, not finish, order.
+            batches = []
+            readers = []
+            for i, call in enumerate(calls):
+                fn = call.get("function") or {}
+                name = str(fn.get("name") or "")
+                raw = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else raw
+                    if not isinstance(args, dict):
+                        args = {}
+                except ValueError:
+                    args = {}
+                tool = self.kernel.get_tool(name)
+                item = (call.get("id") or f"call_{step_no}_{i}", name, args, tool)
+                if tool and tool.for_args(args).read_only:
+                    if not readers:
+                        batches.append(readers)
+                    readers.append(item)
+                else:
+                    batches.append([item])
+                    readers = []
+            for batch in batches:
+                for call_id, name, args, tool in batch:
+                    if cancel_event.is_set():
+                        return
+                    label = tool.label if tool else name
+                    self._update_run(run_id, phase="tool", step=step_no, current_tool=name,
+                                     current_label=f"第 {step_no}/{self.max_steps} 步 · 正在执行「{label}」...")
+                    record("tool_call", {"step": step_no, "tool": name, "tool_call_id": call_id,
+                                         "plugin_id": tool.plugin_id if tool else "unknown", "args": args})
+                if len(batch) == 1:
+                    yield batch[0], execute(batch[0])
+                else:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        yield from zip(batch, pool.map(partial(execute, parallel=True), batch))
+
         tool_traces: list[dict[str, Any]] = []
         reasoning_parts: list[str] = []
         final_reply = ""
@@ -352,7 +579,7 @@ class AgentLoop:
                     current_label=f"第 {step + 1}/{self.max_steps} 步 · 模型思考决策中...",
                 )
                 if is_final_step:
-                    messages.append(
+                    flight.append(
                         {
                             "role": "user",
                             "content": "工具调用已达本轮上限，请不要再调用任何工具，直接用简洁清晰的中文总结已完成的光路搭建、关键实测数值（带单位）与下一步建议。",
@@ -362,25 +589,37 @@ class AgentLoop:
                     "before_model_call",
                     {"session_id": session_id, "step": step + 1, "tool_count": len(tools_schema)},
                 )
-                def _bind_http_client(cli: Any) -> None:
-                    with self._runs_lock:
-                        rr = self._runs.get(run_id)
-                        if rr is not None:
-                            rr["active_http_client"] = cli
-
                 try:
-                    data = self.adapter.chat_completion(
-                        endpoint=endpoint,
-                        headers=headers,
-                        model=(req.model or "").strip(),
-                        messages=messages,
-                        tools=tools_schema,
-                        tool_choice="none" if is_final_step else "auto",
-                        reasoning_effort=req.reasoning_effort,
-                        temperature=0.2,
-                        timeout=95.0,
-                        on_client_ready=_bind_http_client,
-                    )
+                    if spool:
+                        for tool_step, message in tool_messages:
+                            if tool_step == step - 5:
+                                spool.fold(message)
+                    messages = prompt(system)
+                    estimate = estimate_tokens(messages) + schema_tokens
+                    if estimate + calibration > threshold:
+                        compact()
+                        messages = prompt(system)
+                        estimate = estimate_tokens(messages) + schema_tokens
+                        calibration = 0
+                    usage(max(0, estimate + calibration), "estimate")
+                    try:
+                        data = call_model(messages)
+                    except Exception as exc:
+                        if cancel_event.is_set() or not is_context_overflow(exc):
+                            raise
+                        compact(emergency=True)
+                        messages = prompt(system)
+                        estimate = estimate_tokens(messages) + schema_tokens
+                        calibration = 0
+                        usage(estimate, "estimate")
+                        data = call_model(messages)
+                    actual = (data.get("usage") or {}).get("prompt_tokens")
+                    if actual:
+                        usage(actual, "api")
+                        calibration = actual - estimate
+                        if actual > threshold:
+                            compact()
+                            calibration = 0
                 except Exception:
                     if cancel_event.is_set():
                         cancelled = True
@@ -405,7 +644,7 @@ class AgentLoop:
                 tool_calls = msg.get("tool_calls") or []
                 content_text = (msg.get("content") or "").strip()
 
-                if not tool_calls:
+                if not tool_calls or is_final_step:
                     final_reply = content_text
                     break
 
@@ -417,57 +656,41 @@ class AgentLoop:
                 }
                 if msg.get("reasoning_content") is not None:
                     assistant_msg["reasoning_content"] = msg.get("reasoning_content")
-                messages.append(assistant_msg)
+                flight.append(assistant_msg)
 
-                for tc in tool_calls:
-                    if cancel_event.is_set():
-                        cancelled = True
-                        break
-                    tc_id = tc.get("id") or f"call_{step}_{len(tool_traces)}"
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments") or "{}"
-                    try:
-                        t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except Exception:
-                        t_args = {}
-
-                    tdef = self.kernel.get_tool(t_name)
+                for (tc_id, t_name, _, tdef), (res, elapsed_ms, local) in dispatch(tool_calls, step + 1):
+                    if local is not ctx:
+                        ctx.tool_trace.extend(local.tool_trace)
+                        if t_name == "update_plan" and res.get("ok"):
+                            ctx.plan = local.plan
+                            emit("plan_update", {"steps": ctx.plan})
+                        if "fast_rail" in local.ui_sync:
+                            ctx.last_fast_rail = local.last_fast_rail
+                        for assist in local.ui_sync.pop("manual_download_assist", []):
+                            entries = ctx.ui_sync.setdefault("manual_download_assist", [])
+                            if len(entries) < 3 and assist not in entries:
+                                entries.append(assist)
+                        ctx.ui_sync.update(local.ui_sync)
                     t_label = tdef.label if tdef else t_name
                     t_plugin = tdef.plugin_id if tdef else "unknown"
-                    self._update_run(
-                        run_id,
-                        phase="tool",
-                        step=step + 1,
-                        current_tool=t_name,
-                        current_label=f"第 {step + 1}/{self.max_steps} 步 · 正在执行「{t_label}」...",
-                    )
-
-                    if self.kernel.session_store:
-                        self.kernel.session_store.append(
-                            session_id,
-                            "tool_call",
-                            {"step": step + 1, "tool": t_name, "plugin_id": t_plugin, "args": t_args},
+                    sync = ctx.ui_sync
+                    if (req.allow_auto_apply and not cancel_event.is_set()
+                            and res.get("ok") and t_name in ("build_or_modify_bench", "fast_rail_preview",
+                                                           "fast_rail_trace", "zemax_run_huygens_psf")
+                            and (sync.get("bench_spec") or sync.get("fast_rail"))):
+                        live_sync_rev += 1
+                        self._update_run(
+                            run_id, live_sync_rev=live_sync_rev,
+                            live_bench_spec=deepcopy(sync.get("bench_spec")),
+                            live_fast_rail=deepcopy(sync.get("fast_rail")),
                         )
-
-                    t0_tool = time.perf_counter()
-                    worker = getattr(getattr(self.kernel.services, "sim_service", None), "worker", None)
-                    if worker is not None and hasattr(worker, "track_owner"):
-                        with worker.track_owner(run_id):
-                            res = self.kernel.execute_tool(t_name, t_args, ctx)
-                    else:
-                        res = self.kernel.execute_tool(t_name, t_args, ctx)
-                    elapsed_ms = int((time.perf_counter() - t0_tool) * 1000)
+                        emit("live_sync", {"live_sync_rev": live_sync_rev,
+                                          "live_bench_spec": sync.get("bench_spec"),
+                                          "live_fast_rail": sync.get("fast_rail")})
                     summary = _summarize_tool_result(t_name, res)
 
-                    if self.kernel.session_store:
-                        self.kernel.session_store.append(
-                            session_id,
-                            "tool_result",
-                            {"step": step + 1, "tool": t_name, "ok": bool(res.get("ok")), "summary": summary, "elapsed_ms": elapsed_ms},
-                        )
-
                     trace_item = {
+                        "tool_call_id": tc_id,
                         "step": step + 1,
                         "tool": t_name,
                         "label": t_label,
@@ -477,20 +700,17 @@ class AgentLoop:
                         "summary": summary,
                         "elapsed_ms": elapsed_ms,
                     }
+                    record("tool_result", trace_item)
                     tool_traces.append(trace_item)
                     self._append_run_step(run_id, trace_item)
 
                     res_json = json.dumps(res, ensure_ascii=False, default=str)
-                    if len(res_json) > 7000:
-                        res_json = res_json[:7000] + '..."}'
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc_id,
-                            "name": t_name,
-                            "content": res_json,
-                        }
-                    )
+                    if spool and t_name != "read_spool":
+                        res_json = spool.preview(res_json)
+                    tool_message = {"role": "tool", "tool_call_id": tc_id, "name": t_name, "content": res_json}
+                    tool_messages.append((step, tool_message))
+                    flight.append(tool_message)
+                cancelled = cancel_event.is_set()
                 if cancelled:
                     break
             else:
@@ -507,13 +727,25 @@ class AgentLoop:
             # Backward-compatible fallback if model emitted legacy JSON block
             if not ctx.ui_sync.get("bench_spec") and final_reply:
                 prop = extract_json_block(final_reply)
-                if isinstance(prop, dict) and prop.get("elements"):
+                if (isinstance(prop, dict) and prop.get("elements") and req.allow_auto_apply
+                        and ctx.approval_mode != "auto"):
+                    # Legacy JSON must not bypass a denied tool invocation.
+                    if not any(t["tool"] == "build_or_modify_bench" for t in tool_traces):
+                        res = self.kernel.execute_tool("build_or_modify_bench", prop, ctx)
+                        if not res.get("ok"):
+                            final_reply += "\n光路未应用：" + str(res.get("error"))
+                        cancelled = cancel_event.is_set()
+                elif isinstance(prop, dict) and prop.get("elements"):
                     try:
                         built = build_bench_spec_from_args(prop, ctx.spec, ctx.services.catalog)
                         new_spec_obj = built.pop("validated_obj")
-                        ctx.spec = new_spec_obj
                         ctx.last_proposal = built
-                        ctx.ui_sync["bench_spec"] = built["spec"]
+                        if req.allow_auto_apply:
+                            ctx.replace_spec(new_spec_obj)
+                            ctx.ui_sync["bench_spec"] = built["spec"]
+                        else:
+                            ctx.ui_sync["bench_preview_only"] = True
+                        action = "已自动应用" if req.allow_auto_apply else "待确认"
                         tool_traces.append(
                             {
                                 "step": len(tool_traces) + 1,
@@ -521,8 +753,8 @@ class AgentLoop:
                                 "label": "搭台/改光路",
                                 "plugin_id": "optical-bench-core",
                                 "ok": True,
-                                "brief": f"已自动应用光路方案（{len(new_spec_obj.elements)} 个元件）",
-                                "summary": f"已自动应用光路方案（{len(new_spec_obj.elements)} 个元件）",
+                                "brief": f"{action}光路方案（{len(new_spec_obj.elements)} 个元件）",
+                                "summary": f"{action}光路方案（{len(new_spec_obj.elements)} 个元件）",
                                 "elapsed_ms": 0,
                             }
                         )
@@ -552,25 +784,26 @@ class AgentLoop:
                 "suggested_metrics": [],
                 "error": None,
             }
-            self._finish_turn(session_id, out, ctx)
-            self._update_run(
-                run_id,
-                status="cancelled" if cancelled else "done",
-                phase="cancelled" if cancelled else "done",
-                current_tool=None,
-                current_label="已中止" if cancelled else "已完成",
-            )
-            return out
         except Exception as exc:
             err_msg = diagnose_http_error(exc, endpoint, (req.model or "").strip())
             self.kernel.emit("on_error", {"stage": "loop", "session_id": session_id, "error": err_msg})
-            fallback = self._run_offline_fallback(req, ctx, session_id, active_skill_names)
-            fallback["run_id"] = run_id
+            fallback = self._run_offline_fallback(req, ctx, session_id, active_skill_names, record)
+            fallback["tool_trace"] = fallback["tool_calls"] = tool_traces + fallback["tool_trace"]
             fallback["reply"] = f"⚠ 模型调用失败：{err_msg}\n\n已切换本地规则引擎为你处理：\n\n" + fallback["reply"]
             fallback["error"] = err_msg
-            self._finish_turn(session_id, fallback, ctx)
+            finish(fallback)
             self._update_run(run_id, status="error", phase="error", current_tool=None, current_label=f"失败：{err_msg[:80]}")
             return fallback
+
+        finish(out)
+        self._update_run(
+            run_id,
+            status="cancelled" if cancelled else "done",
+            phase="cancelled" if cancelled else "done",
+            current_tool=None,
+            current_label="已中止" if cancelled else "已完成",
+        )
+        return out
 
     def _finish_turn(self, session_id: str, out: dict[str, Any], ctx: AgentRunContext) -> None:
         if self.kernel.session_store:
@@ -592,17 +825,22 @@ class AgentLoop:
         ctx: AgentRunContext,
         session_id: str,
         active_skill_names: list[str],
+        record,
     ) -> dict[str, Any]:
         """Rule-based offline fallback that still calls real Harness tools (catalog, web search, build, Zemax)."""
         msg = req.message.strip()
         msg_l = msg.lower()
         traces: list[dict[str, Any]] = []
         reply_lines: list[str] = []
+        denials = []
 
         def _invoke(tname: str, targs: dict[str, Any]) -> dict[str, Any]:
             tdef = self.kernel.get_tool(tname)
             t0_tool = __import__("time").perf_counter()
+            record("tool_call", {"step": len(traces) + 1, "tool": tname, "args": targs})
             res = self.kernel.execute_tool(tname, targs, ctx)
+            if res.get("denied"):
+                denials.append(res["error"])
             elapsed_ms = int((__import__("time").perf_counter() - t0_tool) * 1000)
             summary = _summarize_tool_result(tname, res)
             traces.append(
@@ -617,6 +855,7 @@ class AgentLoop:
                     "elapsed_ms": elapsed_ms,
                 }
             )
+            record("tool_result", traces[-1])
             return res
 
         # 1. Explicit web search / online model download request
@@ -710,8 +949,13 @@ class AgentLoop:
                     for it in items[:4]:
                         reply_lines.append(f"- **{it['vendor']} {it['part_no']}**（焦距 {it['efl_mm']} mm，口径 Ø{it['diameter_mm']} mm）")
 
+        if denials:
+            reply_lines = ["操作未执行：" + "；".join(denials)]
+        if ctx.cancel_event.is_set():
+            reply_lines = ["已中止本轮 AI 执行。"]
         return {
             "mode": "offline_harness",
+            "cancelled": ctx.cancel_event.is_set(),
             "model": None,
             "session_id": session_id,
             "active_skills": active_skill_names,

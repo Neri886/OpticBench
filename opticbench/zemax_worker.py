@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -117,11 +118,18 @@ def _analyze_beam_profile_um(
     dy_um: float,
     min_x_um: float,
     min_y_um: float,
+    *,
+    intensity: bool = True,
 ) -> dict[str, Any]:
-    """Compute exact peak, subpixel FWHM (X/Y), sidelobe ratio, ring count, and 1D cross-sections."""
+    """Measure peak cuts and full-resolution radial and encircled energy profiles."""
     ny, nx = arr.shape
     finite_arr = np.where(np.isfinite(arr), arr, 0.0)
     peak = float(finite_arr.max()) if finite_arr.size > 0 else 0.0
+    xs_arr = min_x_um + np.arange(nx, dtype=np.float64) * dx_um
+    ys_arr = min_y_um + np.arange(ny, dtype=np.float64) * dy_um
+    iy, ix = np.unravel_index(int(np.argmax(finite_arr)), arr.shape) if peak > 0 else (ny // 2, nx // 2)
+    total_sum = float(finite_arr.sum())
+    radial = _radial_beam_profile(finite_arr, xs_arr, ys_arr, ix, iy, peak, total_sum, dx_um, dy_um) if intensity else {}
     if peak <= 0.0:
         cx_idx = nx // 2
         cy_idx = ny // 2
@@ -143,10 +151,9 @@ def _analyze_beam_profile_um(
             "y_axis_um": ys,
             "profile_x": [0.0] * nx,
             "profile_y": [0.0] * ny,
+            **radial,
         }
 
-    # Find peak near center (or global max)
-    iy, ix = np.unravel_index(int(np.argmax(finite_arr)), finite_arr.shape)
     row = finite_arr[iy, :]
     col = finite_arr[:, ix]
 
@@ -190,12 +197,11 @@ def _analyze_beam_profile_um(
             if pos[k] > pos[k - 1] and pos[k] >= pos[k + 1] and pos[k] > 0.01 * peak:
                 rings.append((round(k * dx_um, 3), round(float(pos[k] / peak), 4)))
 
-    sidelobe_ratio = rings[0][1] if rings else None
+    sidelobe_ratio = radial.get("first_sidelobe_ratio")
+    if sidelobe_ratio is None and rings and not radial.get("is_hollow_ring"):
+        sidelobe_ratio = rings[0][1]
 
     # D4sigma (second-moment beam width) in um
-    xs_arr = min_x_um + np.arange(nx, dtype=np.float64) * dx_um
-    ys_arr = min_y_um + np.arange(ny, dtype=np.float64) * dy_um
-    total_sum = float(finite_arr.sum())
     if total_sum > 0:
         px = finite_arr.sum(axis=0) / total_sum
         py = finite_arr.sum(axis=1) / total_sum
@@ -227,7 +233,186 @@ def _analyze_beam_profile_um(
         "y_axis_um": [round(float(v), 4) for v in ys_arr],
         "profile_x": [round(float(v), 6) for v in row],
         "profile_y": [round(float(v), 6) for v in col],
+        **radial,
     }
+
+
+def _radial_beam_profile(
+    arr: np.ndarray, xs: np.ndarray, ys: np.ndarray, ix: int, iy: int,
+    peak: float, total: float, dx: float, dy: float,
+) -> dict[str, Any]:
+    center = None
+    if arr.size and xs[0] <= 0 <= xs[-1] and ys[0] <= 0 <= ys[-1]:
+        y_hi = min(max(1, int(np.searchsorted(ys, 0.0))), ys.size - 1)
+        rows = slice(max(0, y_hi - 1), y_hi + 1)
+        center = float(np.interp(0.0, ys[rows], [np.interp(0.0, xs, row) for row in arr[rows]]))
+    peak_r = math.hypot(xs[ix], ys[iy]) if peak > 0 else 0.0
+    dr = max(dx, dy)
+    is_hollow_ring = False
+    radii, intensity, ee_r, ee_frac = [], [], [], []
+    fwhm = dark = main_fraction = None
+    lobes: list[tuple[float, float]] = []
+    if arr.size and dr > 0:
+        if peak > 0 and center is not None and center < 0.25 * peak and peak_r > 1.5 * dr:
+            r_axis = np.hypot(xs[None, :], ys[:, None])
+            delta = np.abs(r_axis - peak_r)
+            yy, xx = np.nonzero((delta <= max(1.5 * dr, 0.2 * peak_r)) & (arr >= 0.20 * peak))
+            sectors = np.floor(np.arctan2(ys[yy], xs[xx]) * (4 / math.pi)).astype(int) % 8
+            ring_bin = delta <= 0.5 * dr
+            full_annulus = peak_r + 0.5 * dr <= min(-xs[0], xs[-1], -ys[0], ys[-1])
+            is_hollow_ring = np.unique(sectors).size >= 5 or (
+                full_annulus and ring_bin.any() and float(arr[ring_bin].mean()) >= 0.25 * peak
+            )
+        x0, y0 = (0.0, 0.0) if is_hollow_ring else (xs[ix], ys[iy])
+        r_map = r_axis if is_hollow_ring else np.hypot(xs[None, :] - x0, ys[:, None] - y0)
+        r_max = min(abs(xs[0] - x0), abs(xs[-1] - x0), abs(ys[0] - y0), abs(ys[-1] - y0))
+        mask = r_map <= r_max
+        # Center the first bin at r=0, so a peak on a grid point is not averaged with its neighbors.
+        bins = np.floor(r_map[mask] / dr + 0.5).astype(int)
+        counts = np.bincount(bins)
+        present = (counts > 0) & (np.arange(counts.size) * dr <= r_max)
+        radii = (np.flatnonzero(present) * dr).tolist()
+        intensity = (np.bincount(bins, weights=arr[mask])[present] / counts[present]).tolist()
+        if not is_hollow_ring and radii and radii[0] == 0 and intensity[0] > 0 and intensity[0] >= 0.5 * max(intensity):
+            i0 = intensity[0]
+            for k in range(1, len(radii)):
+                if intensity[k] <= 0.5 * i0:
+                    r_half = np.interp(0.5 * i0, intensity[k - 1:k + 1][::-1], radii[k - 1:k + 1][::-1])
+                    fwhm = float(2 * r_half)
+                    break
+            for k in range(1, len(radii) - 1):
+                if intensity[k - 1] >= intensity[k] < intensity[k + 1] and intensity[k] < 0.7 * i0:
+                    dark = radii[k]
+                    lobes = [
+                        (radii[j], intensity[j] / i0)
+                        for j in range(k + 1, len(radii) - 1)
+                        if intensity[j - 1] < intensity[j] >= intensity[j + 1] and intensity[j] > 0.005 * i0
+                    ]
+                    break
+            if dark is not None and total > 0:
+                main_fraction = float(arr[r_map <= dark].sum()) / total
+        if total > 0:
+            ee_r = np.linspace(0, r_map.max(), 41).tolist()
+            ee_frac = [float(arr[r_map <= r].sum()) / total for r in ee_r]
+
+    radial_peak = max(intensity, default=0.0)
+    return {
+        "center_irradiance": center,
+        "peak_irradiance": max(0.0, peak),
+        "peak_radius_um": peak_r,
+        "is_hollow_ring": bool(is_hollow_ring),
+        "radial_r_um": radii,
+        "radial_profile": intensity,
+        "radial_profile_norm": [v / radial_peak if radial_peak > 0 else 0.0 for v in intensity],
+        "main_lobe_fwhm_radial_um": fwhm,
+        "first_dark_ring_um": dark,
+        "radial_sidelobes": [{"radius_um": r, "ratio": ratio} for r, ratio in lobes],
+        "first_sidelobe_radius_um": lobes[0][0] if lobes else None,
+        "first_sidelobe_ratio": lobes[0][1] if lobes else None,
+        "sidelobe_ratios": sorted((ratio for _, ratio in lobes), reverse=True)[:6],
+        "main_lobe_energy_fraction": main_fraction,
+        "sidelobe_energy_fraction": round(1.0 - main_fraction, 6) if main_fraction is not None else None,
+        "encircled_energy_r_um": ee_r,
+        "encircled_energy_frac": ee_frac,
+    }
+
+
+def _summarize_axial_bessel_scan(planes: list[dict[str, Any]], orig_wd_mm: float) -> dict[str, Any]:
+    dz = [p["dz_mm"] if "dz_mm" in p else p["z_offset_mm"] for p in planes]
+    distances = [orig_wd_mm + offset for offset in dz]
+    profiles = [p.get("profile") or {} for p in planes]
+    centers = [p.get("center_irradiance") for p in profiles]
+    peaks = [p.get("peak_irradiance", p.get("peak")) for p in profiles]
+    max_center = max((v for v in centers if v is not None), default=0.0)
+    best_signal = centers if max_center > 0 else peaks
+    best = max((i for i, v in enumerate(best_signal) if v is not None), key=best_signal.__getitem__, default=None)
+    best_profile = profiles[best] if best is not None else {}
+    # Sort by physical Z (scans may be descending); do not bridge failed samples at a crossing.
+    order = sorted(range(len(planes)), key=distances.__getitem__)
+    samples = [(distances[i], centers[i]) for i in order]
+
+    def span(fraction: float) -> tuple[float | None, float | None, bool, bool, bool]:
+        if best is None or max_center <= 0 or len(set(distances)) < 2:
+            return None, None, False, False, False
+        threshold = fraction * max_center
+
+        def qualifies(i: int) -> bool:
+            v = samples[i][1]
+            return v is not None and v >= threshold
+
+        left = right = order.index(best)
+        while left > 0 and qualifies(left - 1):
+            left -= 1
+        while right + 1 < len(samples) and qualifies(right + 1):
+            right += 1
+
+        def boundary(i: int, direction: int) -> tuple[float, bool]:
+            z, value = samples[i]
+            j = i + direction
+            if not 0 <= j < len(samples):
+                return z, True
+            other_z, other_value = samples[j]
+            if other_value is None:
+                return z, True  # Missing bracket: the span is only a lower bound.
+            return z + (other_z - z) * (value - threshold) / (value - other_value), False
+
+        low, clipped_low = boundary(left, -1)
+        high, clipped_high = boundary(right, 1)
+        gap = any(qualifies(i) for i in range(len(samples)) if i < left or i > right)
+        return low, high, clipped_low, clipped_high, gap
+
+    low, high, clipped_low, clipped_high, gap_half = span(0.5)
+    low_1e2, high_1e2, clipped_1e2_low, clipped_1e2_high, gap_1e2 = span(math.exp(-2))
+    metrics = {
+        "first_dark_ring_um": "first_dark_ring_um",
+        "first_sidelobe_ratio": "first_sidelobe_ratio",
+        "main_lobe_energy_fraction": "main_lobe_energy_fraction",
+        "sidelobe_energy_fraction": "sidelobe_energy_fraction",
+    }
+    return {
+        "axial_dz_mm": dz,
+        "axial_working_distance_mm": distances,
+        "axial_center_irradiance": centers,
+        "axial_peak_irradiance": peaks,
+        "axial_fwhm_um": [p.get("main_lobe_fwhm_radial_um") for p in profiles],
+        **{f"axial_{k}": [p.get(v) for p in profiles] for k, v in metrics.items()},
+        "best_plane_index": best,
+        "best_dz_mm": dz[best] if best is not None else None,
+        "best_working_distance_mm": distances[best] if best is not None else None,
+        "best_center_irradiance": best_profile.get("center_irradiance"),
+        "best_main_lobe_fwhm_um": best_profile.get("main_lobe_fwhm_radial_um"),
+        **{f"best_{k}": best_profile.get(v) for k, v in metrics.items()},
+        "bessel_fwhm_length_mm": high - low if low is not None and high is not None else None,
+        "bessel_1e2_length_mm": high_1e2 - low_1e2 if low_1e2 is not None and high_1e2 is not None else None,
+        "bessel_fwhm_start_mm": low,
+        "bessel_fwhm_end_mm": high,
+        "clipped_low": clipped_low,
+        "clipped_high": clipped_high,
+        "clipped_1e2_low": clipped_1e2_low,
+        "clipped_1e2_high": clipped_1e2_high,
+        "has_axial_gap": gap_half or gap_1e2,
+    }
+
+
+def _lens_unit_to_mm(sys_obj: Any) -> float:
+    try:
+        unit = str(sys_obj.SystemData.Units.LensUnits).strip().lower().rsplit(".", 1)[-1]
+    except AttributeError:
+        return 1.0
+    return {
+        "mm": 1.0, "millimeters": 1.0, "0": 1.0,
+        "cm": 10.0, "centimeters": 10.0, "1": 10.0,
+        "in": 25.4, "inches": 25.4, "2": 25.4,
+        "m": 1000.0, "meters": 1000.0, "3": 1000.0,
+    }.get(unit, 1.0)
+
+
+def _propagation_sign_before_surface(lde: Any, target_surf_idx: int) -> float:
+    mirrors = sum(
+        str(getattr(lde.GetSurfaceAt(i), "Material", "")).strip().upper() == "MIRROR"
+        for i in range(1, target_surf_idx + 1)
+    )
+    return -1.0 if mirrors % 2 else 1.0
 
 
 class ZemaxEngineSession:
@@ -825,6 +1010,129 @@ class ZemaxEngineSession:
 
         return result
 
+    def run_huygens_psf_scan(self, params: dict[str, Any], emit_progress: Any = None) -> dict[str, Any]:
+        """Run a linear-intensity Huygens PSF at the image plane or at axial offsets."""
+        t0 = time.perf_counter()
+        zos, sys_obj = self._require_system()
+        lde = sys_obj.LDE
+        adj_surf_idx = int(lde.NumberOfSurfaces) - 2
+        adj_surf = lde.GetSurfaceAt(adj_surf_idx)
+        orig_thickness = float(adj_surf.Thickness)
+        unit_to_mm = _lens_unit_to_mm(sys_obj)
+        prop_sign = _propagation_sign_before_surface(lde, adj_surf_idx)
+        orig_wd_mm = orig_thickness * unit_to_mm * prop_sign
+        wavelengths = sys_obj.SystemData.Wavelengths
+        fields = sys_obj.SystemData.Fields
+        wave_idx = max(1, min(int(params.get("wave_index", 1)), int(wavelengths.NumberOfWavelengths)))
+        field_idx = max(1, min(int(params.get("field_index", 1)), int(fields.NumberOfFields)))
+        pupil_sampling = int(params.get("pupil_sampling", 64))
+        image_sampling = int(params.get("image_sampling", 128))
+        image_delta = float(params.get("image_delta_um", 0.0))
+        normalize = bool(params.get("normalize", False))
+        use_centroid = bool(params.get("use_centroid", False))
+        z_scan = bool(params.get("z_scan", True))
+        dz_start = float(params.get("dz_start_mm", -5.0))
+        dz_end = float(params.get("dz_end_mm", 5.0))
+        num_planes = max(1, min(int(params.get("num_planes", 11)), 51)) if z_scan else 1
+        offsets = np.linspace(dz_start, dz_end, num_planes).tolist() if num_planes > 1 else [0.0]
+        cancel_path = Path(params["cancel_file"]) if params.get("cancel_file") else None
+        planes: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        coarse = truncated = False
+        if num_planes > 1 and normalize:
+            warnings.append("已逐平面归一化，轴向光强与有效长度不能用于比较实际峰值变化。")
+        if num_planes > 1 and use_centroid:
+            warnings.append("已使用各面质心为原点，轴向曲线不代表固定光轴上的光强。")
+
+        hp = sys_obj.Analyses.New_HuygensPsf()
+        try:
+            hps = zos.Analysis.Settings.Psf.IAS_HuygensPsf(hp.GetSettings())
+            hps.PupilSampleSize = self._sample_enum_analysis(pupil_sampling)
+            hps.ImageSampleSize = self._sample_enum_analysis(image_sampling)
+            hps.Wavelength.SetWavelengthNumber(wave_idx)
+            hps.Field.SetFieldNumber(field_idx)
+            if hasattr(hps, "Type"):
+                hps.Type = zos.Analysis.Settings.HuygensPsfTypes.Linear
+            if hasattr(hps, "ShowAsType"):
+                hps.ShowAsType = zos.Analysis.HuygensShowAsTypes.Surface
+            hps.Normalize = normalize
+            if hasattr(hps, "UseCentroid"):
+                hps.UseCentroid = use_centroid
+            if image_delta > 0 and hasattr(hps, "ImageDelta"):
+                hps.ImageDelta = image_delta
+            for idx, dz in enumerate(offsets):
+                if cancel_path is not None and cancel_path.exists():
+                    warnings.append(f"用户已取消（已完成 {idx}/{num_planes} 个平面）")
+                    break
+                thickness = orig_thickness + dz * prop_sign / unit_to_mm
+                if num_planes > 1:
+                    adj_surf.Thickness = thickness
+                hp.ApplyAndWaitForCompletion()
+                hr = hp.GetResults()
+                plane: dict[str, Any] = {
+                    "index": idx, "dz_mm": dz, "working_distance_mm": orig_wd_mm + dz,
+                    "signed_thickness_mm": thickness * unit_to_mm,
+                    "ok": hr.NumberOfDataGrids > 0,
+                }
+                if plane["ok"]:
+                    arr, dx, dy, min_x, min_y = _read_grid_numpy(hr.GetDataGrid(0))
+                    prof = _analyze_beam_profile_um(arr, dx, dy, min_x, min_y)
+                    ds_arr, step = _downsample_2d(arr, max_dim=96)
+                    ny, nx = arr.shape
+                    plane.update({
+                        "nx": int(ds_arr.shape[1]), "ny": int(ds_arr.shape[0]),
+                        "dx_um": dx, "dy_um": dy, "box_um": nx * dx,
+                        "x_um": [min_x + i * dx for i in range(0, nx, step)],
+                        "y_um": [min_y + j * dy for j in range(0, ny, step)],
+                        "z": np.where(np.isfinite(ds_arr), ds_arr, 0.0).tolist(),
+                        "profile": prof,
+                    })
+                    fwhm = prof["main_lobe_fwhm_radial_um"]
+                    coarse |= fwhm is not None and fwhm < 3 * max(dx, dy)
+                    edge_x, edge_y = max(1, nx // 20), max(1, ny // 20)
+                    finite = np.where(np.isfinite(arr), arr, 0.0)
+                    total = finite.sum()
+                    truncated |= bool(total > 0 and finite[edge_y:-edge_y, edge_x:-edge_x].sum() < 0.85 * total)
+                else:
+                    msgs = [str(hr.GetMessageAt(m).Text) for m in range(int(hr.NumberOfMessages))]
+                    plane["messages"] = msgs
+                    warnings.append(f"dz={dz:+.4f} mm: {'; '.join(msgs) or '未返回 Huygens PSF 数据网格'}")
+                planes.append(plane)
+                if emit_progress is not None:
+                    emit_progress(idx + 1, num_planes, f"已完成 PSF 平面 {idx + 1}/{num_planes} (dz={dz:+.3f} mm)")
+        finally:
+            try:
+                adj_surf.Thickness = orig_thickness
+            finally:
+                hp.Close()
+
+        axial = _summarize_axial_bessel_scan(planes, orig_wd_mm)
+        if coarse:
+            warnings.append("部分平面的主瓣 FWHM 小于 3 个像面像素；请减小像面间距并提高采样。")
+        if truncated:
+            warnings.append("部分平面的外缘能量超过 15%；像面窗口可能截断旁瓣，请扩大窗口。")
+        if axial["clipped_low"] or axial["clipped_high"] or axial["clipped_1e2_low"] or axial["clipped_1e2_high"]:
+            warnings.append("轴向半高或 1/e² 阈值未被完整包围；显示的有效长度仅为下界，请扩大扫描范围或补测缺失平面。")
+        return {
+            "engine": "zemax_huygens_psf",
+            "model_label": self.loaded_label,
+            "orig_thickness_mm": orig_thickness * unit_to_mm,
+            "orig_working_distance_mm": abs(orig_thickness) * unit_to_mm,
+            "z_scan": z_scan,
+            "config": {
+                "wave_index": wave_idx, "field_index": field_idx,
+                "pupil_sampling": pupil_sampling, "image_sampling": image_sampling,
+                "image_delta_um": image_delta, "normalize": normalize, "use_centroid": use_centroid,
+                "z_scan": z_scan, "dz_start_mm": dz_start, "dz_end_mm": dz_end, "num_planes": num_planes,
+            },
+            "summary": {"planes_ok": sum(p["ok"] for p in planes), "planes_total": len(planes)},
+            "planes": planes,
+            "best_plane_index": axial["best_plane_index"],
+            "axial_summary": axial,
+            "warnings": warnings,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
+
     def run_pop(self, params: dict[str, Any], emit_progress: Any = None) -> dict[str, Any]:
         """Run Zemax Physical Optics Propagation (single plane or multi-Z axial scan)."""
         zos, sys_obj = self._require_system()
@@ -868,6 +1176,9 @@ class ZemaxEngineSession:
         adj_surf_idx = max(0, end_surf - 1)
         adj_surf = lde.GetSurfaceAt(adj_surf_idx)
         orig_thickness = float(adj_surf.Thickness)
+        unit_to_mm = _lens_unit_to_mm(sys_obj)
+        prop_sign = _propagation_sign_before_surface(lde, adj_surf_idx)
+        orig_wd_mm = orig_thickness * unit_to_mm * prop_sign
         saved_pods: list[tuple[int, bool, bool, bool, Any, Any, float, float]] = []
         for i in range(1, ns):
             pod = lde.GetSurfaceAt(i).PhysicalOpticsData
@@ -946,8 +1257,15 @@ class ZemaxEngineSession:
                     if cancel_path is not None and cancel_path.exists():
                         warnings.append(f"用户已取消（已完成 {idx}/{total_steps} 个平面）")
                         break
+                    thickness = orig_thickness + dz * prop_sign / unit_to_mm
                     if z_scan:
-                        adj_surf.Thickness = orig_thickness + dz
+                        adj_surf.Thickness = thickness
+                    plane = {
+                        "index": idx, "z_offset_mm": dz,
+                        "thickness_mm": round(thickness * unit_to_mm, 6),
+                        "signed_thickness_mm": thickness * unit_to_mm,
+                        "working_distance_mm": orig_wd_mm + dz,
+                    }
                     pop.ApplyAndWaitForCompletion()
                     pr = pop.GetResults()
                     msgs = [str(pr.GetMessageAt(m).Text) for m in range(int(pr.NumberOfMessages))]
@@ -957,16 +1275,16 @@ class ZemaxEngineSession:
                         dy_um = dy_mm * 1000.0
                         min_x_um = min_x_mm * 1000.0
                         min_y_um = min_y_mm * 1000.0
-                        prof = _analyze_beam_profile_um(arr, dx_um, dy_um, min_x_um, min_y_um)
+                        prof = _analyze_beam_profile_um(
+                            arr, dx_um, dy_um, min_x_um, min_y_um, intensity=data_type_str == "irradiance",
+                        )
                         # Downsample 2D grid for fast web rendering while preserving exact full-res metrics
                         ds_arr, step = _downsample_2d(arr, max_dim=112)
                         xs_ds = [round(min_x_um + i * dx_um, 4) for i in range(0, arr.shape[1], step)]
                         ys_ds = [round(min_y_um + j * dy_um, 4) for j in range(0, arr.shape[0], step)]
                         planes.append(
                             {
-                                "index": idx,
-                                "z_offset_mm": dz,
-                                "thickness_mm": round(orig_thickness + dz, 6),
+                                **plane,
                                 "ok": True,
                                 "nx_raw": int(arr.shape[1]),
                                 "ny_raw": int(arr.shape[0]),
@@ -987,6 +1305,7 @@ class ZemaxEngineSession:
                                 "grid_y_um": ys_ds,
                                 "grid_z": [[round(float(v), 6) for v in row] for row in ds_arr],
                                 "messages": msgs,
+                                **({"profile": prof} if data_type_str == "irradiance" else {}),
                             }
                         )
                     else:
@@ -994,9 +1313,7 @@ class ZemaxEngineSession:
                         warnings.append(f"z={dz:+.4f} mm: {msg_txt}")
                         planes.append(
                             {
-                                "index": idx,
-                                "z_offset_mm": dz,
-                                "thickness_mm": round(orig_thickness + dz, 6),
+                                **plane,
                                 "ok": False,
                                 "messages": msgs,
                             }
@@ -1054,6 +1371,8 @@ class ZemaxEngineSession:
 
         w_um = float(sys_obj.SystemData.Wavelengths.GetWavelength(wave_idx).Wavelength)
         return {
+            "orig_thickness_mm": orig_thickness * unit_to_mm,
+            "orig_working_distance_mm": abs(orig_thickness) * unit_to_mm,
             "config": {
                 "start_surface": start_surf,
                 "end_surface": end_surf,
@@ -1082,6 +1401,7 @@ class ZemaxEngineSession:
             },
             "planes": planes,
             "axial_section": axial_section,
+            "axial_summary": _summarize_axial_bessel_scan(planes, orig_wd_mm),
             "warnings": warnings,
         }
 
@@ -1120,7 +1440,7 @@ def main() -> None:
             elif cmd == "core_analysis":
                 res = session.core_analysis(params)
                 _send({"id": req_id, "ok": True, "result": res})
-            elif cmd == "run_pop":
+            elif cmd in ("run_pop", "run_huygens_psf"):
                 def _prog(done: int, total: int, msg: str) -> None:
                     _send(
                         {
@@ -1132,7 +1452,8 @@ def main() -> None:
                         }
                     )
 
-                res = session.run_pop(params, emit_progress=_prog)
+                run_scan = session.run_pop if cmd == "run_pop" else session.run_huygens_psf_scan
+                res = run_scan(params, emit_progress=_prog)
                 _send({"id": req_id, "ok": True, "result": res})
             elif cmd == "shutdown":
                 session.disconnect()

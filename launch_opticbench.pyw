@@ -1,7 +1,7 @@
 """OpticBench Native Desktop App Launcher (WebView2, zero console, single-instance).
 
 Fixes & guarantees:
-- Verifies `/api/health` JSON identity (`app == "OpticBench"`) before reusing any running port.
+- Verifies `/api/health` JSON identity (`app == "OpticBench"`) and checks our own instance ID before opening the window.
 - Automatically chooses a free loopback port (8766-8799) if 8765 is occupied by another service.
 - Aborts with a clear Windows error dialog if backend fails to start (never opens a blank/wrong WebView).
 - Single double-click reliably raises window straight to foreground; releases mutex immediately on close.
@@ -13,14 +13,11 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
 import urllib.request
-import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +26,6 @@ DATA_DIR = ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = DATA_DIR / "opticbench_desktop.log"
 WEBVIEW_CACHE = DATA_DIR / "webview2_cache"
-PROFILE_DIR = DATA_DIR / "desktop_profile"
 HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("OPTICBENCH_PORT", "8765"))
 WINDOW_TITLE = "OpticBench — 实验室可视化光路搭台与自动化仿真"
@@ -162,21 +158,6 @@ def _release_mutex(mutex: Any) -> None:
             pass
 
 
-def _find_chromium_app_browser() -> str | None:
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        shutil.which("msedge") or "",
-        shutil.which("chrome") or "",
-    ]
-    for p in candidates:
-        if p and Path(p).exists():
-            return p
-    return None
-
-
 def main() -> None:
     mutex = _acquire_single_instance_mutex()
     if mutex is None:
@@ -191,48 +172,47 @@ def main() -> None:
     server_thread = None
 
     try:
-        # 1. Reuse DEFAULT_PORT ONLY if a genuine OpticBench instance is already serving it
-        active_port = DEFAULT_PORT
-        existing_health = _probe_opticbench_health(DEFAULT_PORT)
-        if existing_health is None:
-            # Port is either free OR occupied by a different non-OpticBench service -> pick safe free port
-            active_port = _pick_free_port(DEFAULT_PORT)
-            import uvicorn
-            from opticbench.server import APP_INSTANCE_ID, app
+        active_port = _pick_free_port(DEFAULT_PORT)
+        import uvicorn
+        from opticbench.server import APP_INSTANCE_ID, app
 
-            config = uvicorn.Config(
-                app,
-                host=HOST,
-                port=active_port,
-                log_level="warning",
-                access_log=False,
+        config = uvicorn.Config(
+            app,
+            host=HOST,
+            port=active_port,
+            log_level="warning",
+            access_log=False,
+        )
+        owned_server = uvicorn.Server(config)
+        owned_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        server_thread = threading.Thread(target=owned_server.run, daemon=True)
+        server_thread.start()
+
+        ready = False
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            h = _probe_opticbench_health(active_port)
+            if h is not None and h.get("instance_id") == APP_INSTANCE_ID:
+                ready = True
+                break
+            if not server_thread.is_alive():
+                break
+            time.sleep(0.1)
+
+        if not ready:
+            _show_error_dialog(
+                "OpticBench 启动失败",
+                f"本地后端服务未能在端口 {active_port} 就绪，已取消打开窗口。\n请查看日志：{LOG_FILE}",
             )
-            owned_server = uvicorn.Server(config)
-            owned_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-            server_thread = threading.Thread(target=owned_server.run, daemon=True)
-            server_thread.start()
-
-            ready = False
-            deadline = time.time() + 15.0
-            while time.time() < deadline:
-                h = _probe_opticbench_health(active_port)
-                if h is not None and h.get("instance_id") == APP_INSTANCE_ID:
-                    ready = True
-                    break
-                if not server_thread.is_alive():
-                    break
-                time.sleep(0.1)
-
-            if not ready:
-                _show_error_dialog(
-                    "OpticBench 启动失败",
-                    f"本地后端服务未能在端口 {active_port} 就绪，已取消打开窗口。\n请查看日志：{LOG_FILE}",
-                )
-                return
+            return
 
         target_url = f"http://{HOST}:{active_port}"
         try:
             import webview  # type: ignore
+            from webview.platforms import winforms
+
+            if winforms.renderer != "edgechromium":
+                raise RuntimeError("Edge WebView2 渲染引擎不可用")
 
             WEBVIEW_CACHE.mkdir(parents=True, exist_ok=True)
             win = webview.create_window(
@@ -265,27 +245,12 @@ def main() -> None:
                 storage_path=str(WEBVIEW_CACHE),
             )
         except Exception as exc:
-            print(f"[launcher] pywebview fallback ({exc}), using browser app mode...", flush=True)
-            browser = _find_chromium_app_browser()
-            if browser:
-                PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-                cmd = [
-                    browser,
-                    f"--app={target_url}",
-                    f"--user-data-dir={PROFILE_DIR}",
-                    "--window-size=1480,940",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-sync",
-                    "--disable-extensions",
-                    "--disable-features=msEdgeFirstRunExperience,msEdgeFRE",
-                ]
-                proc = subprocess.Popen(cmd)
-                proc.wait()
-            else:
-                webbrowser.open(target_url)
-                if server_thread is not None:
-                    server_thread.join()
+            _show_error_dialog(
+                "OpticBench 桌面窗口启动失败",
+                "请在启动器所用的 Python 环境运行 python -m pip install pywebview，\n"
+                "并安装或修复 Microsoft Edge WebView2 Runtime 后重试。\n"
+                f"https://developer.microsoft.com/microsoft-edge/webview2/\n\n{exc}\n日志：{LOG_FILE}",
+            )
     except Exception as exc:
         _show_error_dialog("OpticBench 启动异常", f"桌面启动器遇到未预期错误：{exc}\n日志：{LOG_FILE}")
     finally:

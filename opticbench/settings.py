@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .models import UISettingsRequest
+
 
 _TRUTHY = {"1", "true", "yes", "on", "enable", "enabled"}
 _FALSY = {"0", "false", "no", "off", "disable", "disabled"}
@@ -436,6 +438,23 @@ class AppSettingsStore:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.path)
+
+    @staticmethod
+    def _ui_payload(raw):
+        # Keep the legacy settings shape until a client saves an explicit mode.
+        exclude = {"approval_mode"} if raw and "approval_mode" not in raw else set()
+        return UISettingsRequest.model_validate(raw).model_dump(exclude=exclude)
+
+    def get_ui_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return self._ui_payload(self._data.get("ui", {}))
+
+    def set_ui_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ui = self._ui_payload({**self._data.get("ui", {}), **patch})
+            self._data["ui"] = ui
+            self._save_unlocked()
+            return dict(ui)
 
     def refresh_detection(self) -> dict[str, Any]:
         with self._lock:
