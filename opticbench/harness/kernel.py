@@ -16,8 +16,10 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
+
+from .approval import ApprovalManager
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,14 @@ class ToolDef:
     handler: ToolHandler
     plugin_id: str = "core"
     requires_approval: bool = False
+    read_only: bool = False
+    risk_level: str = "low"
+
+    def for_args(self, args):
+        if ((self.name == "list_and_evaluate_metrics" and args.get("evaluate_now", True))
+                or (self.name == "fast_rail_preview" and args.get("auto_align_image_plane"))):
+            return replace(self, read_only=False, risk_level="write")
+        return self
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -54,6 +64,8 @@ class ToolDef:
             "category": self.category,
             "plugin_id": self.plugin_id,
             "requires_approval": self.requires_approval,
+            "read_only": self.read_only,
+            "risk_level": self.risk_level,
         }
 
 
@@ -64,7 +76,7 @@ class PluginMeta:
     version: str = "1.0.0"
     author: str = "OpticBench"
     description: str = ""
-    kind: str = "core"  # "core" | "external_py" | "external_http"
+    kind: str = "core"  # "core" | "external_py" | "external_http" | "mcp"
     source_path: str | None = None
     enabled: bool = True
     loaded: bool = False
@@ -129,6 +141,8 @@ class PluginContext:
         handler: ToolHandler,
         category: str = "插件扩展",
         requires_approval: bool = False,
+        read_only: bool = False,
+        risk_level: str = "low",
     ) -> None:
         tdef = ToolDef(
             name=name,
@@ -139,6 +153,8 @@ class PluginContext:
             handler=handler,
             plugin_id=self.plugin_id,
             requires_approval=requires_approval,
+            read_only=read_only,
+            risk_level=risk_level,
         )
         self._kernel._register_tool(tdef)
         self._registered_tools.append(name)
@@ -176,6 +192,7 @@ class HarnessKernel:
     """Cordis-inspired microkernel coordinating plugins, tools, hooks, skills, and sessions."""
 
     def __init__(self, services: Any, skill_manager: Any = None, session_store: Any = None):
+        self.approval_manager = ApprovalManager()
         self.services = services
         self.skill_manager = skill_manager
         self.session_store = session_store
@@ -282,13 +299,17 @@ class HarnessKernel:
                 self._disabled_plugins.add(plugin_id)
             return meta
 
+    def unregister_plugin(self, plugin_id: str) -> None:
+        with self._lock:
+            self.unmount(plugin_id)
+            self._plugins.pop(plugin_id, None)
+            self._plugin_register_fns.pop(plugin_id, None)
+
     def remove_external_plugins(self) -> None:
         with self._lock:
-            ext_ids = [pid for pid, m in self._plugins.items() if m.kind != "core"]
+            ext_ids = [pid for pid, m in self._plugins.items() if m.kind not in ("core", "mcp")]
             for pid in ext_ids:
-                self.unmount(pid, mark_disabled=False)
-                self._plugins.pop(pid, None)
-                self._plugin_register_fns.pop(pid, None)
+                self.unregister_plugin(pid)
 
     def toggle_plugin(self, plugin_id: str, enabled: bool) -> PluginMeta:
         with self._lock:
@@ -332,10 +353,19 @@ class HarnessKernel:
             items = sorted(self._plugins.values(), key=lambda m: (order.get(m.kind, 9), m.id))
             return [m.to_dict() for m in items]
 
-    def execute_tool(self, name: str, args: dict[str, Any], run_ctx: Any) -> dict[str, Any]:
+    def execute_tool(self, name: str, args: dict[str, Any], run_ctx: Any, *,
+                     expected: ToolDef | None = None, parallel: bool = False) -> dict[str, Any]:
         tdef = self.get_tool(name)
         if tdef is None:
             return {"ok": False, "error": f"未知或已禁用的工具: {name}"}
+
+        cancel = getattr(run_ctx, "cancel_event", None)
+        if cancel and cancel.is_set():
+            return {"ok": False, "error": "已取消"}
+        if expected is not None and tdef is not expected:
+            return {"ok": False, "error": "工具已变更，请重新调用"}
+        if getattr(run_ctx, "subagent_depth", 0) and name not in getattr(run_ctx, "allowed_tools", ()):
+            return {"ok": False, "error": "子任务无权调用此工具"}
 
         pre = self.emit(
             "before_tool_call",
@@ -345,6 +375,18 @@ class HarnessKernel:
             return {"ok": False, "error": pre.get("cancel_reason") or f"工具 {name} 被策略插件拦截"}
 
         eff_args = pre.get("args", args)
+        effective = tdef.for_args(eff_args)
+        if (parallel or getattr(run_ctx, "subagent_depth", 0)) and not effective.read_only:
+            return {"ok": False, "error": "此调用不允许写操作"}
+        # Mandatory final before_tool_call hook: inspect the actual post-plugin
+        # arguments; never swallow a gate failure in the optional hook bus.
+        blocked = self.approval_manager.before_tool_call(effective, eff_args, run_ctx)
+        if blocked:
+            return {"ok": False, "error": blocked, "denied": True}
+        if self.get_tool(name) is not tdef:
+            return {"ok": False, "error": "工具已变更，请重新调用"}
+        if cancel and cancel.is_set():
+            return {"ok": False, "error": "已取消"}
         t0 = time.perf_counter()
         try:
             res = tdef.handler(eff_args, run_ctx)

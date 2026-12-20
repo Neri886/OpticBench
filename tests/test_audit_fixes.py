@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -22,11 +24,17 @@ from fastapi.testclient import TestClient
 
 from opticbench.compiler import compile_bench_to_zmx
 from opticbench.credentials import AiCredentialStore
-from opticbench.models import BenchSpec, ElementSpec, FieldPoint, ImagePlaneSpec, SourceSpec, SurfaceSegment, ZemaxCoreRequest
+from opticbench.models import (
+    BenchSpec, ElementSpec, FieldPoint, ImagePlaneSpec, SourceSpec, SurfaceSegment,
+    ZemaxCoreRequest, ZemaxHuygensRequest, ZemaxPopRequest,
+)
 from opticbench.server import APP_INSTANCE_ID, SESSION_TOKEN, app, sim_service
 from opticbench.web_catalog import _read_zip_member_bounded, _safe_stream_get
 from opticbench.zemax_service import ZemaxService, _compute_spec_sha256
 from opticbench.zmf_parser import parse_zmx_as_system
+
+_SIGNING_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+_SIGNING_PUBLIC = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 
 
 def _sample_spec(title: str, r1: float, *, ap_type: str = "NA", ap_val: float = 0.3, afocal: bool = True) -> BenchSpec:
@@ -1068,11 +1076,12 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
             assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v3\n"
             assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
 
-        # 3b. Built-in GitHub Releases + China mirror auto-fallback (direct timeout -> ghfast.top -> SHA-256 verified)
-        (app_root / "opticbench" / "version.json").write_text(
-            json.dumps({"version": "0.3.2", "release_repo": "example/OpticBench"}),
-            encoding="utf-8",
-        )
+        # 3b. Mirrors can serve ZIPs protected by a trusted direct or signed manifest.
+        from scripts.build_release import _sign_manifest
+
+        version_file = app_root / "opticbench" / "version.json"
+        release_metadata = {"version": "0.3.2", "release_repo": "example/OpticBench"}
+        version_file.write_text(json.dumps(release_metadata), encoding="utf-8")
         v33_zip = _make_zip(
             {
                 "opticbench/server.py": b"# v4-mirror\n",
@@ -1081,25 +1090,22 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
             }
         )
         v33_sha = hashlib.sha256(v33_zip).hexdigest()
-        v33_manifest = json.dumps(
-            {
-                "version": "0.3.3",
-                "released_at": "2026-12-11",
-                "notes": "Mirror fallback release",
-                "package_url": "OpticBench-update-v0.3.3.zip",
-                "sha256": v33_sha,
-            }
-        ).encode("utf-8")
+        v33_manifest = {
+            "version": "0.3.3", "tag": "v0.3.3", "release_date": "2026-12-11",
+            "package_name": "OpticBench-update-v0.3.3.zip", "download_url": "OpticBench-update-v0.3.3.zip",
+            "sha256": v33_sha, "size_bytes": len(v33_zip),
+        }
         tried_urls: list[str] = []
+        direct_manifest = False
 
-        def _fake_mirror_get(url: str, *, max_bytes: int, timeout_s: float = 25.0) -> bytes:
+        def _fake_mirror_get(url: str, *, max_bytes: int, timeout_s: float = 25.0, github_repo: str = "") -> bytes:
             tried_urls.append(url)
-            # Simulate direct github.com timeout/blocked
-            if url.startswith("https://github.com/"):
-                raise RuntimeError("timed out")
-            # First mirror serves manifest fine; for ZIP, simulate ghfast.top serving corrupted bytes -> fallback to gh-proxy.com!
             if url.endswith("latest.json"):
-                return v33_manifest
+                if url.startswith("https://github.com/"):
+                    assert github_repo == "example/OpticBench"
+                    if not direct_manifest:
+                        raise RuntimeError("timed out")
+                return json.dumps(v33_manifest).encode("utf-8")
             if "ghfast.top" in url:
                 return b"CORRUPTED_PROXY_HTML"
             if "gh-proxy.com" in url:
@@ -1108,17 +1114,29 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
 
         mgr_rel = UpdateManager(app_root)
         assert mgr_rel.get_local_info()["mode"] == "release"
-        with patch("opticbench.updater._http_get_bounded", side_effect=_fake_mirror_get):
+        with patch.dict(os.environ, {"OPTICBENCH_GH_MIRRORS": ""}), \
+             patch("opticbench.updater._http_get_bounded", side_effect=_fake_mirror_get):
+            refused = mgr_rel.apply_update(install_deps=False)
+            assert not refused["ok"] and "拒绝第三方镜像" in refused["error"] and "离线上传 ZIP" in refused["error"]
+            assert all(u.endswith("latest.json") for u in tried_urls)
+            version_file.write_text(json.dumps({**release_metadata, "release_public_key": _SIGNING_PUBLIC}), encoding="utf-8")
+            assert not mgr_rel.check_for_updates()["ok"]  # Pinning alone does not authenticate an unsigned response.
+            v33_manifest["signature_ed25519"] = _sign_manifest(v33_manifest, _SIGNING_SEED, _SIGNING_PUBLIC)
             chk_m = mgr_rel.check_for_updates()
             assert chk_m["ok"] is True and chk_m["mode"] == "release" and chk_m["has_update"] is True
             assert "ghfast.top" in chk_m["channel_label"]
+
+            # Unpinned trusted direct manifest: only the ZIP is downloaded via mirrors.
+            version_file.write_text(json.dumps(release_metadata), encoding="utf-8")
+            del v33_manifest["signature_ed25519"]
+            direct_manifest = True
+            tried_urls.clear()
             app_m = mgr_rel.apply_update(install_deps=False)
             assert app_m["ok"] is True and app_m["updated"] is True and app_m["new_version"] == "0.3.3"
             assert "gh-proxy.com" in app_m["source"]
             assert (app_root / "opticbench" / "server.py").read_text(encoding="utf-8") == "# v4-mirror\n"
             assert (app_root / "data" / "catalog.sqlite").read_text(encoding="utf-8") == "USER_CATALOG_KEEP"
-        assert any(u.startswith("https://github.com/") for u in tried_urls)
-        assert any("ghfast.top" in u for u in tried_urls) and any("gh-proxy.com" in u for u in tried_urls)
+        assert [httpx.URL(u).host for u in tried_urls] == ["github.com", "github.com", "ghfast.top", "gh-proxy.com"]
 
         # 3c. Current real repo (.git + version.json with release_repo) must auto-select 'git' mode for team/private collaboration
         assert srv.update_manager.get_local_info()["mode"] == "git"
@@ -1134,6 +1152,273 @@ def test_12_lensbench_discovery_and_universal_updater() -> None:
     print("[PASS] Feature: LensBench whole-disk discovery, static feed SHA-256 check & offline ZIP upgrade verified.")
 
 
+def test_13_atomic_credential_snapshot() -> None:
+    from opticbench.credentials import _normalize_api_base
+
+    reached = threading.Event()
+    switched = threading.Event()
+    provider_a, provider_b = "https://a.example/v1", "https://b.example/v1"
+
+    def _normalize(url):
+        # Pause the resolver after the read and allow a real save_config to replace it.
+        reached.set()
+        if not switched.wait(3):
+            raise TimeoutError("test did not complete provider switch")
+        return _normalize_api_base(url)
+
+    with tempfile.TemporaryDirectory() as td, \
+         patch("opticbench.credentials._dpapi_protect", side_effect=lambda b: b), \
+         patch("opticbench.credentials._dpapi_unprotect", side_effect=lambda b: b), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        store = AiCredentialStore(Path(td) / "creds.json")
+        store.save_config(api_base=provider_a, model="model-a", api_key="key-a")
+        with patch("opticbench.credentials._normalize_api_base", side_effect=_normalize), \
+             patch.object(store, "_read_raw", wraps=store._read_raw) as reads:
+            resolve = pool.submit(store.resolve_runtime_credentials, provider_a, None, None)
+            try:
+                assert reached.wait(3)
+                store.save_config(api_base=provider_b, model="model-b", api_key="key-b")
+                reads_after_save = reads.call_count
+            finally:
+                switched.set()
+            assert resolve.result(timeout=3) == (provider_a, "key-a", "model-a")
+            assert reads.call_count == reads_after_save == 3  # One resolver read, two save/public reads.
+        assert store.resolve_runtime_credentials(None, None, None) == (provider_b, "key-b", "model-b")
+        assert store.resolve_runtime_credentials(provider_a, None, None)[1] == ""
+
+
+def test_14_manifest_signature_build_and_trusted_redirect() -> None:
+    from opticbench import updater
+    from scripts import build_release
+
+    # Signature generated independently with OpenSSL Ed25519 for these canonical bytes.
+    manifest = {
+        "version": "1.2.3", "tag": "v1.2.3", "release_date": "2026-12-10", "package_name": "OpticBench.zip",
+        "sha256": "a" * 64, "size_bytes": 123, "download_url": "https://example.org/发布/OpticBench.zip",
+        "signature_ed25519": "9d067b6791480be44c4af76693fa87daf5adf60fdc98ffe73eede3dfb1db30e0f6"
+        "91bca9036eef1f1a13f724445d425c9a039c3cbe847ff0a2d32f761024ca0b",
+    }
+    verify = updater.verify_manifest_signature
+    assert verify(manifest, _SIGNING_PUBLIC)
+    assert build_release._sign_manifest(manifest, _SIGNING_SEED, _SIGNING_PUBLIC) == manifest["signature_ed25519"]
+    for field in ("version", "tag", "release_date", "package_name", "sha256", "size_bytes", "download_url"):
+        assert not verify({**manifest, field: 124 if field == "size_bytes" else "changed"}, _SIGNING_PUBLIC)
+    assert not verify({**manifest, "signature_ed25519": "bad-hex"}, _SIGNING_PUBLIC)
+    assert not verify({**manifest, "signature_ed25519": manifest["signature_ed25519"][:64] + "ff" * 32}, _SIGNING_PUBLIC)
+    assert not verify(manifest, "01" + "00" * 31)  # Identity is not an acceptable release key.
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "opticbench").mkdir()
+        (root / "opticbench" / "version.json").write_text(
+            json.dumps({"version": "0.3.0", "release_repo": "example/OpticBench", "release_public_key": _SIGNING_PUBLIC}),
+            encoding="utf-8",
+        )
+        out = root / "release-out"
+        with patch.object(build_release, "ROOT", root), patch.object(build_release, "DIST_DIR", out), \
+             patch.object(build_release, "_git_tracked_files", return_value=["opticbench/version.json"]), \
+             patch.object(build_release, "_recent_changelog", return_value=[]):
+            for env_key, cli in (("", ["--sign-key-hex", _SIGNING_SEED.hex()]), (_SIGNING_SEED.hex(), [])):
+                with patch.dict(os.environ, {"OPTICBENCH_RELEASE_SIGNING_KEY": env_key}), \
+                     patch.object(sys, "argv", ["build_release.py", "--no-catalog", *cli]):
+                    build_release.main()
+                built = json.loads((out / "latest.json").read_text(encoding="utf-8"))
+                assert verify(built, _SIGNING_PUBLIC)
+        repo = updater.UpdateManager(root, feed_url_getter=lambda: "")
+        feed = updater.UpdateManager(root, feed_url_getter=lambda: "https://example.org/latest.json")
+        with patch.dict(os.environ, {"OPTICBENCH_GH_MIRRORS": ""}), \
+             patch.object(updater, "_http_get_bounded", return_value=json.dumps(
+                 {**manifest, "package_url": "https://unexpected.example/archive.zip"},
+             ).encode("utf-8")):
+            assert repo.check_for_updates()["ok"]
+            checked = feed.check_for_updates()
+            assert checked["ok"] and checked["package_url"] == manifest["download_url"]
+        with patch.object(updater, "_http_get_bounded", return_value=json.dumps(
+            {**manifest, "signature_ed25519": ""},
+        ).encode("utf-8")):
+            assert not repo.check_for_updates()["ok"]
+            assert not feed.check_for_updates()["ok"]
+
+    url = "https://github.com/example/OpticBench/releases/latest/download/latest.json"
+    hops = []
+    target = "https://ghfast.top/untrusted/latest.json"
+
+    def handle(req):
+        hops.append(req.url.host)
+        return httpx.Response(302, headers={"Location": target}) if req.url.host == "github.com" else httpx.Response(200, content=b"ok")
+
+    client_type = httpx.Client
+    with patch.object(updater.httpx, "Client", side_effect=lambda **kw: client_type(transport=httpx.MockTransport(handle), **kw)):
+        try:
+            updater._http_get_bounded(url, max_bytes=16, github_repo="example/OpticBench")
+        except ValueError as exc:
+            assert "重定向" in str(exc)
+        else:
+            raise AssertionError("Unsigned direct manifest cannot be redirected to a third-party mirror")
+        assert hops == ["github.com"]
+        target = "https://release-assets.githubusercontent.com/signed-asset"
+        assert updater._http_get_bounded(url, max_bytes=16, github_repo="example/OpticBench") == b"ok"
+        assert hops[-2:] == ["github.com", "release-assets.githubusercontent.com"]
+
+
+def _wait_scan(getter, job_id: str) -> dict:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        job = getter(job_id)
+        if job["status"] in ("done", "cancelled", "error"):
+            return job
+        time.sleep(.01)
+    raise AssertionError(f"scan {job_id} never reached a terminal status")
+
+
+def test_15_scan_admission_and_retention() -> None:
+    from opticbench import server as srv
+    from opticbench.zemax_service import MAX_TERMINAL_SCAN_JOBS
+
+    with tempfile.TemporaryDirectory() as td:
+        svc = ZemaxService(sim_service, Path(td))
+        svc._connected = True
+        with patch.object(svc, "_rpc_locked", return_value={"planes": []}) as rpc, \
+             patch.object(srv, "zemax_service", svc), ThreadPoolExecutor(max_workers=2) as pool:
+            client = TestClient(app)
+            headers = {"X-OpticBench-Token": SESSION_TOKEN}
+            with svc._lock:
+                futures = (
+                    pool.submit(svc.start_pop_job, ZemaxPopRequest()),
+                    pool.submit(svc.start_huygens_job, ZemaxHuygensRequest()),
+                )
+                pop, huygens = [f.result(timeout=2)["job_id"] for f in futures]
+                for endpoint in ("pop", "huygens-psf"):
+                    refused = client.post(f"/api/zemax/{endpoint}", json={}, headers=headers)
+                    assert refused.status_code == 429 and "OB-ZMX-429" in refused.json()["detail"]
+                svc.cancel_huygens_job(huygens)
+                rpc.assert_not_called()
+            assert _wait_scan(svc.get_pop_job, pop)["status"] == "done"
+            assert _wait_scan(svc.get_huygens_job, huygens)["status"] == "cancelled"
+            assert [call.args[0] for call in rpc.call_args_list] == ["run_pop"]
+            for start, get, req, jobs, original in (
+                (svc.start_pop_job, svc.get_pop_job, ZemaxPopRequest(), svc._pop_jobs, pop),
+                (svc.start_huygens_job, svc.get_huygens_job, ZemaxHuygensRequest(), svc._huygens_jobs, huygens),
+            ):
+                recent = []
+                for _ in range(MAX_TERMINAL_SCAN_JOBS + 1):
+                    jid = start(req)["job_id"]
+                    assert _wait_scan(get, jid)["status"] == "done"
+                    recent.append(jid)
+                assert list(jobs) == recent[-MAX_TERMINAL_SCAN_JOBS:] and original not in jobs
+            assert not list(svc.jobs_root.glob("*.cancel"))
+
+
+def test_16_scan_model_identity_and_diagnostic_sanitization() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        svc = ZemaxService(sim_service, Path(td))
+        svc._connected = True
+        a, b = _sample_spec("Model A", 50), _sample_spec("Model B", 80)
+        with patch.object(svc, "_rpc_locked") as rpc, \
+             patch("opticbench.zemax_service.record_error", return_value={"trace_id": "TESTID"}) as record:
+            rpc.side_effect = lambda cmd, *args, **kwargs: (
+                {"connected": True} if cmd == "load_zmx" else {
+                    "axial_summary": {"best_plane_index": 0}, "planes": [{"box_um": 32}],
+                }
+            )
+            identity_a = svc.sync_bench(a)
+            sha_a, sha_b = _compute_spec_sha256(a), _compute_spec_sha256(b)
+            assert identity_a["spec_sha256"] == sha_a
+            with svc._lock:
+                stale_pop = svc.start_pop_job(ZemaxPopRequest(expected_spec_sha256=sha_a))["job_id"]
+                stale_huygens = svc.start_huygens_job(ZemaxHuygensRequest(expected_spec_sha256=sha_a))["job_id"]
+                svc._sync_bench_locked(b)
+            for get, jid in ((svc.get_pop_job, stale_pop), (svc.get_huygens_job, stale_huygens)):
+                job = _wait_scan(get, jid)
+                assert job["status"] == "error" and "OB-ZMX-409" in job["error"]
+            assert [call.args[0] for call in rpc.call_args_list] == ["load_zmx", "load_zmx"]
+            for start, get, req in (
+                (svc.start_pop_job, svc.get_pop_job, ZemaxPopRequest(expected_spec_sha256=sha_b)),
+                (svc.start_huygens_job, svc.get_huygens_job, ZemaxHuygensRequest(expected_spec_sha256=sha_b)),
+            ):
+                good = _wait_scan(get, start(req)["job_id"])["result"]
+                assert good["spec_sha256"] == sha_b and good["model_revision"] == svc._model_revision
+                assert good["model_revision"] != identity_a["model_revision"]
+                assert good["config"]["window_um"] == 32
+                assert "expected_spec_sha256" not in rpc.call_args.args[1]
+
+            uploaded = svc.load_uploaded_file("file.zmx", b"NAME Uploaded")
+            assert uploaded["spec_sha256"] is None and uploaded["model_revision"] != good["model_revision"]
+            unsynced = _wait_scan(svc.get_pop_job, svc.start_pop_job(ZemaxPopRequest())["job_id"])["result"]
+            assert unsynced["spec_sha256"] is None and unsynced["model_revision"] == uploaded["model_revision"]
+            svc.disconnect()
+            assert svc._loaded_spec_sha256 is None and svc._model_revision != uploaded["model_revision"]
+
+            svc._connected = True
+            internal = RuntimeError(r"Traceback: C:\internal\zemax\secret.zmx")
+            rpc.side_effect = internal
+            failure = _wait_scan(svc.get_huygens_job, svc.start_huygens_job(ZemaxHuygensRequest())["job_id"])
+            record.assert_called_with("OB-ZMX-500", str(internal), exc=internal, context={"job_id": failure["job_id"]})
+            assert failure["status"] == "error" and failure["error_id"] == "TESTID"
+            assert "TESTID" in failure["error"] and "secret.zmx" not in json.dumps(failure)
+
+
+def test_17_snapshot_limits_provenance_tokens_and_fast_rail_field() -> None:
+    from opticbench import server as srv
+    from opticbench.compare import SchemeCompareStore
+
+    store = SchemeCompareStore()
+    client = TestClient(app)
+    base = "/api/compare/snapshots"
+    headers = {"X-OpticBench-Token": SESSION_TOKEN}
+    spec = _sample_spec("Snapshot", 50)
+    sha = _compute_spec_sha256(spec)
+    request = {"name": "test", "spec": spec.model_dump(mode="json")}
+    for endpoint in (base, "/api/zemax/huygens-psf/h1", "/api/zemax/pop/p1"):
+        assert client.get(endpoint).status_code == 403
+    rail = {"spec_sha256": sha, "diagnostics": {"server": True}}
+    with patch.object(srv, "compare_store", store), patch.object(srv, "fast_trace_bench", return_value=rail) as trace, \
+         patch.object(srv.zemax_service, "get_huygens_job", return_value={"job_id": "h1"}) as get_huygens, \
+         patch.object(srv.zemax_service, "get_pop_job", return_value={"job_id": "p1"}) as get_pop:
+        assert client.get(base, headers=headers).status_code == 200
+        assert client.get("/api/zemax/huygens-psf/h1", headers=headers).json()["job_id"] == "h1"
+        assert client.get("/api/zemax/pop/p1", headers=headers).json()["job_id"] == "p1"
+        get_huygens.assert_called_once_with("h1")
+        get_pop.assert_called_once_with("p1")
+        assert client.post("/api/fast-rail/trace", json={"spec": request["spec"], "field_index": 1}, headers=headers).status_code == 200
+        assert trace.call_args.kwargs["field_index"] == 1
+        trace.reset_mock()
+
+        for extra in ({"name": "x" * 121}, {"notes": "x" * 2001}):
+            assert client.post(base, json={**request, **extra}, headers=headers).status_code == 422
+        oversized = iter([b'{"notes":"', b"x" * (1024 * 1024), b"x" * (1024 * 1024), b'"}'])
+        assert client.post(base, content=oversized, headers=headers).status_code == 413
+        trace.assert_not_called()
+        assert store.list_snapshots() == []
+
+        for wrong_hash in ({}, {"spec_sha256": ""}, {"spec_sha256": "wrong"}):
+            snapshot = client.post(base, json={**request,
+                "huygens": {**wrong_hash, "config": {"wave_index": 1}},
+                "pop": {**wrong_hash, "config": {"wave_index": 1}},
+                "fast_rail": {**wrong_hash, "diagnostics": {"server": False}},
+            }, headers=headers).json()["snapshot"]
+            assert snapshot["summary"]["wave_source"] is None
+            assert snapshot["summary"]["fast_rail"]["diagnostics"] == {"server": True}
+        assert trace.call_count == 3
+        assert trace.call_args.args[0] == spec
+        trace.reset_mock()
+        curve = list(range(1300))
+        for source in ("huygens", "pop"):
+            checked = client.post(base, json={**request, "fast_rail": rail, source: {
+                "spec_sha256": sha, "axial_summary": {"best_plane_index": 0, "axial_dz_mm": curve},
+                "planes": [{"profile": {"radial_r_um": curve, "radial_profile_norm": curve}}],
+            }}, headers=headers)
+            assert checked.status_code == 200, checked.text
+            snapshot = checked.json()["snapshot"]
+            assert snapshot["summary"]["wave_source"] == source
+            for key in ("axial_dz_mm", "radial_r_um", "radial_profile_norm"):
+                retained = snapshot["wave"][key]
+                assert len(retained) == 1024 and retained[0] == 0 and retained[-1] == curve[-1]
+        trace.assert_not_called()
+        assert client.post(base, json=request, headers=headers).status_code == 200
+        trace.assert_called_once_with(spec)
+
+
 def main() -> None:
     test_1_zmx_roundtrip_fidelity()
     test_2_and_6_zemax_concurrency_and_timeout()
@@ -1146,6 +1431,11 @@ def main() -> None:
     test_10_web_catalog_plan_a_extraction()
     test_11_self_updater_and_security()
     test_12_lensbench_discovery_and_universal_updater()
+    test_13_atomic_credential_snapshot()
+    test_14_manifest_signature_build_and_trusted_redirect()
+    test_15_scan_admission_and_retention()
+    test_16_scan_model_identity_and_diagnostic_sanitization()
+    test_17_snapshot_limits_provenance_tokens_and_fast_rail_field()
     print("\nALL REGRESSION CHECKS PASSED!")
 
 

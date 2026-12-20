@@ -11,11 +11,14 @@ import json
 import os
 import re
 import socket
+import threading
+import time
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urljoin, urlparse
 
 import httpx
 
@@ -36,7 +39,7 @@ _THORLABS_PART_RE = re.compile(
     r"\b((?:LA|LB|LC|LD|LE|LF|AC|ACA|AL|ALN|ACL|AX|AXN|LJ|LK|LBF|LAF|N-BK7)[A-Z0-9-]{2,14})\b",
     re.IGNORECASE,
 )
-_EDMUND_PART_RE = re.compile(r"#?(\d{2}-\d{3})\b")
+_EDMUND_PART_RE = re.compile(r"(?<![A-Za-z0-9-])#?(\d{2}-\d{3})(?![A-Za-z0-9-])")
 _MODEL_LINK_RE = re.compile(
     r'(?:href|data-href|data-url|url)\s*[:=]\s*["\']([^"\']+(?:\.zmx|\.zmf|zemax[^"\']*\.zip|optical[^"\']*\.zip)[^"\']*)["\']',
     re.IGNORECASE,
@@ -61,12 +64,21 @@ _GLASS_HINT_RE = re.compile(
 )
 
 
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        if _is_forbidden_ip(ip_obj.ipv4_mapped):
-            return True
+_FAKE_IP_V4_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _is_fake_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (getattr(ip_obj, "ipv4_mapped", None) or ip_obj) in _FAKE_IP_V4_NET
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_fake_ip: bool = False) -> bool:
+    ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    if _is_fake_ip(ip_obj):
+        return not allow_fake_ip
     return bool(
-        ip_obj.is_private
+        ip_obj in _CGNAT
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_reserved
@@ -81,7 +93,9 @@ def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"仅允许公开的 http/https 链接，收到: {url}")
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
+    if parsed.username is not None or "\\" in parsed.netloc:
+        raise ValueError("不允许带凭据或歧义的 URL。")
     if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError("出于安全策略，禁止抓取本机或内网地址。")
     default_port = 443 if parsed.scheme == "https" else 80
@@ -89,12 +103,13 @@ def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
 
     try:
         ip = ipaddress.ip_address(host)
-        if _is_forbidden_ip(ip):
+    except ValueError:
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) or re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*", host):
+            raise ValueError("仅允许公开域名。")
+    else:
+        if _is_forbidden_ip(ip, allow_fake_ip=False):
             raise ValueError("出于安全策略，禁止抓取私网或保留 IP 地址。")
         return u, host, port, str(ip)
-    except ValueError as exc:
-        if "禁止抓取" in str(exc):
-            raise
 
     # Domain name — resolve once, validate EVERY returned IP, and pin the verified address
     try:
@@ -103,15 +118,15 @@ def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
         raise ValueError(f"无法解析目标域名 {host}，已拦截外联请求。") from exc
     if not infos:
         raise ValueError(f"域名 {host} 未返回任何可用地址，已拦截。")
-    pinned_ip: str | None = None
+    pinned_ip = None
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if _is_forbidden_ip(ip):
+        if _is_forbidden_ip(ip, allow_fake_ip=True):
             raise ValueError("出于安全策略，域名解析到内网/保留地址，已拦截。")
-        if pinned_ip is None:
-            pinned_ip = str(ip)
+        if pinned_ip is None or _is_fake_ip(pinned_ip):
+            pinned_ip = ip
     assert pinned_ip is not None
-    return u, host, port, pinned_ip
+    return u, host, port, str(pinned_ip)
 
 
 def _validate_public_url(url: str) -> str:
@@ -153,8 +168,12 @@ def _safe_stream_get(
     try:
         for _ in range(max_redirects + 1):
             current, host, port, pinned_ip = _resolve_and_validate_public_url(current)
-            pinned_url, req_headers, extensions = _build_pinned_request(current, host, port, pinned_ip)
-            req = cli.build_request("GET", pinned_url, headers=req_headers, extensions=extensions)
+            if _is_fake_ip(ipaddress.ip_address(pinned_ip)):
+                # A TUN synthetic address is a routing token, not the TLS endpoint.
+                req = cli.build_request("GET", current, headers=_DEFAULT_HEADERS)
+            else:
+                pinned_url, req_headers, extensions = _build_pinned_request(current, host, port, pinned_ip)
+                req = cli.build_request("GET", pinned_url, headers=req_headers, extensions=extensions)
             r = cli.send(req, stream=True, follow_redirects=False)
             try:
                 if r.status_code in (301, 302, 303, 307, 308):
@@ -446,7 +465,7 @@ def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000) -> str:
             continue
         decoded = body
         try:
-            decoded = zlib.decompress(body)
+            decoded = zlib.decompressobj().decompress(body, 4 * 1024 * 1024)
         except Exception:
             pass
         if b"Tj" in decoded or b"TJ" in decoded:
@@ -625,18 +644,67 @@ def _search_via_brave(query: str, max_results: int) -> list[dict[str, Any]]:
     return out
 
 
+_GITHUB_REPOS = (("mjhoptics", "ray-optics", "master"), ("HarrisonKramer", "optiland", "master"))
+_TREE_CACHE: dict[str, tuple[float, list[str]]] = {}
+_TREE_LOCK = threading.Lock()
+
+
 def _search_via_github(query: str, max_results: int) -> list[dict[str, Any]]:
-    with httpx.Client(
-        timeout=12.0,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "OpticBench-Harness/1.0"},
-    ) as client:
-        r = client.get(
-            "https://api.github.com/search/repositories",
-            params={"q": query, "per_page": min(max_results, 6)},
-        )
-        if r.status_code != 200:
-            return []
-        data = r.json()
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "OpticBench-Harness/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    direct: dict[str, dict[str, Any]] = {}
+
+    def add(path: str) -> None:
+        if path.lower().endswith((".zmx", ".zmf")):
+            url = "https://raw.githubusercontent.com/" + quote(path)
+            direct[url] = {"title": path.rsplit("/", 1)[-1], "url": url, "source": "github_zmx",
+                           "snippet": path, "is_direct_model": True}
+
+    with httpx.Client(timeout=5.0, headers=headers) as client:
+        def api(path: str, **params: Any) -> dict[str, Any]:
+            try:
+                resp = client.get("https://api.github.com/" + path, params=params)
+                if resp.status_code == 200:
+                    return resp.json()
+            except (httpx.HTTPError, ValueError):
+                pass
+            return {}
+
+        def tree(repo: tuple[str, str, str]) -> list[str]:
+            owner, name, branch = repo
+            key = f"{owner}/{name}/{branch}"
+            with _TREE_LOCK:
+                expires, paths = _TREE_CACHE.get(key, (0, []))
+                if time.monotonic() < expires:
+                    return paths
+            data = api(f"repos/{owner}/{name}/git/trees/{branch}", recursive=1)
+            paths = [key + "/" + item["path"] for item in data.get("tree", [])
+                     if item.get("type", "blob") == "blob" and item.get("path", "").lower().endswith((".zmx", ".zmf"))]
+            with _TREE_LOCK:
+                _TREE_CACHE[key] = (time.monotonic() + (3600 if data else 60), paths)
+            return paths
+
+        terms = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", query.lower())
+        terms = [s for s in terms if s not in {"zmx", "zmf", "zemax", "optical"}]
+        parts = [s for s in terms if any(c.isdigit() for c in s)]
+        if token:
+            code_q = " ".join(parts or terms) + " extension:zmx"
+            for item in api("search/code", q=code_q, per_page=max_results).get("items", []):
+                match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/blob/(.+)", item.get("html_url", ""))
+                if match:
+                    add(unquote(match[1] + "/" + match[2]))
+        if not direct and terms:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for paths in pool.map(tree, _GITHUB_REPOS):
+                    for path in paths:
+                        relative = path.split("/", 3)[-1].lower()
+                        if any(term in relative for term in (parts or terms)):
+                            add(path)
+        if direct:
+            return list(direct.values())[:max_results]
+        data = api("search/repositories", q=query, per_page=min(max_results, 6))
     out: list[dict[str, Any]] = []
     for repo in (data.get("items") or [])[:max_results]:
         url = str(repo.get("html_url") or "")
@@ -681,10 +749,13 @@ def _search_via_searxng(query: str, max_results: int) -> list[dict[str, Any]]:
 
 def _search_via_bing(query: str, max_results: int) -> list[dict[str, Any]]:
     url = f"https://cn.bing.com/search?q={quote_plus(query)}&count={max(10, max_results + 4)}"
-    with httpx.Client(timeout=18.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
+    with httpx.Client(timeout=5.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
         r = client.get(url)
-        r.raise_for_status()
+        if r.status_code != 200:
+            return []
         page = r.text
+        if 'id="b_captcha"' in page or 'id="challenge-form"' in page:
+            return []
 
     results: list[dict[str, Any]] = []
     blocks = re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', page, flags=re.IGNORECASE | re.DOTALL)
@@ -714,11 +785,13 @@ def _search_via_bing(query: str, max_results: int) -> list[dict[str, Any]]:
 
 def _search_via_ddg(query: str, max_results: int) -> list[dict[str, Any]]:
     url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-    with httpx.Client(timeout=15.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
+    with httpx.Client(timeout=5.0, headers=_DEFAULT_HEADERS, follow_redirects=True) as client:
         r = client.get(url)
         if r.status_code != 200:
             return []
         page = r.text
+        if 'id="b_captcha"' in page or 'id="challenge-form"' in page:
+            return []
 
     results: list[dict[str, Any]] = []
     for m in re.finditer(
@@ -789,6 +862,15 @@ def _vendor_candidate_hints(query: str) -> list[dict[str, Any]]:
     return hints
 
 
+_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+_COOLDOWN_LOCK = threading.Lock()
+
+
+def _clear_search_cooldowns() -> None:
+    with _COOLDOWN_LOCK:
+        _PROVIDER_COOLDOWN_UNTIL.clear()
+
+
 def web_search_optics(
     query: str,
     *,
@@ -819,14 +901,22 @@ def web_search_optics(
         ("github", _search_via_github),
     ]
     for pname, fn in providers:
+        free_search = pname in ("bing", "duckduckgo")
+        if free_search:
+            with _COOLDOWN_LOCK:
+                if _PROVIDER_COOLDOWN_UNTIL.get(pname, 0) > time.monotonic():
+                    continue
         try:
-            hits = fn(search_q, max_n)
+            hits = fn(q if pname == "github" else search_q, max_n)
             if hits:
                 results = hits
                 provider_used = pname
                 break
         except Exception as exc:
             errors.append(f"{pname}: {exc}")
+        if free_search:
+            with _COOLDOWN_LOCK:
+                _PROVIDER_COOLDOWN_UNTIL[pname] = time.monotonic() + 120.0
 
     hints = _vendor_candidate_hints(q)
     seen_urls = {r["url"] for r in results}
@@ -837,8 +927,8 @@ def web_search_optics(
         r.get("is_direct_model") or str(r.get("url") or "").lower().endswith(".pdf")
         for r in results
     )
-    if not has_direct_doc and provider_used != "github":
-        part_m = _THORLABS_PART_RE.search(q) or _EDMUND_PART_RE.search(q)
+    if results and not has_direct_doc and provider_used != "github":
+        part_m = _THORLABS_PART_RE.search(q) or _EDMUND_PART_RE.search(q) or re.search(r"\b(\d{5,}-[A-Za-z]+)\b", q)
         if part_m:
             part_tok = part_m.group(1).upper()
             if part_tok != "N-BK7":
@@ -860,11 +950,59 @@ def web_search_optics(
         "ok": bool(results),
         "query": q,
         "effective_query": search_q,
+        "search_note": "实时检索无结果，可能受限流或未配置搜索 API 密钥；以下仅为厂商链接提示，未验证型号。"
+        if hints and not provider_used else "",
         "provider": provider_used or ("vendor_hint" if results else "none"),
         "count": len(results),
         "results": results[: max_n + 4],
         "errors": errors if not results else [],
     }
+
+
+def _build_manual_assist(url: str, *, reason: str, part_no: str | None = None,
+                         vendor: str | None = None) -> dict[str, Any] | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme not in ("http", "https") or not host or parsed.username is not None:
+        return None
+    brands = {
+        "Thorlabs": ("thorlabs.com", "thorlabschina.cn", "thorlabs.co.jp"),
+        "Edmund Optics": ("edmundoptics.com", "edmundoptics.cn"),
+        "Newport": ("newport.com",), "Asphericon": ("asphericon.com",), "OptoSigma": ("optosigma.com",),
+    }
+    brand = next((name for name, domains in brands.items()
+                  if any(host == d or host.endswith("." + d) for d in domains)), None)
+    catalog_url = label = None
+    if brand == "Thorlabs":
+        catalog_url = "https://www.thorlabs.com/software_pages/ViewSoftwarePage.cfm?Code=Zemax"
+        label = "Thorlabs 官方完整 Zemax 镜头库下载页"
+    elif brand == "Edmund Optics":
+        catalog_url = "https://www.edmundoptics.com/knowledge-center/technical-documentation/zemax-lens-catalog/"
+        label = "Edmund Optics 官网"
+    path = unquote(parsed.path + "?" + parsed.query)
+    match = _EDMUND_PART_RE.search(path) or _THORLABS_PART_RE.search(path)
+    return {
+        "vendor": brand or vendor or host, "part_no": part_no or (match.group(1) if match else None),
+        "product_url": url, "catalog_url": catalog_url, "catalog_label": label, "reason": reason,
+        "instructions": "请在浏览器中核对官网和型号，下载 .zmx / .zmf / .zip 后点击导入。",
+    }
+
+
+def _web_error(url: str, exc: httpx.HTTPError, *, fetch: bool = False,
+               vendor: str | None = None, part_no: str | None = None) -> dict[str, Any]:
+    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    blocked = status in (403, 429, 503)
+    reason = f"HTTP {status}" if status else f"网络请求失败（{type(exc).__name__}）"
+    result: dict[str, Any] = {"ok": False, "url": url, "status_code": status, "error": reason}
+    if blocked:
+        result["is_bot_blocked"] = True
+        result["hint"] = f"{reason}：站点限制访问或暂不可用，请用浏览器手动下载，不要绕过验证。"
+        if fetch:
+            result.update(ok=True, model_links=[], pdf_links=[], is_binary_model=False, is_js_shell=False)
+            del result["error"]
+    if blocked or not fetch:
+        result["manual_assist"] = _build_manual_assist(url, reason=reason, vendor=vendor, part_no=part_no)
+    return result
 
 
 def web_fetch_page(
@@ -874,12 +1012,19 @@ def web_fetch_page(
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Fetch a public webpage or static PDF datasheet with DNS-pinned SSRF guard and structured extraction."""
-    is_likely_pdf = urlparse((url or "").strip()).path.lower().endswith(".pdf")
-    cap_bytes = 10 * 1024 * 1024 if is_likely_pdf else 3 * 1024 * 1024
-    final_url, ct, enc, raw_bytes = _safe_stream_get(url, max_bytes=cap_bytes, timeout_s=22.0, client=client)
+    try:
+        is_likely_pdf = urlparse((url or "").strip()).path.lower().endswith(".pdf")
+        cap_bytes = 10 * 1024 * 1024 if is_likely_pdf else 3 * 1024 * 1024
+        final_url, ct, enc, raw_bytes = _safe_stream_get(url, max_bytes=cap_bytes, timeout_s=22.0, client=client)
+    except httpx.HTTPError as exc:
+        return _web_error(url, exc, fetch=True)
+    except ValueError as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
 
     # Case A: Binary optical model (.zmx/.zmf/.zip)
-    if final_url.lower().endswith((".zmx", ".zmf", ".zip")) or "application/zip" in ct or _looks_like_zmx_bytes(raw_bytes):
+    is_html = "html" in ct or b"<html" in raw_bytes[:1024].lower()
+    if not is_html and (final_url.lower().endswith((".zmx", ".zmf", ".zip"))
+                        or "application/zip" in ct or _looks_like_zmx_bytes(raw_bytes)):
         return {
             "ok": True,
             "url": final_url,
@@ -892,7 +1037,7 @@ def web_fetch_page(
         }
 
     # Case B: Static PDF datasheet / engineering drawing
-    if final_url.lower().endswith(".pdf") or "application/pdf" in ct or raw_bytes[:5] == b"%PDF-":
+    if not is_html and (final_url.lower().endswith(".pdf") or "application/pdf" in ct or raw_bytes[:5] == b"%PDF-"):
         lim = max(500, min(int(max_chars), 12000))
         pdf_text, extractor = _extract_pdf_text(raw_bytes, max_chars=lim)
         opt_hints = _extract_optical_hints(pdf_text)
@@ -950,6 +1095,8 @@ def web_fetch_page(
         "embedded_specs": embedded_specs[:20],
         "optical_hints": opt_hints,
         "hint": hint,
+        "manual_assist": _build_manual_assist(final_url, reason=hint)
+        if (is_js_shell or is_bot_blocked) and not model_links else None,
         "text_preview": combined_preview[:lim],
     }
 
@@ -982,6 +1129,8 @@ def download_and_import_lens(
 
     try:
         final_url, ct, enc, raw = _safe_stream_get(url, max_bytes=16 * 1024 * 1024, timeout_s=25.0)
+    except httpx.HTTPError as exc:
+        return _web_error(url, exc, vendor=vendor, part_no=part_no)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1008,8 +1157,10 @@ def download_and_import_lens(
         else:
             inferred_vendor = "WEB_IMPORT"
 
+    is_html = "html" in ct or b"<html" in raw[:1024].lower()
+
     # Case 1: ZIP archive containing .zmx / .zmf files
-    if ext == ".zip" or "zip" in ct or raw[:2] == b"PK":
+    if not is_html and (ext == ".zip" or "zip" in ct or raw[:2] == b"PK"):
         try:
             zf = zipfile.ZipFile(io.BytesIO(raw))
         except zipfile.BadZipFile:
@@ -1066,7 +1217,7 @@ def download_and_import_lens(
         }
 
     # Case 2: Direct .zmf binary catalog
-    if ext == ".zmf":
+    if not is_html and ext == ".zmf":
         if staging_dir is None:
             staging_dir = Path("data/web_downloads")
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1081,7 +1232,7 @@ def download_and_import_lens(
         }
 
     # Case 3: Direct .zmx prescription file
-    if ext == ".zmx" or _looks_like_zmx_bytes(raw):
+    if not is_html and (ext == ".zmx" or _looks_like_zmx_bytes(raw)):
         if not _looks_like_zmx_bytes(raw):
             return {"ok": False, "error": "链接返回的内容不是有效的 Zemax (.zmx) 文本处方（可能是登录页或 404）。"}
         save_name = f"{part_no}.zmx" if (part_no and not filename.lower().endswith(".zmx")) else filename
@@ -1095,9 +1246,16 @@ def download_and_import_lens(
         }
 
     # Case 4: HTML vendor page → auto-discover .zmx / .zmf / Zemax .zip link inside page!
-    if "html" in ct or b"<html" in raw[:1024].lower():
+    if is_html:
         text_html = raw.decode(enc, errors="replace")
         model_links = _extract_model_links(text_html, final_url)
+        _, blocked = _detect_empty_or_js_shell(_strip_html(text_html), text_html, [], model_links)
+        if blocked:
+            return {
+                "ok": False, "is_bot_blocked": True, "page_url": final_url,
+                "error": "站点要求浏览器验证，请手动下载后导入。",
+                "manual_assist": _build_manual_assist(final_url, reason="站点验证", vendor=vendor, part_no=part_no),
+            }
         if model_links:
             # Prefer .zmx > zemax.zip > .zmf
             model_links.sort(
@@ -1127,6 +1285,7 @@ def download_and_import_lens(
                 "ok": False,
                 "error": f"在网页中发现了 {len(model_links)} 个疑似模型链接，但下载解析均失败（{last_err}）。可改用 web_fetch_page 读取规格后调用 import_lens_from_datasheet 入库。",
                 "model_links": model_links[:5],
+                "manual_assist": _build_manual_assist(final_url, reason="网页未提供可直接下载的模型", vendor=vendor, part_no=part_no),
             }
         pdf_links = _extract_pdf_links(text_html, final_url)
         return {
@@ -1137,6 +1296,7 @@ def download_and_import_lens(
                 "建议先用 web_fetch_page 读取内嵌规格或 PDF 规格书，再调用 import_lens_from_datasheet 入库；若为 JS 动态页，请向用户提供此官方链接由其下载 .zmx 拖入导入。"
             ),
             "page_url": final_url,
+            "manual_assist": _build_manual_assist(final_url, reason="网页未提供可直接下载的模型", vendor=vendor, part_no=part_no),
             "pdf_links": pdf_links[:5],
         }
 
@@ -1186,18 +1346,18 @@ def import_lens_from_datasheet(
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=None,
-                thickness_mm=float(center_thickness_mm),
-                material=material,
-                semi_diameter_mm=sd,
+                thickness_after_mm=float(center_thickness_mm),
+                glass_after=material,
+                semi_dia_mm=sd,
                 comment=f"{p_clean} plane front",
             ),
             SurfaceSegment(
                 surf_type="oddasph",
                 radius_mm=None,
-                thickness_mm=0.0,
-                material="AIR",
-                semi_diameter_mm=sd,
-                asphere_coeffs={"1": c1},
+                thickness_after_mm=None,
+                glass_after=None,
+                semi_dia_mm=sd,
+                asphere_coeffs={"a1": c1},
                 comment=f"{p_clean} conical back α={base_angle_deg}°",
             ),
         ]
@@ -1209,26 +1369,26 @@ def import_lens_from_datasheet(
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=r1_mm,
-                thickness_mm=float(center_thickness_mm),
-                material=material,
-                semi_diameter_mm=sd,
+                thickness_after_mm=float(center_thickness_mm),
+                glass_after=material,
+                semi_dia_mm=sd,
                 conic=float(conic_1),
                 comment=f"{p_clean} S1",
             ),
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=r2_mm,
-                thickness_mm=float(center_thickness_2_mm),
-                material=material_2,
-                semi_diameter_mm=sd,
+                thickness_after_mm=float(center_thickness_2_mm),
+                glass_after=material_2,
+                semi_dia_mm=sd,
                 comment=f"{p_clean} S2 cemented",
             ),
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=r3_mm,
-                thickness_mm=0.0,
-                material="AIR",
-                semi_diameter_mm=sd,
+                thickness_after_mm=None,
+                glass_after=None,
+                semi_dia_mm=sd,
                 conic=float(conic_2),
                 comment=f"{p_clean} S3",
             ),
@@ -1240,18 +1400,18 @@ def import_lens_from_datasheet(
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=r1_mm,
-                thickness_mm=float(center_thickness_mm),
-                material=material,
-                semi_diameter_mm=sd,
+                thickness_after_mm=float(center_thickness_mm),
+                glass_after=material,
+                semi_dia_mm=sd,
                 conic=float(conic_1),
                 comment=f"{p_clean} S1",
             ),
             SurfaceSegment(
                 surf_type="standard",
                 radius_mm=r2_mm,
-                thickness_mm=0.0,
-                material="AIR",
-                semi_diameter_mm=sd,
+                thickness_after_mm=None,
+                glass_after=None,
+                semi_dia_mm=sd,
                 conic=float(conic_2),
                 comment=f"{p_clean} S2",
             ),

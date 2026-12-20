@@ -8,6 +8,8 @@ Outputs under `dist/`:
 Usage:
     python scripts/build_release.py
     python scripts/build_release.py --base-url https://example.com/opticbench/releases/
+
+Set OPTICBENCH_RELEASE_SIGNING_KEY to a 32-byte Ed25519 seed in hex to sign latest.json.
 """
 
 from __future__ import annotations
@@ -15,10 +17,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
+import sys
 import zipfile
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,11 +68,41 @@ def _write_zip(dest: Path, rel_files: list[str]) -> tuple[str, int]:
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
+def _sign_manifest(manifest: dict[str, Any], seed: bytes, pinned_key: str = "") -> str:
+    from opticbench.updater import (
+        _BASE, _L, _ed25519_challenge, _ed25519_encode, _ed25519_mul, _manifest_signing_bytes,
+    )
+
+    # RFC 8032 signing for an offline build; the pure-Python scalar math is not constant-time.
+    expanded = hashlib.sha512(seed).digest()
+    a = (int.from_bytes(expanded[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    public = _ed25519_encode(_ed25519_mul(a, _BASE))
+    if pinned_key and public != bytes.fromhex(pinned_key):
+        raise ValueError("签名密钥与 version.json 中的发布公钥不匹配。")
+    message = _manifest_signing_bytes(manifest)
+    r = _ed25519_challenge(expanded[32:] + message)
+    encoded_r = _ed25519_encode(_ed25519_mul(r, _BASE))
+    s = (r + _ed25519_challenge(encoded_r + public + message) * a) % _L
+    return (encoded_r + s.to_bytes(32, "little")).hex()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build OpticBench full bundle & lightweight static update feed.")
     parser.add_argument("--base-url", default="", help="Optional public URL prefix for package_url in latest.json")
     parser.add_argument("--no-catalog", action="store_true", help="Exclude data/catalog.sqlite from full OpticBench.zip")
+    parser.add_argument(
+        "--sign-key-hex", default=os.environ.get("OPTICBENCH_RELEASE_SIGNING_KEY", ""),
+        help="32-byte Ed25519 seed in hex (prefer OPTICBENCH_RELEASE_SIGNING_KEY to avoid shell history)",
+    )
     args = parser.parse_args()
+    seed = None
+    if args.sign_key_hex:
+        try:
+            seed = bytes.fromhex(args.sign_key_hex)
+            if len(seed) != 32:
+                raise ValueError
+        except ValueError:
+            parser.error("Ed25519 signing key must be a 32-byte seed in hex")
 
     vfile = ROOT / "opticbench" / "version.json"
     vmeta = json.loads(vfile.read_text(encoding="utf-8")) if vfile.is_file() else {}
@@ -94,17 +129,26 @@ def main() -> None:
     base_url = args.base_url.strip()
     if base_url and not base_url.endswith("/"):
         base_url += "/"
+    download_url = f"{base_url}{update_name}"
     manifest = {
         "version": version,
+        "tag": f"v{version}",
         "channel": str(vmeta.get("channel") or "stable"),
+        "release_date": released_at,
         "released_at": released_at,
         "notes": notes,
         "changelog": _recent_changelog(8),
         "package_name": update_name,
-        "package_url": f"{base_url}{update_name}" if base_url else update_name,
+        "download_url": download_url,
+        "package_url": download_url,
         "sha256": upd_sha,
         "size_bytes": upd_size,
     }
+    if seed is not None:
+        try:
+            manifest["signature_ed25519"] = _sign_manifest(manifest, seed, str(vmeta.get("release_public_key") or "").strip())
+        except ValueError:
+            parser.error("Unable to sign latest.json: verify the configured release public key and manifest fields")
     manifest_path = DIST_DIR / "latest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -114,4 +158,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     main()

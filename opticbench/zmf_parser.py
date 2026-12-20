@@ -566,6 +566,7 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
     enpd: float | None = None
     aperture_type: str | None = None
     aperture_value: float | None = None
+    apodization: dict[str, tuple[str, str]] = {}
     afocal_cmd = False
     has_ftyp = False
     ftyp = [0, 0, 1, 1, 0, 0, 0, 1]
@@ -622,6 +623,8 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
         elif cmd == "FLOA":
             aperture_type = "FLOAT_BY_STOP"
             aperture_value = None
+        elif cur is None and cmd in ("GFAC", "APOD") and len(parts) >= 3:
+            apodization[cmd] = (parts[2], parts[1]) if cmd == "GFAC" else (parts[1], parts[2])
         elif cmd == "AFOC" and len(parts) >= 2:
             try:
                 afocal_cmd = int(parts[1]) != 0
@@ -699,6 +702,13 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
     if cur is not None:
         raw_surfs.append(cur)
 
+    apod_code, apod_value = apodization.get("GFAC", apodization.get("APOD", ("0", "0")))
+    apod_type = {"0": "uniform", "1": "gaussian", "2": "cosine_cubed"}.get(apod_code)
+    apod_factor = _safe_float(apod_value)
+    if apod_type is None or apod_factor is None or not 0 <= apod_factor <= 20:
+        lossy_warnings.append("ZMX 光瞳切趾设置无效或超出支持范围，已回退为均匀切趾。")
+        apod_type, apod_factor = "uniform", 0.0
+
     return {
         "name": name,
         "unit_scale": unit_scale,
@@ -709,6 +719,8 @@ def _parse_raw_zmx_dict(zmx_text: str) -> dict[str, Any]:
         "enpd": enpd,
         "aperture_type": aperture_type,
         "aperture_value": aperture_value,
+        "apodization_type": apod_type,
+        "apodization_factor": apod_factor,
         "afocal_cmd": afocal_cmd,
         "has_ftyp": has_ftyp,
         "ftyp": ftyp,
@@ -872,6 +884,8 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
         primary_index=p_idx,
         aperture_type=parsed_ap_type,  # type: ignore[arg-type]
         aperture_value=ap_val,
+        apodization_type=raw["apodization_type"],
+        apodization_factor=raw["apodization_factor"],
         object_distance_mm=obj_dist,  # type: ignore[arg-type]
         field_type=field_type,  # type: ignore[arg-type]
         fields=fields,

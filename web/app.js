@@ -182,7 +182,7 @@ function syncSpotFieldSelector() {
   const unit = fInfo.unit;
   const html = fields.map((f, i) => {
     const coord = f.x ? `(${f.x}, ${f.y})${unit}` : `${f.y}${unit}`;
-    return `<option value="${i}">视场 ${i + 1} (${fInfo.short}): ${coord}</option>`;
+    return `<option value="${i}">视场 ${i + 1} (${fInfo.short}): ${escapeHtml(coord)}</option>`;
   }).join("");
   ["optSpotField", "chromField"].forEach(id => {
     const sel = document.getElementById(id);
@@ -228,6 +228,7 @@ function recolorDensityHeatmap() {
 }
 
 async function refreshNativePlot(which) {
+  const spec = state.spec;
   if (!state.spec) return;
   showError(null);
   const url = which === "layout" ? "/api/plot-data/layout" : "/api/plot-data/spot";
@@ -242,6 +243,7 @@ async function refreshNativePlot(which) {
       body: JSON.stringify({ spec: state.spec, options: getPlotOptions() }),
     });
     const d = await r.json();
+    if (spec !== state.spec) return;
     if (!r.ok) throw new Error(d.detail || "数据绘图失败");
     if (which === "layout") {
       state.layoutData = d;
@@ -251,7 +253,7 @@ async function refreshNativePlot(which) {
       renderNativeSpotPlot("spotPlotly", d);
     }
   } catch (e) {
-    showError(e.message);
+    if (spec === state.spec) showError(e.message);
   }
 }
 
@@ -278,7 +280,7 @@ function renderNativeLayoutPlot(divId, data) {
       fill: "toself",
       fillcolor: isLiq ? "rgba(6, 182, 212, 0.22)" : "rgba(56, 189, 248, 0.16)",
       line: { color: isLiq ? "rgba(34, 211, 238, 0.55)" : "rgba(125, 211, 252, 0.65)", width: 1 },
-      name: `${poly.glass} (${isLiq ? "液体" : "玻璃"})`,
+      name: `${escapeHtml(poly.glass)} (${isLiq ? "液体" : "玻璃"})`,
       hoverinfo: "name",
       showlegend: false,
     });
@@ -297,8 +299,8 @@ function renderNativeLayoutPlot(divId, data) {
         width: isIma ? 2 : 1.5,
         dash: isIma ? "dash" : "solid",
       },
-      name: isIma ? "像面 IMA" : `S${s.surf_num} ${s.glass_after || ""}`,
-      hovertemplate: `S${s.surf_num} (${s.element_id})<br>z=%{x:.3f} mm<br>y=%{y:.3f} mm<extra></extra>`,
+      name: isIma ? "像面 IMA" : `S${s.surf_num} ${escapeHtml(s.glass_after)}`,
+      hovertemplate: `S${s.surf_num} (${escapeHtml(s.element_id)})<br>z=%{x:.3f} mm<br>y=%{y:.3f} mm<extra></extra>`,
       showlegend: false,
     });
   });
@@ -519,10 +521,493 @@ function closeFullscreenPlot() {
   Plotly.purge("fsPlotly");
 }
 
+// Desktop preferences are global; project-specific selections live in workspace.ui_state.
+const byId = id => document.getElementById(id);
+let activeProjectId = null, projectsList = [];
+let workspaceDirty = false, workspaceTimer, workspaceWrite, restoringProject = false;
+let outgoingProjectId = null, sessionBusy = false, memoryBusy = false, compareRequests = 0;
+let toastTimer, listRevision = 0;
+let settingsWrite = Promise.resolve();
+
+function projectNotice(message) {
+  const sidebar = byId("projectSidebar");
+  const box = byId("projectNotice");
+  const text = String(message || "").trim();
+  if (sidebar && !sidebar.classList.contains("hidden") && box) {
+    box.textContent = text;
+    box.classList.toggle("hidden", !text);
+    return;
+  }
+  if (!text) return;
+  const toast = byId("projectToast");
+  toast.textContent = text;
+  toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add("hidden"), 4200);
+}
+
+async function projectRequest(path, method = "GET", payload, unloading = false) {
+  const options = { method };
+  if (payload instanceof FormData) options.body = payload;
+  else if (payload !== undefined) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(payload);
+    // Chromium caps in-flight keepalive bodies at 64 KiB.
+    if (unloading && new Blob([options.body]).size <= 65536) options.keepalive = true;
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(formatApiErrorDetail(data.detail, `HTTP ${response.status}`));
+  return data;
+}
+
+const projectPath = (id = activeProjectId) => `/api/projects/${encodeURIComponent(id)}`;
+
+function desktopView() {
+  return {
+    main_tab: zemaxState.activeTab,
+    ai_drawer_open: !byId("aiDrawer").classList.contains("hidden"),
+    project_sidebar_open: !byId("projectSidebar").classList.contains("hidden"),
+  };
+}
+
+function resizeWorkbench() {
+  requestAnimationFrame(() => {
+    document.querySelectorAll("main .js-plotly-plot").forEach(el => {
+      if (el.offsetWidth && el.data) Plotly.Plots.resize(el);
+    });
+    if (fastRailResult) drawFastRail();
+  });
+}
+
+function bindSplitter(handle, pane, width, min, max, fallback, sign) {
+  pane.style.width = (width ?? fallback) + "px";
+  handle.classList.toggle("hidden", pane.classList.contains("hidden"));
+  let startX, startWidth;
+  handle.onpointerdown = e => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    startX = e.clientX;
+    startWidth = pane.offsetWidth;
+    handle.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = "none";
+  };
+  handle.onpointermove = e => {
+    if (!handle.hasPointerCapture(e.pointerId)) return;
+    const next = startWidth + sign * (e.clientX - startX);
+    pane.style.width = Math.max(min, Math.min(max, next)) + "px";
+  };
+  handle.onlostpointercapture = () => {
+    document.body.style.userSelect = "";
+  };
+  handle.onpointerup = e => {
+    if (handle.hasPointerCapture(e.pointerId)) {
+      resizeWorkbench();
+      saveUiSettings();
+    }
+  };
+  handle.ondblclick = () => {
+    pane.style.width = fallback + "px";
+    resizeWorkbench();
+    saveUiSettings();
+  };
+}
+
+function setProjectSidebarOpen(open, persist = true) {
+  const sidebar = byId("projectSidebar");
+  if (!sidebar) return;
+  const isOpen = !!open;
+  sidebar.classList.toggle("hidden", !isOpen);
+  byId("resizerLeft").classList.toggle("hidden", !isOpen);
+  resizeWorkbench();
+  const toggleBtn = byId("btnProjectSwitcher");
+  if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(isOpen));
+  const icon = byId("projectSidebarToggleIcon");
+  if (icon) icon.textContent = isOpen ? "◧" : "☰";
+  if (isOpen) renderProjectsList();
+  if (persist) saveUiSettings();
+}
+
+function openProjectCreateForm() {
+  setProjectSidebarOpen(true, true);
+  editProject(null, true);
+}
+
+function saveUiSettings() {
+  if (!activeProjectId) return;
+  const prefs = { ...desktopView(), ai_auto_apply: byId("aiAutoApplyBuild").checked,
+    project_sidebar_width: parseInt(byId("projectSidebar").style.width, 10),
+    ai_drawer_width: parseInt(byId("aiDrawer").style.width, 10),
+    context_window_tokens: Number(byId("aiContextWindow").value),
+    compact_trigger_ratio: Number(byId("aiCompactTrigger").value) / 100,
+    approval_mode: "auto",
+    ai_reasoning_effort: getAiReasoningEffort() };
+  settingsWrite = settingsWrite.then(() => projectRequest("/api/settings/ui", "PUT", prefs, true))
+    .catch(e => projectNotice(`界面设置保存失败：${e.message}`));
+}
+
+function scheduleProjectWorkspaceSave(delayMs = 800) {
+  if (!activeProjectId || restoringProject) return;
+  workspaceDirty = true;
+  byId("projectSaveBadge").textContent = "保存中...";
+  clearTimeout(workspaceTimer);
+  workspaceTimer = setTimeout(() => flushProjectWorkspaceSave().catch(e => projectNotice(e.message)), delayMs);
+}
+
+async function flushProjectWorkspaceSave(unloading = false) {
+  clearTimeout(workspaceTimer);
+  // Never let an older PUT land after a newer one or after activation.
+  while (workspaceWrite) await workspaceWrite;
+  if (!workspaceDirty || !activeProjectId) return;
+  workspaceDirty = false;
+  const sig = JSON.stringify(state.spec);
+  const payload = {
+    bench_spec: state.spec,
+    last_analysis: state.lastAnalysis,
+    last_zemax_core: zemaxState.coreResult,
+    last_fast_rail: fastRailResult?.specKey === sig ? fastRailResult.data : null,
+    ui_state: { ...desktopView(), selected_metric_ids: getSelectedSchemeMetricIds(),
+      core_stale: !!zemaxState.coreResult && zemaxState.lastCoreBenchSig !== sig },
+  };
+  workspaceWrite = projectRequest(projectPath() + "/workspace", "PUT", payload, unloading);
+  try {
+    await workspaceWrite;
+    if (!workspaceDirty) byId("projectSaveBadge").textContent = "已保存";
+  } catch (e) {
+    workspaceDirty = true;
+    byId("projectSaveBadge").textContent = "保存失败";
+    throw e;
+  } finally {
+    workspaceWrite = null;
+  }
+}
+
+function saveBeforeExit() {
+  if (workspaceDirty) flushProjectWorkspaceSave(true).catch(e => projectNotice(e.message));
+}
+window.addEventListener("pagehide", saveBeforeExit);
+window.addEventListener("beforeunload", saveBeforeExit);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveBeforeExit(); });
+
+async function loadProjectsList() {
+  const revision = ++listRevision;
+  const data = await projectRequest("/api/projects");
+  if (revision !== listRevision) return;
+  projectsList = data.projects.sort((a, b) => b.updated_at - a.updated_at);
+  const current = projectsList.find(p => p.id === activeProjectId);
+  if (current) {
+    byId("activeProjectName").textContent = current.name;
+    byId("aiKnowledgeCountBadge").textContent = current.memory_count;
+  }
+  const countBadge = byId("projectCountBadge");
+  if (countBadge) countBadge.textContent = String(projectsList.length);
+  renderProjectsList();
+  return data.active_project_id;
+}
+
+function actionButton(text, handler, style = "", title = "") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "project-action " + style;
+  button.textContent = text;
+  if (title) {
+    button.title = title;
+    button.setAttribute("aria-label", title);
+  }
+  button.addEventListener("click", e => {
+    e.stopPropagation();
+    handler(e);
+  });
+  return button;
+}
+
+function deleteButton(question, remove, label = "删除", title = "删除") {
+  const row = document.createElement("span");
+  row.className = "inline-flex items-center gap-1";
+  const reset = () => row.replaceChildren(actionButton(label, () => {
+    row.replaceChildren(
+      Object.assign(document.createElement("span"), { className: "text-[10px] text-rose-300", textContent: question }),
+      actionButton("取消", reset),
+      actionButton("确认", remove, "danger", "确认删除")
+    );
+  }, "danger", title));
+  reset();
+  return row;
+}
+
+async function downloadProject(id, format) {
+  try {
+    if (id === activeProjectId) await flushProjectWorkspaceSave();
+    const route = format ? "/report?format=" + format : "/export";
+    const response = await fetch(projectPath(id) + route);
+    if (!response.ok) throw new Error(formatApiErrorDetail((await response.json()).detail, "项目导出失败"));
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = id + (format ? "-report." + format : ".obproj.zip");
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) {
+    projectNotice(e.message);
+  }
+}
+
+function renderProjectsList() {
+  const listEl = byId("projectList");
+  if (!listEl) return;
+  listEl.replaceChildren(...projectsList.map(p => {
+    const card = document.createElement("article");
+    const active = p.id === activeProjectId;
+    card.className = "project-item rounded-lg border p-2.5 space-y-1.5 cursor-pointer select-none " + (
+      active
+        ? "is-active bg-sky-950/60 border-sky-500/80 shadow-sm"
+        : "bg-slate-950/55 border-slate-800 hover:border-slate-600 hover:bg-slate-800/60"
+    );
+    if (p.description) card.title = p.description;
+    card.addEventListener("click", () => {
+      if (!active) changeProject("switch", p.id);
+    });
+
+    const updated = new Date(p.updated_at * 1000).toLocaleString("zh-CN", {
+      month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+    });
+    const head = document.createElement("div");
+    head.className = "flex items-center gap-1.5 min-w-0";
+    head.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${active ? "bg-sky-400" : "bg-slate-600"}"></span>
+      <strong class="text-xs font-semibold truncate flex-1 ${active ? "text-sky-100" : "text-slate-200"}">${escapeHtml(p.name)}</strong>
+      <time class="shrink-0 text-[10px] text-slate-500">${escapeHtml(updated)}</time>`;
+
+    const meta = document.createElement("div");
+    meta.className = "text-[10px] text-slate-400 truncate pl-3";
+    meta.textContent = `${p.element_count} 元件 · AI ${Math.ceil(p.message_count / 2)} 轮 · 知识 ${p.memory_count} · 快照 ${p.snapshot_count}`;
+
+    const actions = document.createElement("div");
+    actions.className = "project-item-actions flex flex-wrap items-center justify-end gap-1 pt-0.5";
+    actions.addEventListener("click", e => e.stopPropagation());
+    actions.append(
+      actionButton("⬇", () => downloadProject(p.id), "", "导出项目包 .obproj.zip"),
+      actionButton("📄", e => downloadProject(p.id, e.shiftKey ? "md" : "html"), "", "导出报告 HTML（Shift + 点击导出 Markdown）"),
+      actionButton("⧉", () => changeProject("create", null, {
+        name: p.name.slice(0, 115) + " 副本", description: p.description, copy_from_id: p.id,
+      }), "", "复制为新项目 (Fork)"),
+      actionButton("✎", () => editProject(p, true), "", "重命名或编辑描述"),
+      deleteButton("删全部?", () => changeProject("delete", p.id), "🗑", "删除项目")
+    );
+
+    card.append(head);
+    if (p.description) {
+      const desc = document.createElement("p");
+      desc.className = "text-[11px] text-slate-400 line-clamp-2 pl-3 break-words";
+      desc.textContent = p.description;
+      card.append(desc);
+    }
+    card.append(meta, actions);
+    return card;
+  }));
+}
+
+function editProject(project = null, showForm = false) {
+  const form = byId("projectForm");
+  form.dataset.editId = project?.id || "";
+  byId("projectName").value = project?.name || "";
+  byId("projectDescription").value = project?.description || "";
+  byId("projectCopyBench").checked = false;
+  byId("projectCopyBench").parentElement.classList.toggle("hidden", !!project);
+  byId("projectFormTitle").textContent = project ? "编辑项目" : "新建项目";
+  byId("projectSubmit").textContent = project ? "保存修改" : "创建项目";
+  form.classList.toggle("hidden", !showForm && !project);
+  if (showForm || project) {
+    byId("projectName").focus();
+    if (project) byId("projectName").select();
+  }
+}
+
+async function changeProject(action, id, fields) {
+  const sidebar = byId("projectSidebar");
+  if (sidebar.inert) return;
+  if (sessionBusy || memoryBusy || compareRequests || Object.keys(zemaxState.scanJobs).length ||
+      ["btnStartSweep", "btnStartChrom", "btnZemaxRunCore", "btnAnalyze", "btnCompare", "btnBesselWave"].some(key => byId(key).disabled)) {
+    projectNotice("请等待当前任务完成，或先停止任务。");
+    return;
+  }
+  sidebar.inert = true;
+  if (action === "switch" || action === "create" || action === "import" || (action === "delete" && id === activeProjectId)) {
+    outgoingProjectId = activeProjectId;
+  }
+  projectNotice("正在处理…");
+  try {
+    await flushProjectWorkspaceSave();
+    let next;
+    if (action === "import") {
+      next = (await projectRequest("/api/projects/import", "POST", fields)).active_project;
+    } else if (action === "rename") {
+      await projectRequest(projectPath(id), "PATCH", fields);
+    } else if (action === "delete") {
+      const data = await projectRequest(projectPath(id), "DELETE");
+      if (id === activeProjectId) next = data.active_project;
+    } else {
+      if (action === "create") id = (await projectRequest("/api/projects", "POST", fields)).project.id;
+      next = await projectRequest(projectPath(id) + "/activate", "POST");
+    }
+    if (next) applyProjectState(next);
+    editProject(null, false);
+    projectNotice("");
+    await loadProjectsList();
+  } catch (e) {
+    projectNotice(e.message);
+  } finally {
+    outgoingProjectId = null;
+    sidebar.inert = false;
+  }
+}
+
+byId("btnProjectSwitcher").addEventListener("click", async () => {
+  const willOpen = byId("projectSidebar").classList.contains("hidden");
+  setProjectSidebarOpen(willOpen, true);
+  if (willOpen) {
+    try {
+      await flushProjectWorkspaceSave();
+      await loadProjectsList();
+    } catch (e) { projectNotice(e.message); }
+  }
+});
+byId("btnProjectSidebarClose").addEventListener("click", () => setProjectSidebarOpen(false, true));
+byId("btnProjectImport").addEventListener("click", () => byId("projectImportInput").click());
+byId("projectImportInput").addEventListener("change", e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  if (file.size > 50 * 1024 * 1024) return projectNotice("项目包不得超过 50 MB");
+  const form = new FormData();
+  form.append("file", file);
+  changeProject("import", null, form);
+});
+byId("btnProjectQuickAdd").addEventListener("click", openProjectCreateForm);
+byId("btnProjectQuickAddTop").addEventListener("click", openProjectCreateForm);
+byId("projectCancelEdit").addEventListener("click", () => editProject(null, false));
+byId("projectFormCancelBtn").addEventListener("click", () => editProject(null, false));
+byId("projectForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const id = e.currentTarget.dataset.editId;
+  const fields = { name: byId("projectName").value.trim(), description: byId("projectDescription").value.trim() };
+  if (!fields.name) return projectNotice("请输入项目名称。");
+  if (!id && byId("projectCopyBench").checked) fields.bench_spec = state.spec;
+  changeProject(id ? "rename" : "create", id, fields);
+});
+
+function clearProjectResults() {
+  Object.assign(state, { lastAnalysis: null, layoutData: null, spotData: null, metricResults: [],
+    lastSweepJob: null, activeSweepMetric: null, lastChromJob: null, activeChromView: null });
+  Object.assign(zemaxState, { coreResult: null, lastCoreBenchSig: null, popResult: null,
+    huygensResult: null, syncedBench: null });
+  fastRailResult = fastRailScene = fastRailView = fastRailSelected = fastRailDrag = fastRailPan = null;
+  byId("fastRailStatus").textContent = "等待光路数据…";
+  byId("fastRailSelection").textContent = "选择一个滑块";
+  byId("fastRailGap").value = "";
+  byId("fastRailGap").disabled = byId("fastRailRange").disabled = true;
+  byId("fastRailZoomBadge").textContent = "100%";
+  byId("layoutProjBadge").textContent = "YZ 截面";
+  byId("benchHashBadge").textContent = "未编译";
+  showError(null);
+  showWarnings([]);
+  setZemaxError("");
+  setZemaxWarnings([]);
+  for (const id of ["opticalRailSvg", "fastRailFocusReadout", "metricsCards", "evidenceText", "lensCodePre",
+    "spotMetaBadge", "rawReportPre", "compareTable", "zCoreCards", "zCorePlotFooter", "zCompareTbody",
+    "zCoreElapsed", "schemeBenchStatus", "zSchemeSaveStatus", "schemeCompareTable", "schemeCompareHighlights",
+    "schemeCompareWarnings", "schemeCompareA", "schemeCompareB", "schemeCustomTarget"]) byId(id).replaceChildren();
+  for (const id of ["compareBox", "chromProgressWrap", "chromResultWrap", "btnExportChromCsv", "sweepStatusBanner",
+    "sweepProgressWrap", "sweepResultWrap", "btnExportCsv", "zCoreCards", "zCorePlotWrap", "zCompareWrap",
+    "fastRailAxiconLegend", "zHuygensWarnings", "zHuygensResults", "zHuygensProgress", "zPopResultWrap", "zPopProgWrap", "zHuygensStaleBadge", "zPopStaleBadge",
+    "schemeComparePlots", "schemeCompareWarnings", "schemeCustomMetricForm", "aiClearConfirm"]) byId(id).classList.add("hidden");
+  byId("schemeCustomMetricForm").reset();
+  for (const id of ["layoutPlotly", "spotPlotly", "zCorePlotMain", ...SCHEME_PLOTS.map(p => p[0])]) {
+    const plot = byId(id);
+    if (plot.data) Plotly.purge(plot);
+    plot.replaceChildren();
+  }
+}
+
+function applyProjectState(fullState) {
+  const { meta, workspace, snapshots, compare_catalog, memories } = fullState;
+  const preset = state.presets[0];
+  restoringProject = true;
+  try {
+    activeProjectId = meta.id;
+    renderPendingAttachments();
+    byId("activeProjectName").textContent = meta.name;
+    byId("projectSaveBadge").textContent = "已保存";
+    clearProjectResults();
+    state.spec = workspace.bench_spec || structuredClone(preset.spec);
+    state.elCounter = state.spec.elements.reduce((max, el) =>
+      Math.max(max, Number(/^el_(\d+)$/.exec(el.id)?.[1] || 0)), 10);
+    aiPrevSpecBackup = null;
+    window._aiSessionId = null;
+    byId("aiInput").value = "";
+    autoResizeAiInput(byId("aiInput"));
+    renderBench();
+    refreshAllSweepAxes();
+    syncChromRangeFromSource();
+    Object.assign(schemeCompareState, { catalog: compare_catalog, lastResult: null,
+      selectedMetricIds: workspace.ui_state?.selected_metric_ids ?? null });
+    renderSchemeSnapshots(snapshots, compare_catalog);
+    renderProjectTranscript(fullState);
+    toggleMemoryPanel(false);
+    selectKnowledgeScope("project");
+    byId("aiKnowledgeCountBadge").textContent = memories.length;
+
+    // The server may thin large plot arrays. Never let a partial plot block the rest of the restore.
+    if (workspace.last_fast_rail?.diagnostics) {
+      fastRailResult = { data: workspace.last_fast_rail, spec: state.spec, version: fastRailVersion,
+        specKey: JSON.stringify(state.spec) };
+      try { drawFastRail(); } catch { fastRailResult = fastRailScene = null; }
+    }
+    renderMetricPacksPanel();
+    if (workspace.last_analysis) {
+      try { renderAnalysisResult(workspace.last_analysis); }
+      catch { showError("已加载体检摘要，部分图表需重新运行体检。"); }
+    }
+    if (workspace.last_zemax_core) {
+      try {
+        displayZemaxCore(workspace.last_zemax_core, workspace.ui_state?.core_stale);
+      } catch { setZemaxError("已加载复核摘要，部分图表需重新运行复核。"); }
+    }
+  } finally {
+    restoringProject = false;
+  }
+  if (!workspace.bench_spec) scheduleProjectWorkspaceSave(0);
+}
+
 async function init() {
-  loadAiConfig();
-  await Promise.all([pollHealth(), loadMetricPacks(), loadChromMetricsCatalog(), loadPresets(), loadLocalUpdateStatus()]);
-  syncChromRangeFromSource();
+  try {
+    const [prefs] = await Promise.all([projectRequest("/api/settings/ui"), pollHealth(), loadPresets(),
+      loadMetricPacks(), loadChromMetricsCatalog(), loadLocalUpdateStatus()]);
+    byId("aiAutoApplyBuild").checked = prefs.ai_auto_apply;
+    byId("aiReasoningEffort").value = prefs.ai_reasoning_effort;
+    byId("aiDrawer").classList.toggle("hidden", !prefs.ai_drawer_open);
+    bindSplitter(byId("resizerLeft"), byId("projectSidebar"), prefs.project_sidebar_width, 180, 460, 260, 1);
+    bindSplitter(byId("resizerRight"), byId("aiDrawer"), prefs.ai_drawer_width, 320, 780, 420, -1);
+    byId("aiContextWindow").value = prefs.context_window_tokens;
+    byId("aiCompactTrigger").value = +(prefs.compact_trigger_ratio * 100).toFixed(4);
+    for (const input of [byId("aiContextWindow"), byId("aiCompactTrigger")]) {
+      input.onchange = () => {
+        input.value = Math.round(Math.min(+input.max || Infinity, Math.max(+input.min, +input.value)));
+        saveUiSettings();
+      };
+    }
+    setProjectSidebarOpen(prefs.project_sidebar_open !== false, false);
+    switchMainTab(prefs.main_tab === "zemax" ? "zemax" : "bench");
+    loadAiConfig();
+    const id = await loadProjectsList();
+    applyProjectState(await projectRequest(projectPath(id)));
+    byId("btnProjectSwitcher").disabled = false;
+    byId("btnProjectImport").disabled = false;
+    byId("btnProjectQuickAdd").disabled = false;
+    byId("btnProjectQuickAddTop").disabled = false;
+    await flushProjectWorkspaceSave();
+  } catch (e) {
+    showError(`加载项目失败：${e.message}`);
+    projectNotice(e.message);
+  }
   setInterval(pollHealth, 5000);
 }
 
@@ -597,26 +1082,12 @@ async function loadPresets() {
   const r = await fetch("/api/presets");
   const d = await r.json();
   state.presets = d.presets || [];
-  const sel = document.getElementById("presetSelect");
-  sel.innerHTML = "";
-  state.presets.forEach((p, idx) => {
-    const opt = document.createElement("option");
-    opt.value = idx;
-    opt.textContent = p.label;
-    sel.appendChild(opt);
-  });
-  if (state.presets.length > 0) {
-    state.spec = structuredClone(state.presets[1]?.spec || state.presets[0].spec);
-    sel.value = state.presets.length > 1 ? "1" : "0";
-    renderBench();
-    refreshAllSweepAxes();
-  }
 }
 
-function loadSelectedPreset() {
-  const idx = Number(document.getElementById("presetSelect").value);
-  if (state.presets[idx]) {
-    state.spec = structuredClone(state.presets[idx].spec);
+function loadStarterPreset() {
+  const starter = state.presets[0];
+  if (starter && starter.spec) {
+    state.spec = structuredClone(starter.spec);
     renderBench();
     refreshAllSweepAxes();
     syncChromRangeFromSource();
@@ -631,6 +1102,7 @@ function renderBench() {
 
   // 1. Source Card
   const src = spec.source;
+  const apodization = src.apodization_type || "uniform";
   const srcDiv = document.createElement("div");
   srcDiv.className = "min-w-[240px] max-w-[260px] card-sub p-3 flex flex-col gap-2 border-sky-700/60 shrink-0";
   srcDiv.innerHTML = `
@@ -641,7 +1113,7 @@ function renderBench() {
     <div class="space-y-1.5 text-xs">
       <div>
         <label class="text-[11px] text-slate-400">波长 (µm，逗号分隔多波长)</label>
-        <input class="inp w-full" value="${src.wavelengths_um.join(", ")}" onchange="updateSourceWaves(this.value)" />
+        <input class="inp w-full" value="${escapeHtml(src.wavelengths_um.join(", "))}" onchange="updateSourceWaves(this.value)" />
       </div>
       <div class="grid grid-cols-2 gap-1.5">
         <div>
@@ -652,13 +1124,25 @@ function renderBench() {
         </div>
         <div>
           <label class="text-[11px] text-slate-400">孔径值</label>
-          <input type="number" step="any" class="inp w-full" value="${src.aperture_value}" onchange="state.spec.source.aperture_value=Number(this.value)" />
+          <input type="number" step="any" class="inp w-full" value="${escapeHtml(src.aperture_value)}" onchange="state.spec.source.aperture_value=Number(this.value)" />
         </div>
+      </div>
+      <div class="grid grid-cols-2 gap-1.5">
+        <label class="text-[11px] text-slate-400">光束切趾
+          <select class="inp w-full" onchange="state.spec.source.apodization_type=this.value; renderBench()">
+            ${[["uniform", "均匀 Uniform"], ["gaussian", "高斯 Gaussian"], ["cosine_cubed", "余弦立方 Cosine³"]].map(([v, label]) => `<option value="${v}" ${apodization === v ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+        </label>
+        ${apodization === "uniform" ? "" : `<label class="text-[11px] text-slate-400">因子 G
+          <input type="number" min="0" max="20" step="any" class="inp w-full" value="${escapeHtml(src.apodization_factor ?? 0)}"
+            title="高斯 G=1 时，1/e² 光强半径 = EPD/2。G=0 不导出切趾；余弦立方在 Zemax 中不使用因子。"
+            onchange="if (this.reportValidity()) state.spec.source.apodization_factor=Number(this.value); else this.value=state.spec.source.apodization_factor ?? 0" />
+        </label>`}
       </div>
       <div class="grid grid-cols-2 gap-1.5">
         <div>
           <label class="text-[11px] text-slate-400">物距 (mm 或 inf)</label>
-          <input class="inp w-full" value="${src.object_distance_mm}" onchange="state.spec.source.object_distance_mm = this.value.trim().toLowerCase()==='inf' ? 'inf' : Number(this.value); renderBench()" />
+          <input class="inp w-full" value="${escapeHtml(src.object_distance_mm)}" onchange="state.spec.source.object_distance_mm = this.value.trim().toLowerCase()==='inf' ? 'inf' : Number(this.value); renderBench()" />
         </div>
         <div>
           <label class="text-[11px] text-slate-400">视场类型 (Zemax)</label>
@@ -669,7 +1153,7 @@ function renderBench() {
       </div>
       <div>
         <label class="text-[11px] text-slate-400">${getFieldTypeInfo(src.field_type).label} Y (${getFieldTypeInfo(src.field_type).unit}，逗号分隔多视场)</label>
-        <input class="inp w-full" value="${src.fields.map(f => f.y).join(", ")}" onchange="updateSourceFields(this.value)" />
+        <input class="inp w-full" value="${escapeHtml(src.fields.map(f => f.y).join(", "))}" onchange="updateSourceFields(this.value)" />
       </div>
       <div class="flex items-center gap-3 pt-1 text-[11px] text-slate-300">
         <label class="flex items-center gap-1 cursor-pointer">
@@ -683,15 +1167,18 @@ function renderBench() {
   `;
   track.appendChild(srcDiv);
 
-  // 2. Element Cards
+  // 2. Element Cards (with hover-revealed + insert buttons on both sides of every element)
   spec.elements.forEach((el, idx) => {
     const arrow = document.createElement("div");
-    arrow.className = "flex flex-col items-center justify-center shrink-0 w-16 gap-1";
+    arrow.className = "bench-slot flex flex-col items-center justify-center shrink-0 w-16 gap-1";
+    const insertTip = idx === 0 ? "在光源与第 1 件之间插入元件" : `在第 ${idx} 件与第 ${idx + 1} 件之间插入元件`;
     arrow.innerHTML = `
       <span class="text-[10px] text-slate-400">${idx === 0 ? "前距" : "空气隙"}</span>
-      <input type="number" step="any" class="inp w-14 text-center text-[11px] py-0.5" value="${el.spacing_before_mm}"
+      <input type="number" step="any" class="inp w-14 text-center text-[11px] py-0.5" value="${escapeHtml(el.spacing_before_mm)}"
         onchange="state.spec.elements[${idx}].spacing_before_mm=Number(this.value)" />
-      <span class="text-slate-500 text-sm">──▶</span>
+      <span class="text-slate-500 text-sm leading-none">──▶</span>
+      <button type="button" onclick="openAddElementModal('stock', ${idx})" title="${escapeHtml(insertTip)}" aria-label="${escapeHtml(insertTip)}"
+        class="bench-insert-btn w-6 h-6 rounded-full bg-sky-600/90 hover:bg-sky-500 text-white text-sm font-bold flex items-center justify-center shadow-md cursor-pointer">＋</button>
     `;
     track.appendChild(arrow);
 
@@ -701,42 +1188,52 @@ function renderBench() {
     const hasPose = Math.abs(pose.dx_mm) + Math.abs(pose.dy_mm) + Math.abs(pose.tx_deg) + Math.abs(pose.ty_deg) > 1e-9;
 
     const card = document.createElement("div");
-    card.className = "min-w-[235px] max-w-[255px] card-sub p-3 flex flex-col gap-2 shrink-0";
+    const isBypassed = Boolean(el.bypassed);
+    card.className = "bench-el-card min-w-[235px] max-w-[255px] card-sub p-3 flex flex-col gap-2 shrink-0" + (
+      isBypassed ? " opacity-60 border-dashed border-amber-600/70" : ""
+    );
     card.innerHTML = `
       <div class="flex items-start justify-between gap-1">
-        <div class="text-xs font-semibold text-slate-100 leading-snug line-clamp-2" title="${escapeHtml(el.name)}">${idx + 1}. ${escapeHtml(el.name)}</div>
+        <div class="text-xs font-semibold ${isBypassed ? "text-slate-400 line-through" : "text-slate-100"} leading-snug line-clamp-2" title="${escapeHtml(el.name)}">${idx + 1}. ${escapeHtml(el.name)}</div>
         <button onclick="removeElement(${idx})" class="text-slate-500 hover:text-red-400 text-xs shrink-0" title="删除">✕</button>
       </div>
       <div class="flex flex-wrap items-center gap-1">
         <span class="badge ${fb.cls}">${fb.text}</span>
+        ${isBypassed ? '<span class="badge bg-amber-900/80 text-amber-200">已旁路跳过</span>' : ""}
         ${el.flipped ? '<span class="badge bg-sky-900/70 text-sky-200">已翻转</span>' : ""}
         ${hasPose ? '<span class="badge bg-amber-900/70 text-amber-200">含偏心/倾斜</span>' : ""}
       </div>
-      <div class="flex items-center gap-1.5 text-[11px]">
-        <button onclick="toggleFlip(${idx})" class="btn btn-ghost py-1 px-2 text-[11px] flex-1">⇄ 翻转</button>
-        <button onclick="moveElement(${idx}, -1)" class="btn btn-ghost py-1 px-2 text-[11px]" ${idx === 0 ? "disabled" : ""}>←</button>
-        <button onclick="moveElement(${idx}, 1)" class="btn btn-ghost py-1 px-2 text-[11px]" ${idx === spec.elements.length - 1 ? "disabled" : ""}>→</button>
-        <label class="flex items-center gap-1 text-slate-300 ml-1 cursor-pointer">
+      <div class="flex items-center gap-1 text-[11px]">
+        <button onclick="toggleFlip(${idx})" class="btn btn-ghost py-1 px-1.5 text-[11px] flex-1" title="翻转元件朝向">⇄ 翻转</button>
+        <button onclick="toggleBypass(${idx})" class="btn ${isBypassed ? "bg-amber-700/80 hover:bg-amber-600 text-white" : "btn-ghost"} py-1 px-1.5 text-[11px]" title="${isBypassed ? "恢复启用该元件" : "临时旁路跳过（保留全部参数与轴向间距）"}">${isBypassed ? "▶ 启用" : "⏸ 旁路"}</button>
+        <button onclick="moveElement(${idx}, -1)" class="btn btn-ghost py-1 px-1.5 text-[11px]" ${idx === 0 ? "disabled" : ""}>←</button>
+        <button onclick="moveElement(${idx}, 1)" class="btn btn-ghost py-1 px-1.5 text-[11px]" ${idx === spec.elements.length - 1 ? "disabled" : ""}>→</button>
+        <label class="flex items-center gap-1 text-slate-300 ml-0.5 cursor-pointer">
           <input type="checkbox" ${el.is_stop ? "checked" : ""} onchange="setStop(${idx}, this.checked)" /> 光阑
         </label>
       </div>
       <details class="text-[11px] bg-slate-900/70 rounded p-1.5 border border-slate-800" ${hasPose ? "open" : ""}>
         <summary class="cursor-pointer text-slate-400">偏心 / 倾斜位姿设置</summary>
         <div class="grid grid-cols-2 gap-1.5 mt-1.5">
-          <div><label class="text-[10px] text-slate-500">dx (mm)</label><input type="number" step="0.05" class="inp w-full py-0.5 text-xs" value="${pose.dx_mm}" onchange="state.spec.elements[${idx}].pose.dx_mm=Number(this.value)" /></div>
-          <div><label class="text-[10px] text-slate-500">dy (mm)</label><input type="number" step="0.05" class="inp w-full py-0.5 text-xs" value="${pose.dy_mm}" onchange="state.spec.elements[${idx}].pose.dy_mm=Number(this.value)" /></div>
-          <div><label class="text-[10px] text-slate-500">tx (°)</label><input type="number" step="0.1" class="inp w-full py-0.5 text-xs" value="${pose.tx_deg}" onchange="state.spec.elements[${idx}].pose.tx_deg=Number(this.value)" /></div>
-          <div><label class="text-[10px] text-slate-500">ty (°)</label><input type="number" step="0.1" class="inp w-full py-0.5 text-xs" value="${pose.ty_deg}" onchange="state.spec.elements[${idx}].pose.ty_deg=Number(this.value)" /></div>
+          <div><label class="text-[10px] text-slate-500">dx (mm)</label><input type="number" step="0.05" class="inp w-full py-0.5 text-xs" value="${escapeHtml(pose.dx_mm)}" onchange="state.spec.elements[${idx}].pose.dx_mm=Number(this.value)" /></div>
+          <div><label class="text-[10px] text-slate-500">dy (mm)</label><input type="number" step="0.05" class="inp w-full py-0.5 text-xs" value="${escapeHtml(pose.dy_mm)}" onchange="state.spec.elements[${idx}].pose.dy_mm=Number(this.value)" /></div>
+          <div><label class="text-[10px] text-slate-500">tx (°)</label><input type="number" step="0.1" class="inp w-full py-0.5 text-xs" value="${escapeHtml(pose.tx_deg)}" onchange="state.spec.elements[${idx}].pose.tx_deg=Number(this.value)" /></div>
+          <div><label class="text-[10px] text-slate-500">ty (°)</label><input type="number" step="0.1" class="inp w-full py-0.5 text-xs" value="${escapeHtml(pose.ty_deg)}" onchange="state.spec.elements[${idx}].pose.ty_deg=Number(this.value)" /></div>
         </div>
       </details>
     `;
     track.appendChild(card);
   });
 
-  // Arrow to Chamber / Image Plane
+  // Arrow to Chamber / Image Plane (also supports hover-insert after last element / when empty)
   const endArrow = document.createElement("div");
-  endArrow.className = "flex flex-col items-center justify-center shrink-0 w-10 text-slate-500";
-  endArrow.innerHTML = `<span class="text-sm">──▶</span>`;
+  endArrow.className = "bench-slot flex flex-col items-center justify-center shrink-0 w-12 gap-1 text-slate-500";
+  const endTip = spec.elements.length === 0 ? "在光源与像面之间插入元件" : `在第 ${spec.elements.length} 件之后插入元件`;
+  endArrow.innerHTML = `
+    <span class="text-sm leading-none">──▶</span>
+    <button type="button" onclick="openAddElementModal('stock', ${spec.elements.length})" title="${escapeHtml(endTip)}" aria-label="${escapeHtml(endTip)}"
+      class="bench-insert-btn w-6 h-6 rounded-full bg-sky-600/90 hover:bg-sky-500 text-white text-sm font-bold flex items-center justify-center shadow-md cursor-pointer">＋</button>
+  `;
   track.appendChild(endArrow);
 
   // 3. Imaging Environment & Image Plane Card (Star Feature!)
@@ -768,7 +1265,7 @@ function renderBench() {
         ${!ip.auto_focus ? `
           <div>
             <label class="text-[11px] text-slate-400">像面距离 (mm)</label>
-            <input type="number" step="any" class="inp w-full" value="${ip.distance_mm}" onchange="state.spec.image_plane.distance_mm=Number(this.value)" />
+            <input type="number" step="any" class="inp w-full" value="${escapeHtml(ip.distance_mm)}" onchange="state.spec.image_plane.distance_mm=Number(this.value)" />
           </div>
         ` : ""}
       </div>
@@ -779,11 +1276,11 @@ function renderBench() {
         <div class="grid grid-cols-2 gap-1.5">
           <div>
             <label class="text-[11px] text-slate-400">池前空气距 (mm)</label>
-            <input type="number" step="any" class="inp w-full" value="${ch.air_gap_before_mm}" onchange="state.spec.image_plane.chamber.air_gap_before_mm=Number(this.value)" />
+            <input type="number" step="any" class="inp w-full" value="${escapeHtml(ch.air_gap_before_mm)}" onchange="state.spec.image_plane.chamber.air_gap_before_mm=Number(this.value)" />
           </div>
           <div>
             <label class="text-[11px] text-slate-400">皿壁厚度 (mm)</label>
-            <input type="number" step="0.05" class="inp w-full" value="${ch.wall.thickness_mm}" onchange="state.spec.image_plane.chamber.wall.thickness_mm=Number(this.value)" />
+            <input type="number" step="0.05" class="inp w-full" value="${escapeHtml(ch.wall.thickness_mm)}" onchange="state.spec.image_plane.chamber.wall.thickness_mm=Number(this.value)" />
           </div>
         </div>
         <div class="grid grid-cols-2 gap-1.5">
@@ -815,19 +1312,19 @@ function renderBench() {
         </div>
         ${ch.medium === "custom" ? `
           <div class="grid grid-cols-2 gap-1.5">
-            <div><label class="text-[11px] text-slate-400">溶液折射率 nd</label><input type="number" step="0.005" class="inp w-full" value="${ch.custom_medium_nd || 1.45}" onchange="state.spec.image_plane.chamber.custom_medium_nd=Number(this.value)" /></div>
-            <div><label class="text-[11px] text-slate-400">阿贝数 vd(可选)</label><input type="number" step="1" class="inp w-full" value="${ch.custom_medium_vd || ""}" onchange="state.spec.image_plane.chamber.custom_medium_vd=this.value?Number(this.value):null" /></div>
+            <div><label class="text-[11px] text-slate-400">溶液折射率 nd</label><input type="number" step="0.005" class="inp w-full" value="${escapeHtml(ch.custom_medium_nd || 1.45)}" onchange="state.spec.image_plane.chamber.custom_medium_nd=Number(this.value)" /></div>
+            <div><label class="text-[11px] text-slate-400">阿贝数 vd(可选)</label><input type="number" step="1" class="inp w-full" value="${escapeHtml(ch.custom_medium_vd || "")}" onchange="state.spec.image_plane.chamber.custom_medium_vd=this.value?Number(this.value):null" /></div>
           </div>
         ` : ""}
         <div class="grid grid-cols-2 gap-1.5">
-          <div><label class="text-[11px] text-slate-400">皿壁倾斜 tx (°)</label><input type="number" step="0.2" class="inp w-full" value="${ch.wall.tilt_x_deg || 0}" onchange="state.spec.image_plane.chamber.wall.tilt_x_deg=Number(this.value)" /></div>
-          <div><label class="text-[11px] text-slate-400">皿壁倾斜 ty (°)</label><input type="number" step="0.2" class="inp w-full" value="${ch.wall.tilt_y_deg || 0}" onchange="state.spec.image_plane.chamber.wall.tilt_y_deg=Number(this.value)" /></div>
+          <div><label class="text-[11px] text-slate-400">皿壁倾斜 tx (°)</label><input type="number" step="0.2" class="inp w-full" value="${escapeHtml(ch.wall.tilt_x_deg || 0)}" onchange="state.spec.image_plane.chamber.wall.tilt_x_deg=Number(this.value)" /></div>
+          <div><label class="text-[11px] text-slate-400">皿壁倾斜 ty (°)</label><input type="number" step="0.2" class="inp w-full" value="${escapeHtml(ch.wall.tilt_y_deg || 0)}" onchange="state.spec.image_plane.chamber.wall.tilt_y_deg=Number(this.value)" /></div>
         </div>
         <div class="flex items-center justify-between pt-1">
           <label class="flex items-center gap-1 cursor-pointer text-slate-200 text-[11px]">
             <input type="checkbox" ${ip.auto_focus ? "checked" : ""} onchange="state.spec.image_plane.auto_focus=this.checked; renderBench()" /> 液内自动寻焦
           </label>
-          ${!ip.auto_focus ? `<input type="number" step="any" class="inp w-20 text-xs" value="${ch.depth_in_medium_mm}" title="液内深度 mm" onchange="state.spec.image_plane.chamber.depth_in_medium_mm=Number(this.value)" />` : ""}
+          ${!ip.auto_focus ? `<input type="number" step="any" class="inp w-20 text-xs" value="${escapeHtml(ch.depth_in_medium_mm)}" title="液内深度 mm" onchange="state.spec.image_plane.chamber.depth_in_medium_mm=Number(this.value)" />` : ""}
         </div>
       </div>
     ` : ""}
@@ -849,12 +1346,621 @@ function renderBench() {
         <label class="flex items-center gap-1.5 cursor-pointer text-slate-200 text-[11px]">
           <input type="checkbox" ${ip.auto_focus ? "checked" : ""} onchange="state.spec.image_plane.auto_focus=this.checked; renderBench()" /> 液内自动寻焦
         </label>
-        ${!ip.auto_focus ? `<div><label class="text-[11px] text-slate-400">液内深度 (mm)</label><input type="number" step="any" class="inp w-full" value="${ch.depth_in_medium_mm}" onchange="state.spec.image_plane.chamber.depth_in_medium_mm=Number(this.value)" /></div>` : ""}
+        ${!ip.auto_focus ? `<div><label class="text-[11px] text-slate-400">液内深度 (mm)</label><input type="number" step="any" class="inp w-full" value="${escapeHtml(ch.depth_in_medium_mm)}" onchange="state.spec.image_plane.chamber.depth_in_medium_mm=Number(this.value)" /></div>` : ""}
       </div>
     ` : ""}
   `;
   track.appendChild(ipDiv);
+  recordBenchHistory();
+  updateZemaxStaleBadges();
+  updateHuygensSamplingGuardUI();
   syncSpotFieldSelector();
+  scheduleProjectWorkspaceSave();
+  queueFastRail(80);
+}
+
+// The slider moves locally on animation frames; geometric traces use one replaceable request slot.
+const railGet = (id) => document.getElementById(id);
+let fastRailInFlight = false, fastRailQueued = false, fastRailTimer, fastRailVersion = 0;
+let fastRailResult, fastRailScene, fastRailSelected, fastRailDrag, fastRailPan, fastRailView = null, fastRailFrame = 0;
+
+function getFastRailAutoView(data) {
+  const [zmin, zmax] = data.z_bounds;
+  const span = Math.max(1, zmax - zmin);
+  const yHalf = Math.max(1, data.y_max_mm || 1);
+  return { zmin, zmax: zmin + span, yCenter: 0, yHalf };
+}
+
+function getFastRailActiveView(data) {
+  if (fastRailDrag?.view) return fastRailDrag.view;
+  if (fastRailView) return fastRailView;
+  return getFastRailAutoView(data);
+}
+
+function clampFastRailView(view, data) {
+  const auto = getFastRailAutoView(data);
+  const autoSpan = Math.max(1, auto.zmax - auto.zmin);
+  const minSpan = 0.2;
+  const maxSpan = Math.max(20000, autoSpan * 12);
+  let span = Math.min(maxSpan, Math.max(minSpan, view.zmax - view.zmin));
+  const zMid = 0.5 * (view.zmin + view.zmax);
+  const minYHalf = 0.05;
+  const maxYHalf = Math.max(2000, auto.yHalf * 12);
+  const yHalf = Math.min(maxYHalf, Math.max(minYHalf, view.yHalf));
+  const maxYCenter = Math.max(500, auto.yHalf * 8);
+  const yCenter = Math.min(maxYCenter, Math.max(-maxYCenter, view.yCenter || 0));
+  return { zmin: zMid - 0.5 * span, zmax: zMid + 0.5 * span, yCenter, yHalf };
+}
+
+function zoomFastRailAt(factor, anchorZ, anchorY, mode = "both") {
+  const result = fastRailResult;
+  if (!result || result.spec !== state.spec) return;
+  const { data } = result;
+  const cur = getFastRailActiveView(data);
+  const scaleZ = mode === "y" ? 1 : factor;
+  const scaleY = mode === "z" ? 1 : factor;
+  const az = Number.isFinite(anchorZ) ? anchorZ : 0.5 * (cur.zmin + cur.zmax);
+  const ay = Number.isFinite(anchorY) ? anchorY : cur.yCenter;
+  const next = clampFastRailView({
+    zmin: az - (az - cur.zmin) * scaleZ,
+    zmax: az + (cur.zmax - az) * scaleZ,
+    yCenter: ay - (ay - cur.yCenter) * scaleY,
+    yHalf: cur.yHalf * scaleY,
+  }, data);
+  fastRailView = next;
+  drawFastRail();
+}
+
+function resetFastRailView() {
+  fastRailView = null;
+  drawFastRail();
+}
+
+function updateFastRailZoomBadge(view, data) {
+  const badge = railGet("fastRailZoomBadge");
+  if (!badge || !data) return;
+  if (!fastRailView) {
+    badge.textContent = "100%";
+    badge.classList.remove("text-sky-300");
+    return;
+  }
+  const auto = getFastRailAutoView(data);
+  const zZoom = (auto.zmax - auto.zmin) / Math.max(1e-6, view.zmax - view.zmin);
+  const pct = Math.round(zZoom * 100);
+  badge.textContent = pct >= 1000 ? `${zZoom.toFixed(1)}×` : `${pct}%`;
+  badge.classList.add("text-sky-300");
+}
+
+function queueFastRail(delay = 0) {
+  if (!state.spec || !railGet("opticalRailSvg")) return;
+  clearTimeout(fastRailTimer);
+  fastRailVersion++;
+  railGet("fastRailAlign").disabled = true;
+  if (delay) {
+    fastRailQueued = false;
+    fastRailTimer = setTimeout(sendFastRail, delay);
+  } else {
+    sendFastRail();
+  }
+}
+
+async function sendFastRail() {
+  fastRailQueued = true;
+  if (fastRailInFlight) return;
+  fastRailQueued = false;
+  fastRailInFlight = true;
+  const spec = state.spec;
+  const specKey = JSON.stringify(spec);
+  const version = fastRailVersion, drag = fastRailDrag;
+  const canDisplay = () => spec === state.spec && (version === fastRailVersion || (drag && drag === fastRailDrag));
+  try {
+    const response = await fetch("/api/fast-rail/trace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ spec, num_rays: Number(railGet("fastRailPupils").value) }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${response.status}`);
+    if (canDisplay()) {
+      if (fastRailResult && fastRailResult.spec !== spec) fastRailView = null;
+      fastRailResult = { data, spec, version, specKey };
+      if (activeProjectId !== outgoingProjectId) scheduleProjectWorkspaceSave();
+      updateZemaxStaleBadges();
+      drawFastRail();
+    }
+  } catch (e) {
+    if (canDisplay()) railGet("fastRailStatus").textContent = `极速追迹失败：${e.message}`;
+  } finally {
+    fastRailInFlight = false;
+    if (fastRailQueued) sendFastRail();
+  }
+}
+
+const fastRailMm = (value, digits = 2) => Number.isFinite(value) ? value.toFixed(digits) : "—";
+
+function fastRailImageGap(spec) {
+  const ip = spec.image_plane;
+  return ip.chamber?.mode && ip.chamber.mode !== "air" ? [ip.chamber, "depth_in_medium_mm"] : [ip, "distance_mm"];
+}
+
+function fastRailTarget(index) {
+  const spec = state.spec, result = fastRailResult;
+  if (!result || result.spec !== spec) return null;
+  const { elements, image_plane: image } = result.data;
+  if (elements.length !== spec.elements.length || elements.some((el, i) => el.id !== spec.elements[i].id)) return null;
+  if (index < 0 || index > elements.length) return null;
+  const [imageOwner, imageKey] = fastRailImageGap(spec);
+  const el = spec.elements[index];
+  const owner = el || imageOwner, key = el ? "spacing_before_mm" : imageKey;
+  const next = el && (spec.elements[index + 1] || imageOwner);
+  const nextKey = spec.elements[index + 1] ? "spacing_before_mm" : imageKey;
+  const sign = el ? elements[index].propagation_sign : image.propagation_sign;
+  const nextSign = elements[index + 1]?.propagation_sign ?? image.propagation_sign;
+  const ratio = sign * nextSign;
+  const pinned = next && railGet("fastRailMode").value === "single";
+  const before = Number(owner[key] ?? 0), after = Number(next?.[nextKey] ?? 0);
+  return {
+    spec, index, sign, ratio, owner, key, before, next, nextKey, after, pinned,
+    min: pinned && ratio < 0 ? Math.max(0, before - after) : 0,
+    max: pinned && ratio > 0 ? Math.max(0, before + after) : Infinity,
+    affectsImage: !el || (pinned && next === imageOwner),
+    autoFocus: spec.image_plane.auto_focus,
+  };
+}
+
+function setFastRailGap(target, value) {
+  if (!target || target.spec !== state.spec || !Number.isFinite(value)) return false;
+  const gap = Math.min(target.max, Math.max(target.min, value));
+  if (gap === target.owner[target.key]) return false;
+  target.owner[target.key] = gap;
+  if (target.pinned) target.next[target.nextKey] = Math.max(0, target.after - target.ratio * (gap - target.before));
+  if (target.affectsImage) target.spec.image_plane.auto_focus = false;
+  updateZemaxStaleBadges();
+  syncFastRailCarriages();
+  scheduleProjectWorkspaceSave();
+  queueFastRail();
+  return true;
+}
+
+function drawFastRail() {
+  const result = fastRailResult, svg = railGet("opticalRailSvg");
+  if (!result || result.spec !== state.spec || !svg) return;
+  const { data } = result, d = data.diagnostics;
+  const focused = svg.contains(document.activeElement) ? document.activeElement.dataset.railHandle : null;
+  const width = fastRailDrag?.width ?? Math.max(240, svg.clientWidth);
+  const view = getFastRailActiveView(data);
+  const zmin = view.zmin, zmax = view.zmax;
+  const yCenter = view.yCenter || 0, yHalf = Math.max(0.05, view.yHalf);
+  const span = Math.max(0.2, zmax - zmin), margin = 32;
+  const plotW = Math.max(1, width - 2 * margin);
+  const x = z => margin + (z - zmin) * plotW / span;
+  const y = v => 88 - 72 * (v - yCenter) / yHalf;
+  const pos = (item) => item.z.map((z, i) => `${x(z).toFixed(2)},${y(item.y[i]).toFixed(2)}`).join(" ");
+  const line = (z1, z2, yy, color) => `<line x1="${x(z1)}" x2="${x(z2)}" y1="${yy}" y2="${yy}" stroke="${color}"/>`;
+  const zone = (a, b, color, dashed = false) => {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return "";
+    const left = Math.max(margin, x(Math.min(a, b))), right = Math.min(width - margin, x(Math.max(a, b)));
+    return right <= left ? "" : `<rect x="${left}" y="10" width="${right - left}" height="153" fill="${color}"
+      fill-opacity="${dashed ? .05 : .14}" stroke="${color}" stroke-opacity=".65"${dashed ? ' stroke-dasharray="5 4"' : ""}/>`;
+  };
+  const initial = d.initial_bessel, ring = d.ring_zone, relay = d.relayed_bessel;
+  const ringEnd = ring?.next_element_z_mm ?? (data.image_plane.propagation_sign > 0 ? Math.max(zmax, data.z_bounds[1]) : Math.min(zmin, data.z_bounds[0]));
+  const zones = zone(initial?.z_start_mm, initial?.z_end_mm, "#22d3ee")
+    + (ring?.is_ring_at_next_element || ring?.next_element_z_mm == null ? zone(ring?.starts_at_z_mm, ringEnd, "#a78bfa", true) : "")
+    + zone(relay?.z_start_mm, relay?.z_end_mm, "#fbbf24");
+  const rawStep = span / Math.max(3, Math.floor(width / 78));
+  const decade = 10 ** Math.floor(Math.log10(rawStep));
+  const step = ([1, 2, 5, 10].find(n => n * decade >= rawStep) || 10) * decade;
+  const tickDigits = Math.max(0, -Math.floor(Math.log10(step)));
+  let ticks = "";
+  const iStart = Math.ceil(zmin / step), iEnd = Math.floor(zmax / step);
+  for (let i = iStart; i <= iEnd && (i - iStart) < 60; i++) {
+    const at = x(i * step);
+    ticks += `<path d="M${at} 230v7" stroke="#64748b"/><text x="${at}" y="249" text-anchor="middle"
+      fill="#94a3b8">${(i * step).toFixed(tickDigits)}</text>`;
+  }
+  const colors = { marginal: "#38bdf8", mid: "#34d399", near_axis: "#fbbf24", chief: "#94a3b8" };
+  const rays = data.rays.map(r => {
+    const color = colors[r.color_group];
+    return `<polyline points="${pos(r)}" fill="none" stroke="${color}" stroke-width="1.3" opacity="${r.vignetted ? .5 : .85}"
+      ${r.color_group === "chief" ? 'stroke-dasharray="4 4"' : ""}/>
+      ${r.vignetted ? `<circle cx="${x(r.z.at(-1))}" cy="${y(r.y.at(-1))}" r="2.7" fill="#fb7185"/>` : ""}`;
+  }).join("");
+  const handle = (i, at, name, color) => {
+    const yy = 176 + 17 * (i % 3);
+    const labelLeft = at + 115 > width;
+    return `<path d="M${at} 163V230" stroke="${color}" stroke-opacity=".35"/>
+      <g data-rail-handle="${i}" tabindex="0" role="button" aria-label="${escapeHtml(name)}">
+        <title>${escapeHtml(name)}（方向键微调）</title>
+        <rect x="${at - 14}" y="${yy - 4}" width="28" height="16" rx="4" fill="#1e293b" stroke="${color}"/>
+        <path d="M${at - 5} ${yy}v8m5-8v8m5-8v8" stroke="${color}"/>
+        <text data-rail-label class="rail-label" pointer-events="none" x="${at + (labelLeft ? -17 : 17)}" y="${yy + 8}"
+          text-anchor="${labelLeft ? "end" : "start"}" fill="${color}"></text>
+      </g>`;
+  };
+  const opticShapes = data.elements.map((el, i) => {
+    const color = el.bypassed ? "#f59e0b" : (el.kind === "axicon" ? "#67e8f9" : el.kind === "mirror" ? "#e2e8f0" : "#93c5fd");
+    const dash = el.bypassed ? ' stroke-dasharray="4 3"' : "";
+    const fillOp = el.bypassed ? ".05" : ".15";
+    const groupOp = el.bypassed ? ' opacity="0.45"' : "";
+    return `<g data-rail-slot="${i}"${groupOp}>
+      ${el.polygon ? `<polygon points="${pos(el.polygon)}" fill="${color}" fill-opacity="${fillOp}"/>` : ""}
+      ${el.surfaces.map(s => `<polyline points="${pos(s)}" fill="none" stroke="${color}" stroke-width="1.5"${dash}/>`).join("")}
+      </g>`;
+  }).join("");
+  const opticHandles = data.elements.map((el, i) => {
+    const color = el.kind === "axicon" ? "#67e8f9" : el.kind === "mirror" ? "#e2e8f0" : "#93c5fd";
+    return `<g data-rail-slot="${i}">${handle(i, x(el.z_start_mm), el.name, color)}</g>`;
+  }).join("");
+  const image = data.image_plane, ix = x(image.z_mm);
+  const lastEndZ = Number.isFinite(d.last_element_z_end_mm) ? d.last_element_z_end_mm : null;
+  const relayMidZ = (Number.isFinite(relay?.z_start_mm) && Number.isFinite(relay?.z_end_mm))
+    ? 0.5 * (relay.z_start_mm + relay.z_end_mm) : null;
+  const relayMidWd = Number.isFinite(relay?.mid_wd_mm) ? relay.mid_wd_mm : null;
+  const bestZ = Number.isFinite(d.best_focus_z_mm) ? d.best_focus_z_mm : null;
+  const bestWd = Number.isFinite(d.best_focus_wd_mm) ? d.best_focus_wd_mm : null;
+  const useRelayFocus = Boolean(d.has_axicon && relayMidZ != null && relayMidWd != null);
+  const targetFocusZ = useRelayFocus ? relayMidZ : bestZ;
+  const targetFocusWd = useRelayFocus ? relayMidWd : bestWd;
+  const focusLabelPrefix = useRelayFocus ? "焦区中点" : "几何焦点";
+
+  const fx = targetFocusZ != null ? x(targetFocusZ) : null;
+  const fy = y(0);
+  let cross = "";
+  let focusOverlay = "";
+  if (bestZ != null) {
+    const bfx = x(bestZ);
+    if (bfx >= margin && bfx <= width - margin) {
+      cross = `<line x1="${bfx}" x2="${bfx}" y1="10" y2="162" stroke="#fde68a" stroke-opacity=".45" stroke-dasharray="3 3"/>
+        <path d="M${bfx} ${fy - 16}v32m-7-16h14" stroke="#fde68a" stroke-width="1.5"><title>最佳几何焦点 Z ${fastRailMm(bestZ)} mm · 距末件 ${fastRailMm(bestWd)} mm</title></path>`;
+    }
+  }
+  if (targetFocusZ != null && targetFocusWd != null && fx != null) {
+    const pillText = `${focusLabelPrefix} Z ${fastRailMm(targetFocusZ)} · 距末件 ${fastRailMm(targetFocusWd)} mm`;
+    const pillW = Math.max(138, pillText.length * 6.3 + 16);
+    if (fx >= margin && fx <= width - margin) {
+      const markerLine = useRelayFocus
+        ? `<line x1="${fx}" x2="${fx}" y1="10" y2="162" stroke="#fbbf24" stroke-opacity=".65" stroke-dasharray="4 3"/>`
+        : "";
+      const pillX = Math.min(width - margin - pillW, Math.max(margin, fx - pillW / 2));
+      focusOverlay += `${markerLine}
+        <g pointer-events="none">
+          <rect x="${pillX.toFixed(1)}" y="11" width="${pillW.toFixed(1)}" height="17" rx="4" fill="#0f172a" fill-opacity=".88" stroke="#fbbf24" stroke-opacity=".85" stroke-width="1"/>
+          <text x="${(pillX + pillW / 2).toFixed(1)}" y="22.5" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeHtml(pillText)}</text>
+        </g>`;
+    } else {
+      const isRight = fx > width - margin;
+      const offText = isRight ? `${pillText} →` : `← ${pillText}`;
+      const offW = Math.max(146, offText.length * 6.3 + 16);
+      const offX = isRight ? (width - margin - offW) : margin;
+      focusOverlay += `<g pointer-events="none">
+        <rect x="${offX.toFixed(1)}" y="11" width="${offW.toFixed(1)}" height="17" rx="4" fill="#0f172a" fill-opacity=".9" stroke="#fbbf24" stroke-opacity=".8" stroke-dasharray="3 2"/>
+        <text x="${(offX + offW / 2).toFixed(1)}" y="22.5" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeHtml(offText)}</text>
+      </g>`;
+    }
+    if (lastEndZ != null) {
+      const lx = x(lastEndZ);
+      const x1 = Math.max(margin, Math.min(width - margin, Math.min(lx, fx)));
+      const x2 = Math.max(margin, Math.min(width - margin, Math.max(lx, fx)));
+      const dimSpanPx = x2 - x1;
+      if (dimSpanPx >= 24) {
+        const dimY = 152;
+        const dimLabel = `距末件 ${fastRailMm(targetFocusWd)} mm`;
+        const lblW = Math.max(72, dimLabel.length * 6.2 + 12);
+        const showLabel = dimSpanPx >= lblW + 10;
+        const midX = (x1 + x2) / 2;
+        focusOverlay += `<g pointer-events="none">
+          <line x1="${x1.toFixed(1)}" x2="${x2.toFixed(1)}" y1="${dimY}" y2="${dimY}" stroke="#fbbf24" stroke-width="1.2" stroke-opacity=".9"/>
+          <path d="M${x1.toFixed(1)} ${dimY - 4}v8M${x2.toFixed(1)} ${dimY - 4}v8" stroke="#fbbf24" stroke-width="1.2"/>
+          ${showLabel ? `<rect x="${(midX - lblW / 2).toFixed(1)}" y="${dimY - 8}" width="${lblW.toFixed(1)}" height="15" rx="3" fill="#0b1324" fill-opacity=".92" stroke="#fbbf24" stroke-opacity=".45"/>
+          <text x="${midX.toFixed(1)}" y="${dimY + 2.8}" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeHtml(dimLabel)}</text>` : ""}
+        </g>`;
+      }
+    }
+  }
+  const axisY = y(0);
+  const axisLine = axisY >= 8 && axisY <= 164 ? `<line x1="${margin}" x2="${width - margin}" y1="${axisY}" y2="${axisY}" stroke="#334155"/>` : "";
+  svg.setAttribute("viewBox", `0 0 ${width} 256`);
+  svg.innerHTML = `<defs>
+      <clipPath id="fastRailPlotClip"><rect x="${margin}" y="8" width="${plotW}" height="156"/></clipPath>
+      <clipPath id="fastRailTrackClip"><rect x="0" y="160" width="${width}" height="96"/></clipPath>
+    </defs>
+    <g font-size="10">
+      <g clip-path="url(#fastRailPlotClip)">
+        ${zones}${axisLine}
+        ${data.chamber_surfaces.map(s => `<polyline points="${pos(s)}" fill="none" stroke="#a78bfa" stroke-width="1.5"/>`).join("")}
+        ${opticShapes}${rays}${cross}${focusOverlay}
+        <g data-rail-slot="${data.elements.length}"><path d="M${ix} 10V163" stroke="#f0abfc" stroke-dasharray="5 4"/></g>
+      </g>
+      <g clip-path="url(#fastRailTrackClip)">
+        <line x1="${margin}" x2="${width - margin}" y1="230" y2="230" stroke="#64748b"/>
+        ${ticks}
+        <text x="${width - 3}" y="249" text-anchor="end" fill="#94a3b8">mm</text>
+        ${opticHandles}
+        <g data-rail-slot="${data.elements.length}">${handle(data.elements.length, ix, "像面 IMA", "#f0abfc")}</g>
+      </g>
+    </g>`;
+  const slotCount = data.elements.length + 1;
+  const slotsByIndex = Array.from({ length: slotCount }, (_, i) => [...svg.querySelectorAll(`[data-rail-slot="${i}"]`)]);
+  fastRailScene = {
+    width, margin, plotW, view, bounds: [zmin, zmax],
+    mmPerUnit: span / plotW,
+    yMmPerUnit: yHalf / 72,
+    slotsByIndex,
+    slots: slotsByIndex.map(list => list[list.length - 1]).filter(Boolean),
+  };
+  updateFastRailZoomBadge(view, data);
+  railGet("fastRailAxiconLegend")?.classList.toggle("hidden", !d.has_axicon);
+  if (focused != null) svg.querySelector(`[data-rail-handle="${focused}"]`)?.focus({ preventScroll: true });
+  syncFastRailCarriages();
+
+  const focusBox = railGet("fastRailFocusReadout");
+  if (focusBox) {
+    const chips = [];
+    const lastIdxNum = data.elements.length;
+    const lastTag = lastIdxNum > 0
+      ? `末元件 L${lastIdxNum}${d.last_element_name ? ` (${d.last_element_name})` : ""} 出射面`
+      : "参考原点";
+    if (lastEndZ != null) {
+      chips.push(`<span class="inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-0.5 text-slate-300 border border-slate-800">${escapeHtml(lastTag)} <b class="text-sky-300">Z ${fastRailMm(lastEndZ)} mm</b></span>`);
+    }
+    if (useRelayFocus) {
+      const z1 = Math.min(relay.z_start_mm, relay.z_end_mm);
+      const z2 = Math.max(relay.z_start_mm, relay.z_end_mm);
+      const wd1 = Math.min(relay.start_wd_mm, relay.end_wd_mm);
+      const wd2 = Math.max(relay.start_wd_mm, relay.end_wd_mm);
+      chips.push(`<span class="inline-flex items-center gap-1 rounded bg-amber-500/10 px-2 py-0.5 text-amber-200 border border-amber-400/40">中继贝塞尔焦区 <b>Z ${fastRailMm(z1)}–${fastRailMm(z2)} mm</b> · 距末件 <b>${fastRailMm(wd1)}–${fastRailMm(wd2)} mm</b>（中点 ${fastRailMm(relayMidWd)} / 跨度 ${fastRailMm(relay.span_mm)} mm）</span>`);
+      if (bestZ != null && bestWd != null) {
+        chips.push(`<span class="inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-0.5 text-slate-300 border border-slate-800">最佳焦点 <b class="text-amber-200">Z ${fastRailMm(bestZ)} mm</b> · 距末件 <b class="text-amber-200">${fastRailMm(bestWd)} mm</b></span>`);
+      }
+    } else if (bestZ != null && bestWd != null) {
+      chips.push(`<span class="inline-flex items-center gap-1 rounded bg-amber-500/10 px-2 py-0.5 text-amber-200 border border-amber-400/40">几何最佳焦点 <b>Z ${fastRailMm(bestZ)} mm</b> · 距末元件 <b>${fastRailMm(bestWd)} mm</b></span>`);
+      const mWd = d.marginal_wd_mm, pWd = d.paraxial_wd_mm;
+      if (Number.isFinite(mWd) && Number.isFinite(pWd) && Math.abs(mWd - pWd) >= 0.05) {
+        chips.push(`<span class="inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-0.5 text-slate-300 border border-slate-800">近轴距末件 <b class="text-amber-300">${fastRailMm(pWd)} mm</b> · 边缘距末件 <b class="text-sky-300">${fastRailMm(mWd)} mm</b></span>`);
+      }
+    } else {
+      chips.push(`<span class="inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-0.5 text-slate-400 border border-slate-800">未见实焦点（发散或准直出射）</span>`);
+    }
+    if (targetFocusZ != null && Number.isFinite(image.z_mm)) {
+      const defocus = image.propagation_sign * (image.z_mm - targetFocusZ);
+      const signStr = defocus >= 0 ? "+" : "";
+      const cls = Math.abs(defocus) <= 0.05 ? "text-emerald-300 border-emerald-500/40 bg-emerald-500/10" : "text-fuchsia-200 border-fuchsia-400/35 bg-fuchsia-500/10";
+      chips.push(`<span class="inline-flex items-center gap-1 rounded px-2 py-0.5 border ${cls}">像面 IMA Z ${fastRailMm(image.z_mm)} mm（距焦 ${signStr}${fastRailMm(defocus)} mm）</span>`);
+    }
+    focusBox.innerHTML = chips.join("");
+  }
+
+  const status = [d.status_text];
+  if (bestZ != null && !d.has_axicon) status[0] = `最佳焦点 Z ${fastRailMm(bestZ)} mm（距末件 ${fastRailMm(bestWd)} mm）`;
+  if (initial?.length_mm != null) status.push(`初始贝塞尔跨度 ${fastRailMm(initial.length_mm)} mm`);
+  if (ring?.ring_mean_r_mm != null) status.push(`下一元件环半径 ${fastRailMm(ring.ring_inner_r_mm)}–${fastRailMm(ring.ring_outer_r_mm)} mm`);
+  if (relay?.span_mm != null) status.push(`中继跨度 ${fastRailMm(relay.span_mm)} mm · 中点 Z ${fastRailMm(relayMidZ)} / 距末件 ${fastRailMm(relay.mid_wd_mm)} mm`);
+  if (d.approx_glasses.length) status.push(`近似折射率：${d.approx_glasses.join("、")}`);
+  const hud = railGet("fastRailStatus");
+  hud.textContent = [...status, `${fastRailMm(d.elapsed_ms, 1)} ms`].join(" ｜ ");
+  hud.classList.toggle("text-amber-300", d.vignetted_count > 0);
+  railGet("fastRailAlign").disabled = result.version !== fastRailVersion
+    || !Number.isFinite(relay?.mid_wd_mm ?? d.best_focus_wd_mm);
+}
+
+function syncFastRailCarriages() {
+  if (!fastRailScene || fastRailResult.spec !== state.spec) return;
+  const { data } = fastRailResult, spec = state.spec;
+  const { image_plane: image, elements } = data;
+  if (elements.length !== spec.elements.length || elements.some((el, i) => el.id !== spec.elements[i].id)) return;
+  const [imageOwner, imageKey] = fastRailImageGap(spec);
+  const selected = fastRailSelected === null ? elements.length : elements.findIndex(el => el.id === fastRailSelected);
+  let delta = 0, selectedZ;
+  const slotGroups = fastRailScene.slotsByIndex || fastRailScene.slots.map(s => [s]);
+  slotGroups.forEach((group, i) => {
+    const el = elements[i], ima = !el;
+    delta += ima ? image.propagation_sign * (Number(imageOwner[imageKey] ?? 0) - image.distance_mm)
+      : el.propagation_sign * (Number(spec.elements[i].spacing_before_mm ?? 0) - el.spacing_before_mm);
+    const z = (ima ? image.z_mm : el.z_start_mm) + delta;
+    const tx = delta / fastRailScene.mmPerUnit;
+    group.forEach(node => node.setAttribute("transform", `translate(${tx} 0)`));
+    const handleGroup = group[group.length - 1];
+    const lbl = handleGroup?.querySelector("[data-rail-label]");
+    if (lbl) lbl.textContent = `${ima ? "IMA" : "L" + (i + 1)}: ${fastRailMm(z, 1)}mm`;
+    const rect = handleGroup?.querySelector("rect");
+    if (rect) rect.setAttribute("fill", i === selected ? "#0369a1" : "#1e293b");
+    if (i === selected) selectedZ = z;
+  });
+  const target = selected >= 0 ? fastRailTarget(selected) : null;
+  const gap = railGet("fastRailGap"), range = railGet("fastRailRange"), step = railGet("fastRailStep").value;
+  railGet("fastRailSelection").textContent = !target ? "选择一个滑块"
+    : `${elements[selected]?.name ?? "像面 IMA"} · Z ${fastRailMm(selectedZ, 3)} mm`;
+  railGet("fastRailTuneLabel").textContent = selected === elements.length && target ? "像面间距" : "前间距";
+  gap.disabled = range.disabled = !target;
+  if (!target) return;
+  gap.step = range.step = step;
+  gap.min = range.min = target.min;
+  gap.max = Number.isFinite(target.max) ? target.max : "";
+  if (document.activeElement !== range || range.value === "") {
+    range.max = Number.isFinite(target.max) ? target.max : Math.max(50, Math.ceil(target.before*1.5),
+      Math.ceil((fastRailScene.bounds[1]-fastRailScene.bounds[0])/2));
+  }
+  gap.value = Number(target.before.toFixed(6));
+  range.value = target.before;
+}
+
+function initFastRail() {
+  const svg = railGet("opticalRailSvg");
+  if (!svg) return;
+  const select = (event) => {
+    const handle = event.target.closest("[data-rail-handle]");
+    if (!handle) return null;
+    const index = Number(handle.dataset.railHandle), target = fastRailTarget(index);
+    if (target) {
+      fastRailSelected = state.spec.elements[index]?.id ?? null;
+      syncFastRailCarriages();
+    }
+    return target;
+  };
+  const applyPointer = (drag) => {
+    const delta = (drag.clientX - drag.startX)*drag.mmPerPixel*drag.target.sign;
+    setFastRailGap(drag.target, Math.round((drag.target.before+delta)*1000)/1000);
+  };
+  svg.addEventListener("pointerdown", event => {
+    if (!fastRailScene || fastRailDrag || fastRailPan) return;
+    const isMiddle = event.button === 1;
+    const isLeft = event.button === 0;
+    if (!isLeft && !isMiddle) return;
+    const target = isLeft ? select(event) : null;
+    if (target) {
+      const { width, view, bounds, mmPerUnit } = fastRailScene;
+      fastRailDrag = { target, width, view, bounds, pointer: event.pointerId, startX: event.clientX,
+        clientX: event.clientX, mmPerPixel: mmPerUnit * width / Math.max(1, svg.getBoundingClientRect().width), moved: false };
+      svg.setPointerCapture(event.pointerId);
+      event.preventDefault();
+      return;
+    }
+    // Pan canvas on blank-area left drag or anywhere middle-mouse drag
+    const rect = svg.getBoundingClientRect();
+    const { width, view, mmPerUnit, yMmPerUnit } = fastRailScene;
+    const pxScaleX = width / Math.max(1, rect.width);
+    const pxScaleY = 256 / Math.max(1, rect.height);
+    fastRailPan = {
+      pointer: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startView: { ...view },
+      mmPerPxX: mmPerUnit * pxScaleX,
+      mmPerPxY: yMmPerUnit * pxScaleY,
+    };
+    svg.classList.add("is-panning");
+    svg.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  svg.addEventListener("pointermove", event => {
+    const pan = fastRailPan;
+    if (pan && pan.pointer === event.pointerId) {
+      const dx = event.clientX - pan.startX;
+      const dy = event.clientY - pan.startY;
+      const dz = -dx * pan.mmPerPxX;
+      const dyMm = dy * pan.mmPerPxY;
+      const result = fastRailResult;
+      if (result && result.spec === state.spec) {
+        fastRailView = clampFastRailView({
+          zmin: pan.startView.zmin + dz,
+          zmax: pan.startView.zmax + dz,
+          yCenter: (pan.startView.yCenter || 0) + dyMm,
+          yHalf: pan.startView.yHalf,
+        }, result.data);
+        if (!fastRailFrame) {
+          fastRailFrame = requestAnimationFrame(() => {
+            fastRailFrame = 0;
+            drawFastRail();
+          });
+        }
+      }
+      return;
+    }
+    const drag = fastRailDrag;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    drag.clientX = event.clientX;
+    drag.moved ||= Math.abs(drag.clientX - drag.startX) >= 1;
+    if (drag.moved && !fastRailFrame) {
+      fastRailFrame = requestAnimationFrame(() => {
+        fastRailFrame = 0;
+        if (fastRailDrag === drag) applyPointer(drag);
+      });
+    }
+  });
+  const finish = (event) => {
+    if (fastRailPan && fastRailPan.pointer === event.pointerId) {
+      cancelAnimationFrame(fastRailFrame);
+      fastRailFrame = 0;
+      fastRailPan = null;
+      svg.classList.remove("is-panning");
+      drawFastRail();
+      return;
+    }
+    const drag = fastRailDrag;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    cancelAnimationFrame(fastRailFrame);
+    fastRailFrame = 0;
+    if (drag.moved && drag.target.spec === state.spec) {
+      if (event.type === "pointerup") {
+        drag.clientX = event.clientX;
+        applyPointer(drag);
+      } else {
+        const t = drag.target;
+        t.owner[t.key] = t.before;
+        if (t.pinned) t.next[t.nextKey] = t.after;
+        t.spec.image_plane.auto_focus = t.autoFocus;
+      }
+      fastRailDrag = null;
+      renderBench();
+      return;
+    }
+    fastRailDrag = null;
+    drawFastRail();
+  };
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) svg.addEventListener(name, finish);
+  svg.addEventListener("wheel", event => {
+    if (!fastRailScene || fastRailDrag) return;
+    event.preventDefault();
+    const rect = svg.getBoundingClientRect();
+    const { width, margin, plotW, view } = fastRailScene;
+    const svgX = (event.clientX - rect.left) * width / Math.max(1, rect.width);
+    const svgY = (event.clientY - rect.top) * 256 / Math.max(1, rect.height);
+    const anchorZ = view.zmin + ((svgX - margin) / plotW) * (view.zmax - view.zmin);
+    const anchorY = (view.yCenter || 0) + ((88 - svgY) / 72) * view.yHalf;
+    const factor = event.deltaY < 0 ? 1 / 1.2 : 1.2;
+    const mode = event.shiftKey ? "z" : event.altKey ? "y" : "both";
+    zoomFastRailAt(factor, anchorZ, anchorY, mode);
+  }, { passive: false });
+  svg.addEventListener("dblclick", event => {
+    if (event.target.closest("[data-rail-handle]")) return;
+    resetFastRailView();
+  });
+  railGet("fastRailZoomIn")?.addEventListener("click", () => zoomFastRailAt(1 / 1.35));
+  railGet("fastRailZoomOut")?.addEventListener("click", () => zoomFastRailAt(1.35));
+  railGet("fastRailZoomReset")?.addEventListener("click", () => resetFastRailView());
+  svg.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "Enter", " "].includes(event.key)) return;
+    const target = select(event);
+    if (!target) return;
+    event.preventDefault();
+    if (event.key.startsWith("Arrow")) {
+      const delta = Number(railGet("fastRailStep").value)*(event.key === "ArrowRight" ? 1 : -1);
+      if (setFastRailGap(target, target.before+target.sign*delta)) renderBench();
+    }
+  });
+  const selectedTarget = () => fastRailTarget(fastRailSelected === null
+    ? state.spec.elements.length : state.spec.elements.findIndex(el => el.id === fastRailSelected));
+  const gap = railGet("fastRailGap"), range = railGet("fastRailRange");
+  gap.addEventListener("change", () => {
+    if (gap.value && setFastRailGap(selectedTarget(), Number(gap.value))) renderBench();
+    else syncFastRailCarriages();
+  });
+  range.addEventListener("input", () => setFastRailGap(selectedTarget(), Number(range.value)));
+  range.addEventListener("change", () => renderBench());
+  railGet("fastRailPupils").addEventListener("change", () => queueFastRail());
+  railGet("fastRailMode").addEventListener("change", syncFastRailCarriages);
+  railGet("fastRailStep").addEventListener("change", syncFastRailCarriages);
+  railGet("benchTrack").addEventListener("change", () => {
+    scheduleProjectWorkspaceSave();
+    updateZemaxStaleBadges();
+    queueFastRail(80);
+  });
+  railGet("fastRailAlign").addEventListener("click", () => {
+    const result = fastRailResult;
+    if (!result || result.spec !== state.spec || result.version !== fastRailVersion) return;
+    const d = result.data.diagnostics;
+    const wd = d.relayed_bessel?.mid_wd_mm ?? d.best_focus_wd_mm;
+    if (!Number.isFinite(wd)) return;
+    const [owner, key] = fastRailImageGap(state.spec);
+    const offset = result.data.image_plane.propagation_sign*(d.image_plane_z_mm-d.last_element_z_end_mm)
+      - result.data.image_plane.distance_mm;
+    state.spec.image_plane.distance_mm = Math.max(0, wd);
+    owner[key] = Math.max(0, wd-offset);
+    state.spec.image_plane.auto_focus = false;
+    renderBench();
+  });
+  new ResizeObserver(() => { if (!fastRailDrag) drawFastRail(); }).observe(svg);
 }
 
 function updateSourceWaves(str) {
@@ -883,9 +1989,154 @@ function setChamberMode(mode) {
   refreshAllSweepAxes();
 }
 
+let benchUndoStack = [];
+let benchRedoStack = [];
+let benchHistoryApplying = false;
+
+function updateBenchHistoryButtons() {
+  const u = byId("btnBenchUndo");
+  const r = byId("btnBenchRedo");
+  if (u) u.disabled = benchUndoStack.length <= 1;
+  if (r) r.disabled = benchRedoStack.length === 0;
+}
+
+function resetBenchHistory() {
+  benchUndoStack = state.spec ? [JSON.stringify(state.spec)] : [];
+  benchRedoStack = [];
+  updateBenchHistoryButtons();
+}
+
+function recordBenchHistory() {
+  if (!state.spec || benchHistoryApplying) return;
+  const snap = JSON.stringify(state.spec);
+  if (restoringProject) {
+    benchUndoStack = [snap];
+    benchRedoStack = [];
+    updateBenchHistoryButtons();
+    return;
+  }
+  if (benchUndoStack.length && benchUndoStack[benchUndoStack.length - 1] === snap) {
+    updateBenchHistoryButtons();
+    return;
+  }
+  benchUndoStack.push(snap);
+  if (benchUndoStack.length > 40) benchUndoStack.shift();
+  benchRedoStack = [];
+  updateBenchHistoryButtons();
+}
+
+function undoBenchEdit() {
+  if (benchUndoStack.length <= 1) return;
+  const cur = benchUndoStack.pop();
+  benchRedoStack.push(cur);
+  const prev = benchUndoStack[benchUndoStack.length - 1];
+  benchHistoryApplying = true;
+  try {
+    state.spec = JSON.parse(prev);
+    renderBench();
+    refreshAllSweepAxes();
+    syncChromRangeFromSource();
+  } finally {
+    benchHistoryApplying = false;
+    updateBenchHistoryButtons();
+  }
+}
+
+function redoBenchEdit() {
+  if (!benchRedoStack.length) return;
+  const next = benchRedoStack.pop();
+  benchUndoStack.push(next);
+  benchHistoryApplying = true;
+  try {
+    state.spec = JSON.parse(next);
+    renderBench();
+    refreshAllSweepAxes();
+    syncChromRangeFromSource();
+  } finally {
+    benchHistoryApplying = false;
+    updateBenchHistoryButtons();
+  }
+}
+
+document.addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) return;
+  const k = e.key.toLowerCase();
+  if (k === "z" && !e.shiftKey) {
+    if (benchUndoStack.length > 1) { e.preventDefault(); undoBenchEdit(); }
+  } else if (k === "y" || (k === "z" && e.shiftKey)) {
+    if (benchRedoStack.length > 0) { e.preventDefault(); redoBenchEdit(); }
+  }
+});
+
+function updateHuygensSamplingGuardUI() {
+  const banner = byId("huygensGuardBanner");
+  const form = byId("zHuygensForm");
+  if (!banner || !form || !state.spec) return;
+  const els = (state.spec.elements || []).filter(el => !el.bypassed);
+  const waves = state.spec.source?.wavelengths_um || [0.532];
+  const wi = Math.max(0, Math.min(waves.length - 1, Number(byId("zHuygensWave")?.value || 1) - 1));
+  const waveUm = Math.max(0.05, Number(waves[wi] || 0.532));
+  const halfApMm = (state.spec.source?.aperture_type === "EPD" && Number(state.spec.source?.aperture_value) > 0)
+    ? Number(state.spec.source.aperture_value) / 2 : 1.0;
+
+  let hasAxicon = false;
+  let maxCycles = 0;
+  for (const el of els) {
+    if (el.kind === "axicon") {
+      hasAxicon = true;
+      const deg = Number(el.params?.base_angle_deg || 5);
+      const a1 = Math.abs(Math.tan(deg * Math.PI / 180));
+      maxCycles = Math.max(maxCycles, 0.46 * (halfApMm * 1000 / waveUm) * a1);
+    }
+    for (const seg of (el.surfaces || [])) {
+      const a1 = Math.abs(Number(seg.asphere_coeffs?.a1 ?? seg.asphere_coeffs?.["1"] ?? 0));
+      if (seg.surf_type === "oddasph" && a1 > 1e-5) {
+        hasAxicon = true;
+        maxCycles = Math.max(maxCycles, 0.46 * (halfApMm * 1000 / waveUm) * a1);
+      }
+    }
+  }
+  if (!hasAxicon) {
+    banner.classList.add("hidden");
+    banner.textContent = "";
+    return;
+  }
+  const pupil = Number(form.elements.pupil_sampling?.value || 64);
+  const img = Number(form.elements.image_sampling?.value || 128);
+  const delta = Number(form.elements.image_delta_um?.value || 0);
+  const reqGrid = Math.max(32, 4 * maxCycles);
+  let minP = 32;
+  for (const c of [32, 64, 128, 256]) { minP = c; if (c >= reqGrid) break; }
+  const warns = [];
+  if (pupil < minP) {
+    warns.push(`轴锥镜半光瞳相位约 N_λ≈${maxCycles.toFixed(1)} 周期，建议光瞳采样 ≥ ${minP}×${minP}（当前 ${pupil}×${pupil} 可能发生 Nyquist 混叠）。`);
+  }
+  if (reqGrid > 256) {
+    warns.push(`4·N_λ≈${Math.round(reqGrid)} > 256，即便 256×256 也接近采样极限，建议缩小入瞳或结合解析波动核验。`);
+  }
+  if (delta > 0 && img * delta < 50) {
+    warns.push(`当前 PSF 窗口仅 ${(img * delta).toFixed(1)} µm（< 50 µm），未归一化模式下易触发 Zemax Strehl 校准量级跳变，建议 ≥ 50 µm（如 256 × 0.2 µm）。`);
+  }
+  if (!warns.length) {
+    banner.classList.add("hidden");
+    banner.textContent = "";
+  } else {
+    banner.textContent = "⚠ " + warns.join(" ");
+    banner.classList.remove("hidden");
+  }
+}
+
 function toggleFlip(idx) {
   state.spec.elements[idx].flipped = !state.spec.elements[idx].flipped;
   renderBench();
+}
+
+function toggleBypass(idx) {
+  state.spec.elements[idx].bypassed = !state.spec.elements[idx].bypassed;
+  renderBench();
+  refreshAllSweepAxes();
 }
 
 function setStop(idx, checked) {
@@ -909,14 +2160,65 @@ function removeElement(idx) {
 }
 
 // ---------- Add Element Modal & Catalog ----------
-function openAddElementModal(tab) {
+function openAddElementModal(tab, insertIndex = null) {
+  const els = state.spec?.elements || [];
+  if (typeof insertIndex === "number" && Number.isInteger(insertIndex) && insertIndex >= 0 && insertIndex <= els.length) {
+    state.pendingInsertIndex = insertIndex;
+  } else {
+    state.pendingInsertIndex = null;
+  }
+  const hintEl = document.getElementById("addModalInsertHint");
+  if (hintEl) {
+    if (state.pendingInsertIndex === null) {
+      hintEl.classList.add("hidden");
+      hintEl.textContent = "";
+    } else {
+      const idx = state.pendingInsertIndex;
+      let label;
+      if (els.length === 0) label = "插入位置：光源 与 像面 之间";
+      else if (idx === 0) label = "插入位置：光源 与 第 1 件 之间";
+      else if (idx >= els.length) label = `插入位置：第 ${els.length} 件 之后`;
+      else label = `插入位置：第 ${idx} 件 与 第 ${idx + 1} 件 之间`;
+      hintEl.textContent = label;
+      hintEl.classList.remove("hidden");
+    }
+  }
   document.getElementById("addModal").classList.remove("hidden");
   switchAddTab(tab || "stock");
-  if (tab === "stock") searchCatalog();
+  if ((tab || "stock") === "stock") searchCatalog();
 }
 
 function closeAddElementModal() {
+  state.pendingInsertIndex = null;
   document.getElementById("addModal").classList.add("hidden");
+}
+
+function insertElementToBench(el) {
+  const els = state.spec.elements;
+  const targetIdx = (typeof state.pendingInsertIndex === "number" && state.pendingInsertIndex >= 0 && state.pendingInsertIndex <= els.length)
+    ? state.pendingInsertIndex
+    : els.length;
+  if (targetIdx === 0) {
+    el.spacing_before_mm = 0;
+    if (els.length > 0 && Number(els[0].spacing_before_mm || 0) <= 0) {
+      els[0].spacing_before_mm = 25;
+    }
+  } else if (targetIdx < els.length) {
+    const nextGap = Number(els[targetIdx].spacing_before_mm || 0);
+    if (nextGap > 2) {
+      const half = Math.round((nextGap / 2) * 100) / 100;
+      el.spacing_before_mm = half;
+      els[targetIdx].spacing_before_mm = Math.round((nextGap - half) * 100) / 100;
+    } else {
+      el.spacing_before_mm = 25;
+    }
+  } else {
+    el.spacing_before_mm = els.length === 0 ? 0 : 25;
+  }
+  els.splice(targetIdx, 0, el);
+  closeAddElementModal();
+  renderBench();
+  refreshAllSweepAxes();
 }
 
 function switchAddTab(tab) {
@@ -991,15 +2293,72 @@ function refreshVendorOptions(cat) {
   const vSel = document.getElementById("catVendor");
   if (!vSel || !Array.isArray(cat.vendors)) return;
   const prev = vSel.value || "all";
-  vSel.innerHTML = `<option value="all">全部厂商 (${cat.vendors.length})</option>` + cat.vendors.map(v =>
-    `<option value="${escapeHtml(v.vendor)}">${escapeHtml(v.vendor)} (${v.supported})</option>`
-  ).join("");
+  vSel.replaceChildren(makeOption("all", `全部厂商 (${cat.vendors.length})`),
+    ...cat.vendors.map(v => makeOption(v.vendor, `${v.vendor} (${v.supported})`)));
   if (Array.from(vSel.options).some(o => o.value === prev)) vSel.value = prev;
 }
 
-async function uploadCatalogZmf(inp) {
+function _isSafeHttpUrl(u) {
+  if (typeof u !== "string" || !/^https?:\/\//i.test(u)) return false;
+  try {
+    const url = new URL(u);
+    return !!url.hostname && !url.username && !url.password;
+  } catch { return false; }
+}
+
+function triggerQuickCatalogUpload(status) {
+  let input = document.getElementById("quickCatalogFileInput");
+  if (!input) {
+    input = document.createElement("input");
+    input.id = "quickCatalogFileInput";
+    input.type = "file";
+    input.accept = ".zmx,.zmf,.zip";
+    input.className = "hidden";
+    document.body.appendChild(input);
+  }
+  input.value = "";
+  input.onchange = () => uploadCatalogZmf(input, status);
+  input.click();
+}
+
+function renderDownloadAssist(parent, entries, standalone = false) {
+  if (!parent || !Array.isArray(entries)) return;
+  const valid = entries.filter(e => _isSafeHttpUrl(e?.product_url)).slice(0, 3);
+  if (!valid.length) return;
+  const card = document.createElement("div");
+  card.className = "mt-2 p-2 rounded-lg bg-slate-900 border border-sky-700/60 space-y-2 text-xs";
+  card.textContent = "官网模型辅助导入（该页面需浏览器直接下载）";
+  for (const e of valid) {
+    const row = document.createElement("div");
+    row.className = "flex flex-wrap items-center gap-2";
+    row.textContent = [new URL(e.product_url).hostname, e.part_no].filter(Boolean).join(" ");
+    for (const [url, label] of [
+      [e.product_url, standalone ? "🌐 打开官网下载" : "🌐 打开官网产品页"],
+      [e.catalog_url, "📦 官方完整 Zemax 库"],
+    ]) {
+      if (!_isSafeHttpUrl(url)) continue;
+      const link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "btn btn-sky text-xs";
+      link.textContent = label;
+      row.appendChild(link);
+    }
+    card.appendChild(row);
+  }
+  const status = document.createElement("div");
+  const upload = document.createElement("button");
+  upload.type = "button";
+  upload.className = "btn btn-emerald text-xs";
+  upload.textContent = "📂 导入已下载的 .zmx / .zmf / .zip";
+  upload.onclick = () => triggerQuickCatalogUpload(status);
+  card.append(upload, status);
+  parent.appendChild(card);
+}
+
+async function uploadCatalogZmf(inp, st = document.getElementById("catalogUpdateStatus")) {
   if (!inp.files.length) return;
-  const st = document.getElementById("catalogUpdateStatus");
   st.textContent = "正在解析并入库，请稍候...";
   const fd = new FormData();
   fd.append("file", inp.files[0]);
@@ -1007,8 +2366,9 @@ async function uploadCatalogZmf(inp) {
     const r = await fetch("/api/catalog/upload-zmf", { method: "POST", body: fd });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || "导入失败");
-    st.textContent = `✓ 已导入 ${d.supported}/${d.total} 件可用元件！当前总库 ${d.stats?.supported?.toLocaleString() || "?"} 件`;
+    st.textContent = `✓ 已导入 ${d.files?.[0]?.vendor || ""} ${d.supported}/${d.total} 件可用元件！当前总库 ${d.stats?.supported?.toLocaleString() || "?"} 件`;
     refreshVendorOptions(d.stats);
+    loadHealth();
     searchCatalog();
   } catch (e) {
     st.textContent = `❌ ${e.message}`;
@@ -1038,7 +2398,7 @@ async function syncLocalStockcat() {
 
 function addStockItemToBench(item) {
   state.elCounter += 1;
-  state.spec.elements.push({
+  insertElementToBench({
     id: `el_${state.elCounter}`,
     name: `${item.vendor} ${item.part_no} (f=${item.efl_mm}mm, Ø${item.diameter_mm}mm)`,
     kind: item.fidelity === "user_zmx" ? "custom_zmx" : "stock_zmf",
@@ -1059,9 +2419,6 @@ function addStockItemToBench(item) {
     surfaces: item.surfaces,
     catalogs: item.catalogs || [],
   });
-  closeAddElementModal();
-  renderBench();
-  refreshAllSweepAxes();
 }
 
 function addBasicElement(kind) {
@@ -1110,10 +2467,7 @@ function addBasicElement(kind) {
     el.fidelity = "paraxial_ideal";
     el.params = { f_mm: f, diameter_mm: 25.4 };
   }
-  state.spec.elements.push(el);
-  closeAddElementModal();
-  renderBench();
-  refreshAllSweepAxes();
+  insertElementToBench(el);
 }
 
 async function uploadZmx() {
@@ -1221,7 +2575,6 @@ async function runAnalyze() {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || "分析失败");
-    state.lastAnalysis = d;
     renderAnalysisResult(d);
   } catch (e) {
     showError(e.message);
@@ -1232,6 +2585,8 @@ async function runAnalyze() {
 }
 
 function renderAnalysisResult(d) {
+  state.lastAnalysis = d;
+  scheduleProjectWorkspaceSave();
   document.getElementById("benchHashBadge").textContent = `模型 #${d.spec_sha256}`;
   document.getElementById("evidenceText").textContent = d.evidence_ids?.length ? `证据 ID: ${d.evidence_ids.slice(0, 4).join(", ")}` : "";
   document.getElementById("lensCodePre").textContent = d.lens_text || "";
@@ -1265,9 +2620,9 @@ function renderAnalysisResult(d) {
     ["色焦移范围", (state.spec?.source?.wavelengths_um?.length || 1) > 1 ? fmtKpi("focal_shift_um", fshift, "µm", 1) : { val: "单波长", title: "", muted: true }],
   ];
   document.getElementById("metricsCards").innerHTML = cards.map(([k, info]) => `
-    <div class="card-sub p-2.5" title="${info.title || ""}">
-      <div class="text-[11px] text-slate-400">${k}</div>
-      <div class="text-base font-bold ${info.muted ? "text-slate-400" : "text-slate-100"} mt-0.5">${info.val}</div>
+    <div class="card-sub p-2.5" title="${escapeHtml(info.title)}">
+      <div class="text-[11px] text-slate-400">${escapeHtml(k)}</div>
+      <div class="text-base font-bold ${info.muted ? "text-slate-400" : "text-slate-100"} mt-0.5">${escapeHtml(info.val)}</div>
     </div>
   `).join("");
 
@@ -1515,9 +2870,9 @@ function _renderPackCardsHtml(pack, resById) {
       valHtml = `<span class="badge bg-red-950 text-red-300">缺测</span>`;
       subHtml = `<span class="text-red-300/80">${escapeHtml(r.reason || "")}</span>`;
     }
-    const ruleBtn = `<button type="button" onclick="openMetricRuleModal('${escapeHtml(m.id)}')" class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-700 text-slate-300 hover:text-white border border-slate-700 transition" title="查看/导出该指标的计算公式、底层读取路径与 Python 规则代码">规则</button>`;
+    const ruleBtn = `<button type="button" data-metric-id="${escapeHtml(m.id)}" onclick="openMetricRuleModal(this.dataset.metricId)" class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-700 text-slate-300 hover:text-white border border-slate-700 transition" title="查看/导出该指标的计算公式、底层读取路径与 Python 规则代码">规则</button>`;
     const delBtn = pack.kind === "user_custom"
-      ? `<button onclick="deleteCustomMetric('${escapeHtml(m.id)}')" class="text-slate-500 hover:text-red-400 ml-1" title="删除自定义指标">✕</button>`
+      ? `<button type="button" data-metric-id="${escapeHtml(m.id)}" onclick="deleteCustomMetric(this.dataset.metricId)" class="text-slate-500 hover:text-red-400 ml-1" title="删除自定义指标">✕</button>`
       : "";
     return `
       <div class="bg-slate-900/80 border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-1">
@@ -1627,7 +2982,7 @@ async function runBesselWaveLayer() {
 }
 
 async function deleteCustomMetric(mid) {
-  await fetch(`/api/metrics/custom/${mid}`, { method: "DELETE" });
+  await fetch(`/api/metrics/custom/${encodeURIComponent(mid)}`, { method: "DELETE" });
   await loadMetricPacks();
 }
 
@@ -1715,21 +3070,15 @@ function renderChromMetricsCheckboxes() {
     ["aberration", "高阶像差色差"],
     ["bessel", "轴锥 / 贝塞尔无衍射色差"],
   ];
-  const html = [];
+  grid.replaceChildren();
   groups.forEach(([gk, glabel]) => {
     const items = state.chromMetricsCatalog.filter(m => m.group === gk);
     if (!items.length) return;
-    html.push(`<div class="col-span-2 sm:col-span-3 text-[10px] font-semibold text-amber-300/90 pt-1">${glabel}</div>`);
-    items.forEach(m => {
-      html.push(`
-        <label class="flex items-center gap-1.5 cursor-pointer text-slate-300" title="${m.description || ""}">
-          <input type="checkbox" class="chrom-metric-cb" value="${m.id}" ${m.default_on ? "checked" : ""} />
-          <span class="truncate">${m.name}</span>
-        </label>
-      `);
-    });
+    const heading = document.createElement("div");
+    heading.className = "col-span-2 sm:col-span-3 text-[10px] font-semibold text-amber-300/90 pt-1";
+    heading.textContent = glabel;
+    grid.append(heading, ...items.map(m => makeMetricCheckbox("chrom-metric-cb", m)));
   });
-  grid.innerHTML = html.join("");
 }
 
 function selectChromPreset(preset) {
@@ -1809,6 +3158,7 @@ async function startChromaticAnalysis() {
     body: JSON.stringify(req),
   });
   const job = await r.json();
+  if (req.spec !== state.spec) return;
   if (!r.ok) { showError(job.detail || "提交色差分析失败"); return; }
   state.lastChromJob = job;
   document.getElementById("chromProgressWrap").classList.remove("hidden");
@@ -1882,9 +3232,9 @@ function renderChromaticResult(res) {
   }
   document.getElementById("chromSummaryCards").innerHTML = cards.slice(0, 5).map(([k, v, sub]) => `
     <div class="card-sub p-2.5 border-amber-800/30">
-      <div class="text-[11px] text-slate-400">${k}</div>
-      <div class="text-base font-bold text-amber-200 mt-0.5">${v}</div>
-      <div class="text-[10px] text-slate-400 mt-0.5 truncate" title="${sub}">${sub}</div>
+      <div class="text-[11px] text-slate-400">${escapeHtml(k)}</div>
+      <div class="text-base font-bold text-amber-200 mt-0.5">${escapeHtml(v)}</div>
+      <div class="text-[10px] text-slate-400 mt-0.5 truncate" title="${escapeHtml(sub)}">${escapeHtml(sub)}</div>
     </div>
   `).join("");
 
@@ -1895,17 +3245,14 @@ function renderChromaticResult(res) {
   if (res.lateral_color_curve) tabs.push({ id: "__lateral_color__", label: "📐 垂轴色差(随视场)" });
 
   state.activeChromView = tabs[0]?.id || null;
-  document.getElementById("chromMetricTabs").innerHTML = tabs.map(t => `
-    <button onclick="selectChromView('${t.id}')" id="chrTab_${t.id}" class="btn text-xs py-1 px-2.5 ${t.id === state.activeChromView ? "bg-amber-600 text-white" : "btn-ghost"}">
-      ${t.label}
-    </button>
-  `).join("");
+  document.getElementById("chromMetricTabs").replaceChildren(...tabs.map(t =>
+    makeMetricTab(`chrTab_${t.id}`, t.label, t.id === state.activeChromView ? "bg-amber-600 text-white" : "btn-ghost", () => selectChromView(t.id))));
 
   const ovSel = document.getElementById("chromOverlaySelect");
-  ovSel.innerHTML = `<option value="">无（单指标视图）</option>` + mKeys.map(k => {
+  ovSel.replaceChildren(makeOption("", "无（单指标视图）"), ...mKeys.map(k => {
     const m = getChromMetricMeta(k);
-    return `<option value="${k}">${m.name}${m.unit ? ` (${m.unit})` : ""}</option>`;
-  }).join("");
+    return makeOption(k, `${m.name}${m.unit ? ` (${m.unit})` : ""}`);
+  }));
 
   renderActiveChromPlot();
 }
@@ -2007,7 +3354,7 @@ function renderActiveChromPlot() {
     noteEl.classList.add("hidden");
   }
 
-  const label1 = `${meta1.name}${meta1.unit ? ` (${meta1.unit})` : ""}`;
+  const label1 = escapeHtml(`${meta1.name}${meta1.unit ? ` (${meta1.unit})` : ""}`);
   const traces = [{
     x: res.waves_nm,
     y: y1,
@@ -2016,7 +3363,7 @@ function renderActiveChromPlot() {
     line: { color: "#f59e0b", width: 2.5 },
     marker: { size: 4 },
     name: label1,
-    hovertemplate: `λ=%{x:.1f} nm<br>${meta1.name}=%{y:.4g} ${meta1.unit || ""}<extra></extra>`,
+    hovertemplate: `λ=%{x:.1f} nm<br>${escapeHtml(meta1.name)}=%{y:.4g} ${escapeHtml(meta1.unit)}<extra></extra>`,
   }];
 
   const shapes = [];
@@ -2060,7 +3407,7 @@ function renderActiveChromPlot() {
   const ovId = ovSel?.value;
   if (ovId && ovId !== viewId && res.series?.[ovId]) {
     const meta2 = getChromMetricMeta(ovId);
-    const label2 = `${meta2.name}${meta2.unit ? ` (${meta2.unit})` : ""}`;
+    const label2 = escapeHtml(`${meta2.name}${meta2.unit ? ` (${meta2.unit})` : ""}`);
     traces.push({
       x: res.waves_nm,
       y: res.series[ovId],
@@ -2070,7 +3417,7 @@ function renderActiveChromPlot() {
       line: { color: "#34d399", width: 2.2 },
       marker: { size: 4 },
       name: label2,
-      hovertemplate: `λ=%{x:.1f} nm<br>${meta2.name}=%{y:.4g} ${meta2.unit || ""}<extra></extra>`,
+      hovertemplate: `λ=%{x:.1f} nm<br>${escapeHtml(meta2.name)}=%{y:.4g} ${escapeHtml(meta2.unit)}<extra></extra>`,
     });
     layout.yaxis2 = {
       title: label2,
@@ -2101,31 +3448,54 @@ function exportChromaticCsv() {
 }
 
 // ---------- Automated 1D / 2D Sweep ----------
+function makeOption(value, label) {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = label;
+  return option;
+}
+
+function makeMetricCheckbox(className, metric) {
+  const label = document.createElement("label");
+  label.className = "flex items-center gap-1.5 cursor-pointer text-slate-300";
+  label.title = metric.description || "";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.className = className;
+  input.value = metric.id;
+  input.checked = !!metric.default_on;
+  const text = document.createElement("span");
+  text.className = "truncate";
+  text.textContent = metric.name;
+  label.append(input, text);
+  return label;
+}
+
+function makeMetricTab(id, label, style, onClick) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = id;
+  button.className = `btn text-xs py-1 px-2.5 ${style}`;
+  button.textContent = label;
+  button.onclick = onClick;
+  return button;
+}
+
 function renderMetricsCheckboxes() {
   const grid = document.getElementById("sweepMetricsGrid");
   if (!grid) return;
   if (state.metricPacks.length) {
-    const html = [];
+    grid.replaceChildren();
     state.metricPacks.forEach(p => {
-      html.push(`<div class="col-span-2 text-[10px] font-semibold text-violet-300 pt-1">${p.name}</div>`);
-      (p.metrics || []).forEach(m => {
-        html.push(`
-          <label class="flex items-center gap-1.5 cursor-pointer text-slate-300" title="${m.description || ""}">
-            <input type="checkbox" class="sweep-metric-cb" value="${m.id}" ${m.default_on ? "checked" : ""} />
-            <span class="truncate">${m.name}</span>
-          </label>
-        `);
-      });
+      const heading = document.createElement("div");
+      heading.className = "col-span-2 text-[10px] font-semibold text-violet-300 pt-1";
+      heading.textContent = p.name;
+      grid.append(heading, ...(p.metrics || []).map(m => makeMetricCheckbox("sweep-metric-cb", m)));
     });
-    grid.innerHTML = html.join("");
     return;
   }
-  grid.innerHTML = Object.entries(METRIC_META).map(([k, m]) => `
-    <label class="flex items-center gap-1.5 cursor-pointer text-slate-300">
-      <input type="checkbox" class="sweep-metric-cb" value="${k}" ${m.defaultOn ? "checked" : ""} />
-      <span class="truncate">${m.label}</span>
-    </label>
-  `).join("");
+  grid.replaceChildren(...Object.entries(METRIC_META).map(([id, m]) =>
+    makeMetricCheckbox("sweep-metric-cb", { id, name: m.label, default_on: m.defaultOn })));
 }
 
 function refreshAllSweepAxes() {
@@ -2139,7 +3509,7 @@ function refreshAllSweepAxes() {
     opts.push(["chamber", "成像环境 (皿/溶液)"]);
     opts.push(["source", "光源参数"]);
     opts.push(["image_plane", "像面位置"]);
-    tSel.innerHTML = opts.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
+    tSel.replaceChildren(...opts.map(([v, l]) => makeOption(v, l)));
     if (prev && opts.some(([v]) => v === prev)) tSel.value = prev;
     refreshSweepAxisOptions(n);
   });
@@ -2175,7 +3545,7 @@ function refreshSweepAxisOptions(n) {
   } else {
     opts = [["distance_mm", "像面距离 / 离焦 (mm)"]];
   }
-  pSel.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+  pSel.replaceChildren(...opts.map(([v, l]) => makeOption(v, l)));
 }
 
 function toggleAxis2() {
@@ -2354,11 +3724,8 @@ function renderSweepResult(res) {
   if (!mKeys.length) return;
   state.activeSweepMetric = mKeys[0];
   const tabs = document.getElementById("sweepMetricTabs");
-  tabs.innerHTML = mKeys.map(k => `
-    <button onclick="plotSweepMetric('${k}')" id="swTab_${k}" class="btn text-xs py-1 px-2.5 ${k === state.activeSweepMetric ? "btn-primary" : "btn-ghost"}">
-      ${METRIC_META[k]?.label || k}
-    </button>
-  `).join("");
+  tabs.replaceChildren(...mKeys.map(k => makeMetricTab(`swTab_${k}`, METRIC_META[k]?.label || k,
+    k === state.activeSweepMetric ? "btn-primary" : "btn-ghost", () => plotSweepMetric(k))));
   plotSweepMetric(state.activeSweepMetric);
 }
 
@@ -2441,9 +3808,9 @@ function plotSweepMetric(mKey) {
       marker: { size: 6 },
     }], {
       ...layoutBase,
-      title: `${label} 随 ${xBaseLabel} 变化`,
-      xaxis: { title: xBaseLabel, gridcolor: "#1e293b" },
-      yaxis: { title: label, gridcolor: "#1e293b" },
+      title: `${escapeHtml(label)} 随 ${escapeHtml(xBaseLabel)} 变化`,
+      xaxis: { title: escapeHtml(xBaseLabel), gridcolor: "#1e293b" },
+      yaxis: { title: escapeHtml(label), gridcolor: "#1e293b" },
     }, PLOTLY_CONFIG);
   } else {
     const yBaseLabel = `${res.axis2.element_id || res.axis2.target}.${res.axis2.param}`;
@@ -2465,12 +3832,12 @@ function plotSweepMetric(mKey) {
         z: zGrid,
         type: "heatmap",
         colorscale: "Viridis",
-        colorbar: { title: label },
+        colorbar: { title: escapeHtml(label) },
       }], {
         ...layoutBase,
-        title: `${label} 二维敏感度热图`,
-        xaxis: { title: xTitle },
-        yaxis: { title: yTitle },
+        title: `${escapeHtml(label)} 二维敏感度热图`,
+        xaxis: { title: escapeHtml(xTitle) },
+        yaxis: { title: escapeHtml(yTitle) },
       }, PLOTLY_CONFIG);
     } else if (viewMode === "surface3d") {
       if (plotEl) plotEl.style.height = "500px";
@@ -2480,7 +3847,7 @@ function plotSweepMetric(mKey) {
         y: yVals,
         z: zGrid,
         colorscale: "Viridis",
-        colorbar: { title: label, len: 0.78, thickness: 14 },
+        colorbar: { title: escapeHtml(label), len: 0.78, thickness: 14 },
         contours: {
           x: { show: true, color: "rgba(226,232,240,0.45)", width: 1.5 },
           y: { show: true, color: "rgba(226,232,240,0.45)", width: 1.5 },
@@ -2490,11 +3857,11 @@ function plotSweepMetric(mKey) {
       }], {
         ...layoutBase,
         margin: { t: 44, r: 20, b: 18, l: 20 },
-        title: `${label} 三维曲面变化`,
+        title: `${escapeHtml(label)} 三维曲面变化`,
         scene: {
-          xaxis: { title: xTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
-          yaxis: { title: yTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
-          zaxis: { title: label, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          xaxis: { title: escapeHtml(xTitle), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          yaxis: { title: escapeHtml(yTitle), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          zaxis: { title: escapeHtml(label), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
           // Equivalent to MATLAB view(45, 30)
           camera: { eye: { x: 1.55, y: -1.55, z: 1.05 } },
           aspectmode: "cube",
@@ -2507,11 +3874,11 @@ function plotSweepMetric(mKey) {
       Plotly.newPlot("sweepPlot", traces, {
         ...layoutBase,
         margin: { t: 44, r: 20, b: 18, l: 20 },
-        title: `${label} 三维网格曲面（Mesh 透明线框）`,
+        title: `${escapeHtml(label)} 三维网格曲面（Mesh 透明线框）`,
         scene: {
-          xaxis: { title: xTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
-          yaxis: { title: yTitle, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
-          zaxis: { title: label, gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          xaxis: { title: escapeHtml(xTitle), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          yaxis: { title: escapeHtml(yTitle), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
+          zaxis: { title: escapeHtml(label), gridcolor: "#334155", backgroundcolor: "#0b1220", showbackground: true },
           camera: { eye: { x: 1.55, y: -1.55, z: 1.05 } },
           aspectmode: "cube",
         },
@@ -2549,16 +3916,15 @@ function exportSweepCsv() {
 function toggleAiDrawer() {
   const drawer = document.getElementById("aiDrawer");
   drawer.classList.toggle("hidden");
-  // Resize Plotly plots after layout width changes
-  setTimeout(() => {
-    ["layoutPlotly", "spotPlotly", "chromPlot", "sweepPlot", "zCorePlotMain", "zPopAxialHeatmap", "zPopAxialCurves", "zPopSlice2d", "zPopSlice1d"].forEach(id => {
-      const el = document.getElementById(id);
-      if (el && el.data) Plotly.Plots.resize(el);
-    });
-  }, 60);
+  saveUiSettings();
+  scheduleProjectWorkspaceSave();
+  if (!drawer.classList.contains("hidden")) byId("aiMessages").scrollTop = byId("aiMessages").scrollHeight;
+  byId("resizerRight").classList.toggle("hidden", drawer.classList.contains("hidden"));
+  resizeWorkbench();
 }
 
 function toggleAiConfig() {
+  toggleMemoryPanel(false);
   document.getElementById("aiConfigBox").classList.toggle("hidden");
 }
 
@@ -2617,27 +3983,370 @@ function setAiConfigStatus(kind, text) {
 let aiPrevSpecBackup = null;
 let aiChatHistory = [];
 
-function clearAiChatHistory() {
-  aiChatHistory = [];
-  window._aiSessionId = null;
-  const box = document.getElementById("aiMessages");
-  if (box) {
-    box.innerHTML = `<div class="bg-slate-800/80 rounded-lg p-2.5 text-slate-300 leading-relaxed select-text">已开启新对话（保留当前光路与已安装的专项包）。直接告诉我需要搭建、仿真、分析或定制指标包的需求即可。</div>`;
+let currentCompaction = {};
+const aiWelcome = byId("aiMessages").firstElementChild;
+
+function renderCompaction(compaction) {
+  currentCompaction = compaction || {};
+  const box = byId("aiMessages");
+  box.querySelector(".compaction")?.remove();
+  if (!currentCompaction.summary?.trim()) return;
+  const banner = document.createElement("details");
+  banner.className = "compaction card-sub p-2 text-slate-300 break-words";
+  const summary = document.createElement("summary");
+  summary.className = "cursor-pointer text-sky-300";
+  summary.textContent = `🗜 已压缩较早 ${currentCompaction.compacted_turns} 轮对话摘要（点击展开查看）`;
+  const body = document.createElement("div");
+  body.className = "pt-2 whitespace-pre-wrap";
+  body.textContent = currentCompaction.summary;
+  banner.append(summary, body);
+  box.prepend(banner);
+}
+
+const pendingByProject = new Map();
+let uploadingFiles = 0;
+
+async function loadAttachmentImage(chip, url) {
+  try {
+    const response = await fetch(url); // authenticated by installOpticBenchFetchAuth
+    if (!response.ok || !response.headers.get("Content-Type")?.startsWith("image/")) return;
+    const blob = await response.blob();
+    if (!chip.isConnected) return;
+    const image = new Image();
+    image.className = "w-10 h-10 object-cover rounded";
+    image.alt = "图片";
+    image.onload = image.onerror = () => URL.revokeObjectURL(image.src);
+    image.src = URL.createObjectURL(blob);
+    chip.firstChild.replaceWith(image);
+  } catch { /* Keep the filename and badge when unavailable. */ }
+}
+
+function attachmentChip(item, pending = false) {
+  const chip = document.createElement("span");
+  chip.className = "inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-xs max-w-full";
+  chip.title = item.name;
+  const label = document.createElement("span");
+  label.className = "truncate";
+  label.textContent = item.name;
+  chip.append(item.kind.toUpperCase(), label);
+  const pid = activeProjectId;
+  const path = projectPath(pid) + "/attachments/" + encodeURIComponent(item.id);
+  if (item.kind === "image") loadAttachmentImage(chip, path + "/content");
+  if (pending) {
+    const remove = document.createElement("button");
+    remove.textContent = "✕";
+    remove.title = "移除附件";
+    remove.onclick = async () => {
+      if (remove.disabled) return;
+      remove.disabled = true;
+      uploadingFiles++;
+      try {
+        await projectRequest(path, "DELETE");
+        pendingByProject.set(pid, pendingByProject.get(pid).filter(a => a.id !== item.id));
+        renderPendingAttachments();
+      } catch (e) { remove.disabled = false; projectNotice(e.message); }
+      finally { uploadingFiles--; }
+    };
+    chip.append(remove);
+  }
+  return chip;
+}
+
+function renderPendingAttachments() {
+  const items = pendingByProject.get(activeProjectId) || [];
+  byId("aiPendingAttachments").replaceChildren(...items.map(a => attachmentChip(a, true)));
+}
+
+async function attachFiles(files) {
+  const pid = activeProjectId;
+  if (!pid) return;
+  uploadingFiles++;
+  try {
+    for (const file of files) {
+      if (file.size > (file.type.startsWith("image/") ? 8 : 15) * 1024 * 1024) {
+        projectNotice("图片输入最多 8 MB，其他文件最多 15 MB");
+        continue;
+      }
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const { attachment } = await projectRequest(projectPath(pid) + "/attachments", "POST", form);
+        pendingByProject.set(pid, [...(pendingByProject.get(pid) || []), attachment]);
+      } catch (e) { projectNotice(e.message); }
+    }
+  } finally {
+    uploadingFiles--;
+    renderPendingAttachments();
   }
 }
+
+byId("aiAttachInput").onchange = e => {
+  attachFiles(Array.from(e.target.files));
+  e.target.value = "";
+};
+byId("aiInput").addEventListener("paste", e => {
+  const images = Array.from(e.clipboardData.files).filter(f => f.type.startsWith("image/"));
+  if (images.length) { e.preventDefault(); attachFiles(images); }
+});
+byId("aiDrawer").addEventListener("dragover", e => e.preventDefault());
+byId("aiDrawer").addEventListener("drop", e => {
+  e.preventDefault();
+  attachFiles(Array.from(e.dataTransfer.files));
+});
+
+function appendAiUserMessage(box, msg, attachments = []) {
+  aiWelcome.remove();
+  const userDiv = document.createElement("div");
+  userDiv.className = "bg-sky-900/50 rounded-lg p-2.5 text-slate-100 ml-6 whitespace-pre-wrap break-words select-text";
+  userDiv.textContent = msg;
+  if (attachments.length) {
+    const row = document.createElement("div");
+    row.className = "flex flex-wrap gap-1 mt-2";
+    row.append(...attachments.map(item => attachmentChip(item)));
+    userDiv.append(row);
+  }
+  box.appendChild(userDiv);
+}
+
+function appendAiResponse(replyDiv, replyText, d) {
+  // Collapsible Tool Execution Trace
+  if (Array.isArray(d.tool_trace) && d.tool_trace.length) {
+    const tDet = document.createElement("details");
+    tDet.className = "rounded bg-slate-950/80 border border-sky-800/50 px-2 py-1.5";
+    const tSum = document.createElement("summary");
+    tSum.className = "cursor-pointer text-[11px] text-sky-300 font-medium select-none";
+    const labels = d.tool_trace.map(t => `${t.ok ? "✓" : "✕"}${t.label || t.tool || "工具"}`).join(" → ");
+    tSum.textContent = `🔧 已自动调用 ${d.tool_trace.length} 项工具：${labels}`;
+    const tList = document.createElement("div");
+    tList.className = "mt-1.5 pt-1.5 border-t border-slate-800 space-y-1 text-[10px]";
+    d.tool_trace.forEach(t => {
+      const row = document.createElement("div");
+      row.className = "flex items-center justify-between gap-2 text-slate-300";
+      row.innerHTML = `<span><span class="${t.ok ? "text-emerald-400" : "text-red-400"}">${t.ok ? "✓" : "✕"}</span> <strong>${escapeHtml(t.label || t.tool || "工具")}</strong> · ${escapeHtml(t.brief || t.summary || "")}</span><span class="text-slate-500 font-mono shrink-0">${t.elapsed_ms == null ? "" : escapeHtml(t.elapsed_ms) + "ms"}</span>`;
+      tList.appendChild(row);
+    });
+    tDet.appendChild(tSum);
+    tDet.appendChild(tList);
+    replyDiv.appendChild(tDet);
+  }
+
+  if (d.reasoning) {
+    const det = document.createElement("details");
+    det.className = "rounded bg-slate-900/70 border border-slate-700/70 px-2 py-1.5";
+    const sum = document.createElement("summary");
+    sum.className = "cursor-pointer text-[11px] text-violet-300/90 font-medium select-none";
+    sum.textContent = "💭 思考过程（点击展开）";
+    const rBody = document.createElement("div");
+    rBody.className = "mt-1.5 pt-1.5 border-t border-slate-800 text-[11px] text-slate-400 whitespace-pre-wrap break-words leading-relaxed select-text";
+    rBody.textContent = d.reasoning;
+    det.appendChild(sum);
+    det.appendChild(rBody);
+    replyDiv.appendChild(det);
+  }
+
+  const bodyDiv = document.createElement("div");
+  bodyDiv.className = "space-y-1.5 break-words leading-relaxed select-text";
+  bodyDiv.innerHTML = renderAiMarkdownSafe(replyText);
+  replyDiv.appendChild(bodyDiv);
+}
+
+function renderProjectTranscript({ chat_messages, compaction }) {
+  renderPlan([]);
+  byId("aiContextMeter").textContent = "上下文 —";
+  const box = byId("aiMessages");
+  box.replaceChildren();
+  renderCompaction(compaction);
+  aiChatHistory = chat_messages.slice(-16).map(({ role, content }) => ({ role, content }));
+  for (const message of chat_messages) {
+    if (message.role === "user") {
+      appendAiUserMessage(box, message.content, message.attachments);
+    } else if (message.role === "assistant") {
+      const reply = document.createElement("div");
+      reply.className = "bg-slate-800/80 rounded-lg p-2.5 text-slate-200 space-y-2 select-text";
+      appendAiResponse(reply, message.content, { tool_trace: message.tool_traces, reasoning: message.reasoning });
+      box.append(reply);
+    }
+  }
+  if (!box.childElementCount) box.append(aiWelcome);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function updateProjectSession(action) {
+  if (sessionBusy || !activeProjectId) return projectNotice("请等待当前会话任务完成。");
+  sessionBusy = true;
+  byId("aiClearConfirm").classList.add("hidden");
+  try {
+    const result = await projectRequest(projectPath() + "/session/" + action, "POST", {});
+    if (action === "clear") {
+      window._aiSessionId = null;
+      renderProjectTranscript({ chat_messages: [], compaction: {} });
+      await loadProjectsList();
+    } else {
+      if (result.compaction.compacted_up_to_seq === currentCompaction.compacted_up_to_seq) {
+        projectNotice("可压缩的对话轮数不足，默认保留最近 6 轮。");
+      }
+      renderProjectTranscript(await projectRequest(projectPath()));
+    }
+  } catch (e) { projectNotice(e.message); }
+  finally { sessionBusy = false; }
+}
+
+function clearAiChatHistory() {
+  return updateProjectSession("clear");
+}
+
+byId("btnAiCompact").addEventListener("click", () => updateProjectSession("compact"));
+byId("btnAiClear").addEventListener("click", () => byId("aiClearConfirm").classList.toggle("hidden"));
+byId("aiClearCancel").addEventListener("click", () => byId("aiClearConfirm").classList.add("hidden"));
+byId("aiClearSubmit").addEventListener("click", clearAiChatHistory);
+
+const memoryCategories = new Map([
+  ["knowledge", ["知识", "text-sky-300"]], ["optics", ["光学", "text-violet-300"]],
+  ["goal", ["目标", "text-sky-300"]], ["constraint", ["约束", "text-amber-300"]],
+  ["design", ["设计", "text-violet-300"]], ["finding", ["结论", "text-emerald-300"]],
+  ["preference", ["偏好", "text-pink-300"]], ["note", ["笔记", "text-slate-300"]],
+]);
+let memoryTimer, memoryRevision = 0;
+for (const [key, [label]] of memoryCategories) {
+  byId("aiKnowledgeFilter").append(makeOption(key, label));
+  byId("aiKnowledgeCategory").append(makeOption(key, label));
+}
+
+let kbScope = "project", kbTag = "";
+const knowledgePath = () => kbScope === "global" ? "/api/knowledge/global" : projectPath() + "/knowledge";
+
+function selectKnowledgeScope(scope) {
+  kbScope = scope;
+  kbTag = "";
+  closeMemoryForm();
+  byId("kbGlobal").setAttribute("aria-pressed", String(scope === "global"));
+  byId("kbProject").setAttribute("aria-pressed", String(scope === "project"));
+  byId("aiKnowledgeSearch").value = byId("aiKnowledgeFilter").value = "";
+  byId("aiKnowledgeList").replaceChildren();
+  byId("kbTags").replaceChildren();
+  searchMemories();
+}
+byId("kbGlobal").onclick = () => selectKnowledgeScope("global");
+byId("kbProject").onclick = () => selectKnowledgeScope("project");
+byId("kbUpload").onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const body = new FormData();
+  body.append("file", file);
+  e.target.value = "";
+  await writeMemory("import", "POST", body);
+};
+
+function toggleMemoryPanel(open) {
+  byId("aiKnowledgePanel").classList.toggle("hidden", !open);
+  byId("btnAiKnowledgeToggle").setAttribute("aria-expanded", String(open));
+  if (open) {
+    byId("aiConfigBox").classList.add("hidden");
+    searchMemories();
+  }
+}
+
+function renderMemories(memories) {
+  const list = byId("aiKnowledgeList");
+  list.replaceChildren(...memories.map(m => {
+    const card = document.createElement("article");
+    card.className = "card p-2 space-y-1 break-words";
+    const [category, color] = memoryCategories.get(m.category) || [m.category, "text-slate-300"];
+    card.innerHTML = `<div class="flex items-center gap-1">
+      <span class="badge bg-slate-950 ${color}">${escapeHtml(category)}</span>
+      <span class="badge bg-slate-800 text-slate-400">${escapeHtml(m.source)}</span>
+      <strong class="min-w-0 text-slate-100">${m.pinned ? "📌 " : ""}${escapeHtml(m.title)}</strong></div>
+      <div class="text-sky-300">${escapeHtml((m.tags || []).join(" · "))}</div>
+      <p class="whitespace-pre-wrap text-slate-300 leading-relaxed max-h-40 overflow-auto">${escapeHtml(m.content)}</p>`;
+    const controls = document.createElement("div");
+    controls.className = "flex justify-end items-center text-[11px]";
+    controls.append(actionButton(m.pinned ? "取消置顶" : "置顶", () => writeMemory(m.id, "PATCH", { pinned: !m.pinned })),
+      actionButton("编辑", () => editMemory(m)), deleteButton("删除这条知识？", () => writeMemory(m.id, "DELETE")));
+    card.append(controls);
+    return card;
+  }));
+  if (!memories.length) list.textContent = "暂无符合条件的知识。";
+}
+
+async function loadProjectMemories() {
+  if (!activeProjectId || byId("aiKnowledgePanel").classList.contains("hidden")) return;
+  const revision = ++memoryRevision;
+  const q = byId("aiKnowledgeSearch").value.trim();
+  const category = byId("aiKnowledgeFilter").value;
+  const params = new URLSearchParams({ q, limit: "200" });
+  if (category) params.set("category", category);
+  if (kbTag) params.set("tag", kbTag);
+  const { entries, tags } = await projectRequest(knowledgePath() + "?" + params);
+  if (revision !== memoryRevision) return;
+  byId("kbTags").replaceChildren(...["", ...tags].map(tag => {
+    const pill = actionButton(tag || "全部标签", () => { kbTag = tag; searchMemories(); });
+    pill.setAttribute("aria-pressed", String(tag === kbTag));
+    return pill;
+  }));
+  renderMemories(entries);
+}
+
+function closeMemoryForm() {
+  const form = byId("aiKnowledgeForm");
+  form.classList.add("hidden");
+  form.reset();
+  form.dataset.editId = "";
+}
+
+function editMemory(m) {
+  const form = byId("aiKnowledgeForm");
+  form.dataset.editId = m?.id || "";
+  byId("aiKnowledgeTitle").value = m?.title || "";
+  byId("aiKnowledgeContent").value = m?.content || "";
+  byId("kbEditTags").value = m?.tags?.join(", ") || kbTag;
+  const category = m?.category || byId("aiKnowledgeFilter").value || "knowledge";
+  const select = byId("aiKnowledgeCategory");
+  if (![...select.options].some(o => o.value === category)) select.append(makeOption(category, category));
+  select.value = category;
+  byId("aiKnowledgePinned").checked = !!m?.pinned;
+  form.classList.remove("hidden");
+  byId("aiKnowledgePanel").scrollTop = 0;
+  byId("aiKnowledgeTitle").focus();
+}
+
+async function writeMemory(id, method, payload) {
+  if (memoryBusy || !activeProjectId) return;
+  memoryBusy = byId("aiKnowledgePanel").inert = true;
+  try {
+    await projectRequest(knowledgePath() + (id ? "/" + encodeURIComponent(id) : ""), method, payload);
+    if (payload?.title || (method === "DELETE" && byId("aiKnowledgeForm").dataset.editId === id)) closeMemoryForm();
+    await Promise.all([loadProjectMemories(), loadProjectsList()]);
+  } catch (e) { projectNotice(e.message); }
+  finally { memoryBusy = byId("aiKnowledgePanel").inert = false; }
+}
+
+byId("btnAiKnowledgeToggle").addEventListener("click", () => toggleMemoryPanel(byId("aiKnowledgePanel").classList.contains("hidden")));
+byId("btnAiKnowledgeAdd").addEventListener("click", () => editMemory());
+byId("aiKnowledgeCancel").addEventListener("click", closeMemoryForm);
+byId("aiKnowledgeForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const id = e.currentTarget.dataset.editId;
+  const title = byId("aiKnowledgeTitle").value.trim(), content = byId("aiKnowledgeContent").value.trim();
+  if (!title || !content) return projectNotice("请填写知识标题和内容。");
+  writeMemory(id, id ? "PATCH" : "POST", { title, content,
+    tags: byId("kbEditTags").value.split(/[,，]/).map(t => t.trim()).filter(Boolean),
+    category: byId("aiKnowledgeCategory").value, pinned: byId("aiKnowledgePinned").checked });
+});
+function searchMemories() {
+  clearTimeout(memoryTimer);
+  memoryRevision++;
+  memoryTimer = setTimeout(() => loadProjectMemories().catch(e => projectNotice(e.message)), 250);
+}
+byId("aiKnowledgeSearch").addEventListener("input", searchMemories);
+byId("aiKnowledgeFilter").addEventListener("change", searchMemories);
 
 let _aiStoredConfig = { api_base: "", model: "", has_api_key: false, key_masked: "" };
 
 async function loadAiConfig() {
-  const autoApply = localStorage.getItem("ob_ai_auto_apply");
-  const autoCb = document.getElementById("aiAutoApplyBuild");
-  if (autoCb) autoCb.checked = autoApply === null ? true : autoApply === "1";
-
   // Migrate any legacy plaintext key out of localStorage into OS-protected Windows DPAPI store
   const legacyBase = localStorage.getItem("ob_ai_base") || "";
   const legacyKey = localStorage.getItem("ob_ai_key") || "";
   const legacyModel = localStorage.getItem("ob_ai_model") || "";
-  const legacyEffort = localStorage.getItem("ob_ai_reasoning_effort") || "auto";
   if (legacyKey || legacyBase || legacyModel) {
     try {
       const mr = await fetch("/api/ai/config", {
@@ -2648,7 +4357,7 @@ async function loadAiConfig() {
           api_key: legacyKey || null,
           keep_existing_key: !legacyKey,
           model: legacyModel,
-          reasoning_effort: legacyEffort,
+          reasoning_effort: getAiReasoningEffort(),
         }),
       });
       if (mr.ok) {
@@ -2668,15 +4377,12 @@ async function loadAiConfig() {
 
   const base = _aiStoredConfig.api_base || "";
   const model = _aiStoredConfig.model || "";
-  const effort = _aiStoredConfig.reasoning_effort || legacyEffort || "auto";
   document.getElementById("aiApiBase").value = base;
   document.getElementById("aiApiKey").value = "";
   document.getElementById("aiApiKey").placeholder = _aiStoredConfig.has_api_key
     ? `已通过本机加密存储 (${_aiStoredConfig.key_masked})，留空则沿用`
     : "API Key (sk-...，本地 Ollama 可留空)";
   document.getElementById("aiModel").value = model;
-  const effSel = document.getElementById("aiReasoningEffort");
-  if (effSel) effSel.value = effort;
   if (base && (_aiStoredConfig.has_api_key || base.includes("127.0.0.1") || base.includes("localhost"))) {
     updateAiConnBadge(true, model || "已配置");
   } else {
@@ -2685,8 +4391,7 @@ async function loadAiConfig() {
 }
 
 function saveAiAutoApply() {
-  const cb = document.getElementById("aiAutoApplyBuild");
-  if (cb) localStorage.setItem("ob_ai_auto_apply", cb.checked ? "1" : "0");
+  saveUiSettings();
 }
 
 function renderAiMarkdownSafe(mdText) {
@@ -2695,12 +4400,35 @@ function renderAiMarkdownSafe(mdText) {
     .replace(/\*\*(.+?)\*\*/g, '<strong class="text-slate-100 font-semibold">$1</strong>')
     .replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-900 text-sky-300 font-mono text-[11px]">$1</code>');
 
+  const splitRow = s => {
+    const t = s.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return t.split("|").map(c => c.trim());
+  };
+  const isSepRow = s => /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(s);
+
   const out = [];
   let inList = false;
-  for (const raw of lines) {
-    const line = raw.trimEnd();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
     if (!line.trim()) {
       if (inList) { out.push("</ul>"); inList = false; }
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && isSepRow(lines[i + 1])) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      const headers = splitRow(line);
+      i += 1;
+      const bodyRows = [];
+      while (i + 1 < lines.length && lines[i + 1].trim().includes("|") && !isSepRow(lines[i + 1])) {
+        i += 1;
+        bodyRows.push(splitRow(lines[i]));
+      }
+      const ths = headers.map(h => `<th class="px-2 py-1 text-left text-[11px] font-semibold text-sky-200 border-b border-slate-700 whitespace-nowrap">${fmtInline(h)}</th>`).join("");
+      const trs = bodyRows.map(cells => {
+        const tds = headers.map((_, idx) => `<td class="px-2 py-1 text-[11px] text-slate-200 border-b border-slate-800/80 whitespace-nowrap">${fmtInline(cells[idx] ?? "")}</td>`).join("");
+        return `<tr>${tds}</tr>`;
+      }).join("");
+      out.push(`<div class="overflow-x-auto my-1.5 rounded border border-slate-700/80 bg-slate-950/60"><table class="w-full border-collapse"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
       continue;
     }
     const hMatch = line.match(/^#{1,4}\s+(.+)$/);
@@ -2751,13 +4479,12 @@ function undoAiBenchBuild(btnEl) {
 }
 
 function saveAiReasoningEffort() {
-  const effSel = document.getElementById("aiReasoningEffort");
-  if (effSel) localStorage.setItem("ob_ai_reasoning_effort", effSel.value || "auto");
+  saveUiSettings();
 }
 
 function getAiReasoningEffort() {
   const effSel = document.getElementById("aiReasoningEffort");
-  return (effSel && effSel.value) || localStorage.getItem("ob_ai_reasoning_effort") || "auto";
+  return effSel?.value || "auto";
 }
 
 async function testAiConfig(saveOnSuccess = false) {
@@ -2875,14 +4602,31 @@ async function copyTextSafe(text, btnEl) {
   }
 }
 
-async function applyAiUiSync(uiSync, replyDiv) {
+function renderFastRailResult(data) {
+  clearTimeout(fastRailTimer);
+  fastRailQueued = false;
+  scheduleProjectWorkspaceSave();
+  fastRailResult = { data, spec: state.spec, version: ++fastRailVersion, specKey: JSON.stringify(state.spec) };
+  updateZemaxStaleBadges();
+  drawFastRail();
+}
+
+async function applyAiUiSync(uiSync, replyDiv, requestSpecKey = JSON.stringify(state.spec)) {
   if (!uiSync || typeof uiSync !== "object") return { syncedZemax: false, syncedBench: false };
   let syncedZemax = false;
   let syncedBench = false;
 
-  if (uiSync.bench_spec) {
-    applyAiBenchBuild(uiSync.bench_spec, false);
+  const bench = uiSync.bench_spec || uiSync.bench;
+  if (bench && !uiSync.bench_preview_only) {
+    if (JSON.stringify(bench) !== JSON.stringify(state.spec)) {
+      applyAiBenchBuild(bench, false);
+    }
     syncedBench = true;
+  }
+  const benchSig = syncedBench ? JSON.stringify(state.spec) : requestSpecKey;
+  if (uiSync.fast_rail && state.spec && !uiSync.bench_preview_only &&
+      (syncedBench || requestSpecKey === JSON.stringify(state.spec))) {
+    renderFastRailResult(uiSync.fast_rail);
   }
   if (uiSync.lensbench_analysis) {
     try { renderAnalysisResult(uiSync.lensbench_analysis); } catch (e) {}
@@ -2946,22 +4690,27 @@ async function applyAiUiSync(uiSync, replyDiv) {
   }
   if (uiSync.zemax_core_result) {
     try {
-      const zres = uiSync.zemax_core_result;
-      zemaxState.coreResult = zres;
-      renderZemaxCoreSummary(zres);
-      renderZemaxComparison(zres);
-      document.getElementById("zCorePlotWrap").classList.remove("hidden");
-      const firstTab = zres.spot ? "spot" : zres.wavefront ? "wavefront" : zres.huygens_psf ? "huygens_psf" : zres.mtf ? "mtf" : "chromatic";
-      switchZemaxCorePlotTab(firstTab);
+      displayZemaxCore(uiSync.zemax_core_result);
       syncedZemax = true;
     } catch (e) {}
   }
-  if (uiSync.zemax_pop_result) {
+  const popPreview = uiSync.zemax_pop_result && (uiSync.bench_preview_only || uiSync.zemax_pop_result.preview_only);
+  const huygensPreview = uiSync.zemax_huygens && (uiSync.bench_preview_only || uiSync.zemax_huygens.preview_only);
+  if (uiSync.zemax_pop_result && !popPreview) {
     try {
-      zemaxState.popResult = uiSync.zemax_pop_result;
-      renderZemaxPopResults(uiSync.zemax_pop_result);
+      renderZemaxPopResults(uiSync.zemax_pop_result, benchSig);
       syncedZemax = true;
     } catch (e) {}
+  }
+  if (uiSync.zemax_huygens && !huygensPreview) {
+    try {
+      renderZemaxHuygensResults(uiSync.zemax_huygens, benchSig);
+      syncedZemax = true;
+    } catch (e) {}
+  }
+  if (uiSync.scheme_snapshots) renderSchemeSnapshots(uiSync.scheme_snapshots);
+  if (uiSync.scheme_comparison) {
+    renderSchemeComparison(uiSync.scheme_comparison);
   }
 
   // Quick navigation pills when AI updated Zemax / specialized pack
@@ -2973,6 +4722,20 @@ async function applyAiUiSync(uiSync, replyDiv) {
     btnZ.textContent = "↗ 切到 Zemax 深度仿真面板查看结果";
     btnZ.onclick = () => switchMainTab("zemax");
     navBar.appendChild(btnZ);
+  }
+  if (uiSync.scheme_comparison) {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-ghost text-[11px] py-1 px-2";
+    btn.textContent = "⚖ 查看 A/B 对比";
+    btn.onclick = showSchemeComparison;
+    navBar.appendChild(btn);
+  }
+  if (popPreview || huygensPreview) {
+    const notice = document.createElement("span");
+    notice.className = "text-[11px] text-slate-400";
+    const methods = [huygensPreview && "惠更斯 PSF", popPreview && "POP"].filter(Boolean).join(" / ");
+    notice.textContent = `${methods} 结果属于未应用的提案预览，未替换工作台结果。`;
+    navBar.appendChild(notice);
   }
   if (uiSync.metric_packs_updated) {
     const badge = document.createElement("span");
@@ -2993,6 +4756,7 @@ async function applyAiUiSync(uiSync, replyDiv) {
     badge.textContent = "✓ Harness 技能已保存并热生效";
     navBar.appendChild(badge);
   }
+  renderDownloadAssist(replyDiv, uiSync.manual_download_assist);
   if (navBar.childNodes.length && replyDiv) {
     replyDiv.appendChild(navBar);
   }
@@ -3021,44 +4785,129 @@ async function cancelAiChat() {
   }, 2500);
 }
 
-function _renderAiPendingStatus(pendingDiv, st) {
-  if (!pendingDiv || !st || !st.found) return;
-  const elapsed = typeof st.elapsed_s === "number" ? `${st.elapsed_s.toFixed(0)}s` : "";
-  const label = st.current_label || "AI 正在处理中...";
-  const head = `<div class="flex items-center justify-between gap-2 text-slate-200 not-italic font-medium">
-    <span>⏳ ${escapeHtml(label)}</span>
-    <span class="text-[11px] text-slate-400 font-mono">${escapeHtml(elapsed)}</span>
-  </div>`;
-  const steps = Array.isArray(st.steps_done) ? st.steps_done : [];
-  let body = "";
-  if (steps.length) {
-    const rows = steps.slice(-6).map(t => {
-      const mark = t.ok ? `<span class="text-emerald-400">✓</span>` : `<span class="text-rose-400">✗</span>`;
-      const ms = typeof t.elapsed_ms === "number" ? (t.elapsed_ms >= 1000 ? `${(t.elapsed_ms / 1000).toFixed(1)}s` : `${t.elapsed_ms}ms`) : "";
-      return `<div class="text-[11px] text-slate-400 flex items-center justify-between gap-2">
-        <span class="truncate">${mark} ${escapeHtml(t.label || t.tool)} · ${escapeHtml(t.brief || t.summary || "")}</span>
-        <span class="shrink-0 font-mono text-[10px] text-slate-500">${escapeHtml(ms)}</span>
-      </div>`;
-    }).join("");
-    body = `<div class="mt-1.5 pt-1.5 border-t border-slate-700/60 space-y-0.5 not-italic">${rows}</div>`;
+function renderPlan(steps) {
+  const plan = byId("aiPlanCard");
+  plan.classList.toggle("hidden", !steps.length);
+  const done = steps.filter(step => step.status === "done").length;
+  plan.querySelector("summary").textContent = `任务计划 · ${done}/${steps.length}`;
+  const icons = { done: "☑", pending: "☐", in_progress: "◉", blocked: "⚠" };
+  plan.querySelector("ol").replaceChildren(...steps.map(step => {
+    const item = document.createElement("li");
+    item.className = { done: "text-emerald-400", in_progress: "text-sky-300", blocked: "text-amber-300" }[step.status] || "text-slate-400";
+    item.textContent = icons[step.status] + " " + step.title;
+    return item;
+  }));
+}
+
+function updateContextMeter(data) {
+  const meter = byId("aiContextMeter");
+  const pct = Math.round(100 * data.prompt_tokens / data.context_window);
+  const fmt = n => n >= 1000 ? +(n / 1000).toFixed(1) + "k" : n;
+  meter.textContent = `上下文 ${fmt(data.prompt_tokens)} / ${fmt(data.context_window)} (${pct}%)`;
+  meter.style.color = pct >= +byId("aiCompactTrigger").value ? "#fda4af" : pct >= 60 ? "#fcd34d" : "#6ee7b7";
+  meter.title = data.source === "api" ? "模型返回的输入用量" : "本地估算";
+}
+
+async function readChatStream(response, onEvent) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("AI 流提前结束");
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {
+        const [event, line] = buffer.slice(0, end).split("\n");
+        buffer = buffer.slice(end + 2);
+        if (event.startsWith(":")) continue;
+        const kind = event.slice(7), data = JSON.parse(line.slice(6));
+        if (kind === "error") throw new Error(data.detail);
+        if (kind === "done") return data;
+        onEvent(kind, data);
+      }
+    }
+  } finally {
+    reader.releaseLock();
   }
-  pendingDiv.innerHTML = head + body;
 }
 
 async function sendAiChat() {
+  if (uploadingFiles) return projectNotice("请等待附件处理完成");
+  if (!activeProjectId || sessionBusy) return;
+  const pending = pendingByProject.get(activeProjectId) || [];
+  if (!byId("aiInput").value.trim() && !pending.length) return;
+  if (pending.filter(a => a.kind === "image").reduce((n, a) => n + a.size_bytes, 0) > 32 * 1024 * 1024)
+    return projectNotice("每轮图片总量不得超过 32 MB");
+  sessionBusy = true;
+  try {
+    await runAiTurn();
+  } catch (e) {
+    projectNotice(e.message);
+  } finally {
+    sessionBusy = false;
+    await Promise.all([loadProjectMemories(), loadProjectsList(), loadSchemeSnapshots()])
+      .catch(e => projectNotice(e.message));
+  }
+}
+
+function approvalCard(box, data) {
+  const card = document.createElement("section");
+  card.className = "rounded-lg border border-amber-700/60 bg-slate-900 p-2.5 space-y-2 text-xs";
+  const title = document.createElement("strong"), badge = document.createElement("span");
+  title.textContent = "审批 · " + data.label + " ";
+  badge.className = "badge text-amber-300 bg-amber-950/60";
+  badge.textContent = ({ low: "低风险", write: "写操作", external: "外部调用" })[data.risk_level] || "工具";
+  const preview = document.createElement("pre"), actions = document.createElement("div");
+  preview.className = "text-[11px] whitespace-pre-wrap break-all max-h-36 overflow-auto bg-slate-950 p-2 rounded";
+  preview.textContent = data.tool + "\n" + data.args_preview;
+  actions.className = "flex flex-wrap gap-1.5 items-center";
+  const status = document.createElement("span");
+  status.setAttribute("role", "status");
+  card.append(title, badge, preview, actions, status);
+  box.append(card);
+  function finish(decision) {
+    actions.replaceChildren();
+    status.textContent = ({ allow_once: "✓ 已批准本次", allow_run: "⚡ 本轮此工具已获批准",
+      deny: "✕ 已拒绝", timeout: "审批已超时", cancelled: "审批已取消" })[decision] || "审批已结束";
+  }
+  for (const [decision, label] of [["allow_once", "✓ 批准本次"], ["allow_run", "⚡ 本轮自动批准"], ["deny", "✕ 拒绝"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-ghost text-[11px] " + (decision === "deny" ? "text-rose-300" : "text-emerald-300");
+    button.textContent = label;
+    if (decision === "allow_run") button.title = "仅限本轮的同一工具";
+    button.onclick = async () => {
+      for (const b of actions.children) b.disabled = true;
+      status.textContent = "提交中…";
+      try {
+        const result = await projectRequest("/api/ai/approval/" + encodeURIComponent(data.approval_id), "POST", { decision });
+        finish(result.approval.status);
+      } catch (err) {
+        if (!actions.childElementCount) return;
+        status.textContent = err.message;
+        for (const b of actions.children) b.disabled = false;
+      }
+    };
+    actions.append(button);
+  }
+  return finish;
+}
+
+async function runAiTurn() {
   const inp = document.getElementById("aiInput");
   const btnSend = document.getElementById("btnAiSend");
   const btnStop = document.getElementById("btnAiStop");
-  const msg = inp.value.trim();
-  if (!msg || _activeAiRun) return;
+  if (_activeAiRun) return;
+  const msg = inp.value.trim() || "请分析附件。";
+  const attachments = pendingByProject.get(activeProjectId) || [];
+  pendingByProject.delete(activeProjectId);
+  renderPendingAttachments();
   inp.value = "";
   autoResizeAiInput(inp);
 
   const box = document.getElementById("aiMessages");
-  const userDiv = document.createElement("div");
-  userDiv.className = "bg-sky-900/50 rounded-lg p-2.5 text-slate-100 ml-6 whitespace-pre-wrap break-words select-text";
-  userDiv.textContent = msg;
-  box.appendChild(userDiv);
+  appendAiUserMessage(box, msg, attachments);
 
   const pendingDiv = document.createElement("div");
   pendingDiv.className = "bg-slate-800/60 rounded-lg p-2.5 text-slate-400 italic";
@@ -3068,7 +4917,7 @@ async function sendAiChat() {
 
   const runId = `airun-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const controller = new AbortController();
-  const runState = { runId, controller, cancelledByUser: false, timer: null };
+  const runState = { runId, controller, cancelledByUser: false, originalSpec: null };
   _activeAiRun = runState;
 
   btnSend.disabled = true;
@@ -3078,32 +4927,85 @@ async function sendAiChat() {
     btnStop.classList.remove("hidden");
   }
 
-  runState.timer = setInterval(async () => {
-    if (_activeAiRun !== runState) return;
-    try {
-      const sr = await fetch(`/api/ai/chat/status/${encodeURIComponent(runId)}`);
-      if (sr.ok) {
-        const st = await sr.json();
-        _renderAiPendingStatus(pendingDiv, st);
-        box.scrollTop = box.scrollHeight;
+  renderPlan([]);
+  const thinking = document.createElement("div"), reply = document.createElement("div");
+  thinking.className = "max-h-36 overflow-y-auto text-xs text-slate-400";
+  reply.className = "text-slate-100";
+  pendingDiv.className = "space-y-2 whitespace-pre-wrap break-words p-2";
+  pendingDiv.replaceChildren(thinking, reply);
+  let tool;
+  const toolRows = new Map(), approvals = new Map(), children = new Map();
+  function onEvent(kind, data) {
+    if (runState.cancelledByUser) return;
+    if (kind === "run_start") thinking.textContent = "正在处理…";
+    if (kind === "thinking_delta") {
+      thinking.append(data.delta);
+      thinking.scrollTop = thinking.scrollHeight;
+    }
+    if (kind === "content_delta") reply.append(data.delta);
+    if (kind === "context_usage") updateContextMeter(data);
+    if (kind === "plan_update") renderPlan(data.steps);
+    if (kind === "compacted") {
+      if (data.summary) renderCompaction(data);
+      thinking.append(data.emergency ? " · 已压缩上下文，正在重试…" : " · 已压缩上下文");
+    }
+    if (kind === "approval_required") approvals.set(data.approval_id, approvalCard(box, data));
+    if (kind === "approval_resolved") {
+      approvals.get(data.approval_id)?.(data.status);
+      approvals.delete(data.approval_id);
+    }
+    if (kind === "subagent_start" || kind === "subagent_done") {
+      const badge = children.get(data.subagent_id) || document.createElement("div");
+      children.set(data.subagent_id, badge);
+      badge.className = "badge bg-indigo-950/60 text-indigo-200 px-2 py-1";
+      badge.textContent = "子任务 · " + data.role + (kind === "subagent_start" ? " · 进行中…" :
+        (data.ok ? " · ✓ 完成" : " · ⚠ 未完成") + " · " + data.steps_used + " 步");
+      pendingDiv.insertBefore(badge, reply);
+    }
+    if (kind === "tool_start") {
+      tool = document.createElement("div");
+      tool.className = "card px-2 py-1 text-xs text-sky-300";
+      tool.textContent = "⏳ " + data.label;
+      pendingDiv.insertBefore(tool, reply);
+      toolRows.set(data.tool_call_id, tool);
+    }
+    if (kind === "tool_progress" && tool) tool.textContent = data.message + (data.pct == null ? "" : " " + data.pct + "%");
+    if (kind === "tool_result" && tool) {
+      tool = toolRows.get(data.tool_call_id) || tool;
+      tool.textContent = (data.ok ? "✓ " : "⚠ ") + data.label + " · " + data.summary;
+      tool.classList.add(data.ok ? "text-emerald-300" : "text-amber-300");
+    }
+    if (kind === "live_sync" && autoApply) {
+      if (data.live_bench_spec && JSON.stringify(data.live_bench_spec) !== JSON.stringify(state.spec)) {
+        runState.originalSpec ??= structuredClone(state.spec);
+        applyAiBenchBuild(data.live_bench_spec, false);
+        aiPrevSpecBackup = runState.originalSpec;
       }
-    } catch (e) {}
-  }, 900);
+      if (data.live_fast_rail) renderFastRailResult(data.live_fast_rail);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
 
   const autoApply = !!(document.getElementById("aiAutoApplyBuild")?.checked);
+  const requestSpecKey = JSON.stringify(state.spec);
   let r, d;
   try {
-    r = await fetch("/api/ai/chat", {
+    await settingsWrite;
+    const stream = typeof ReadableStream !== "undefined" && typeof TextDecoderStream !== "undefined";
+    r = await fetch(stream ? "/api/ai/chat/stream" : "/api/ai/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
+        project_id: activeProjectId,
         message: msg,
+        attachment_ids: attachments.map(a => a.id),
         spec: state.spec,
         api_base: document.getElementById("aiApiBase")?.value.trim() || _aiStoredConfig.api_base || null,
         api_key: document.getElementById("aiApiKey")?.value.trim() || null,
         model: document.getElementById("aiModel")?.value.trim() || _aiStoredConfig.model || null,
         reasoning_effort: getAiReasoningEffort(),
+        approval_mode: "auto",
         allow_auto_apply: autoApply,
         session_id: window._aiSessionId || null,
         run_id: runId,
@@ -3116,7 +5018,7 @@ async function sendAiChat() {
         } : null,
       }),
     });
-    d = await r.json();
+    d = r.ok && stream ? await readChatStream(r, onEvent) : await r.json();
   } catch (e) {
     r = { ok: false };
     if (runState.cancelledByUser || e.name === "AbortError") {
@@ -3125,7 +5027,6 @@ async function sendAiChat() {
       d = { detail: `网络或后端请求失败: ${e.message}` };
     }
   } finally {
-    if (runState.timer) clearInterval(runState.timer);
     if (_activeAiRun === runState) _activeAiRun = null;
     btnSend.disabled = false;
     if (btnStop) {
@@ -3133,12 +5034,14 @@ async function sendAiChat() {
       btnStop.disabled = false;
       btnStop.textContent = "■ 停止";
     }
+    for (const finish of approvals.values()) finish(runState.cancelledByUser ? "cancelled" : "closed");
     pendingDiv.remove();
   }
 
   const replyText = r.ok ? d.reply : `请求失败: ${d.detail}`;
   if (r.ok) {
     if (d.session_id) window._aiSessionId = d.session_id;
+    if (d.compacted?.summary) renderCompaction(d.compacted);
     aiChatHistory.push({ role: "user", content: msg });
     aiChatHistory.push({ role: "assistant", content: replyText });
     if (aiChatHistory.length > 16) aiChatHistory = aiChatHistory.slice(-16);
@@ -3182,50 +5085,13 @@ async function sendAiChat() {
     replyDiv.appendChild(skBar);
   }
 
-  // Collapsible Tool Execution Trace
-  if (r.ok && Array.isArray(d.tool_trace) && d.tool_trace.length) {
-    const tDet = document.createElement("details");
-    tDet.className = "rounded bg-slate-950/80 border border-sky-800/50 px-2 py-1.5";
-    const tSum = document.createElement("summary");
-    tSum.className = "cursor-pointer text-[11px] text-sky-300 font-medium select-none";
-    const labels = d.tool_trace.map(t => `${t.ok ? "✓" : "✕"}${t.label}`).join(" → ");
-    tSum.textContent = `🔧 已自动调用 ${d.tool_trace.length} 项工具：${labels}`;
-    const tList = document.createElement("div");
-    tList.className = "mt-1.5 pt-1.5 border-t border-slate-800 space-y-1 text-[10px]";
-    d.tool_trace.forEach(t => {
-      const row = document.createElement("div");
-      row.className = "flex items-center justify-between gap-2 text-slate-300";
-      row.innerHTML = `<span><span class="${t.ok ? "text-emerald-400" : "text-red-400"}">${t.ok ? "✓" : "✕"}</span> <strong>${escapeHtml(t.label)}</strong> · ${escapeHtml(t.brief || "")}</span><span class="text-slate-500 font-mono shrink-0">${t.elapsed_ms}ms</span>`;
-      tList.appendChild(row);
-    });
-    tDet.appendChild(tSum);
-    tDet.appendChild(tList);
-    replyDiv.appendChild(tDet);
-  }
-
-  if (r.ok && d.reasoning) {
-    const det = document.createElement("details");
-    det.className = "rounded bg-slate-900/70 border border-slate-700/70 px-2 py-1.5";
-    const sum = document.createElement("summary");
-    sum.className = "cursor-pointer text-[11px] text-violet-300/90 font-medium select-none";
-    sum.textContent = "💭 思考过程（点击展开）";
-    const rBody = document.createElement("div");
-    rBody.className = "mt-1.5 pt-1.5 border-t border-slate-800 text-[11px] text-slate-400 whitespace-pre-wrap break-words leading-relaxed select-text";
-    rBody.textContent = d.reasoning;
-    det.appendChild(sum);
-    det.appendChild(rBody);
-    replyDiv.appendChild(det);
-  }
-
-  const bodyDiv = document.createElement("div");
-  bodyDiv.className = "space-y-1.5 break-words leading-relaxed select-text";
-  bodyDiv.innerHTML = renderAiMarkdownSafe(replyText);
-  replyDiv.appendChild(bodyDiv);
+  appendAiResponse(replyDiv, replyText, r.ok ? d : {});
 
   // Sync tool outputs directly to the active workbench / Zemax / metric pack panels
   let syncInfo = { syncedZemax: false, syncedBench: false };
   if (r.ok && d.ui_sync && Object.keys(d.ui_sync).length) {
-    syncInfo = await applyAiUiSync(d.ui_sync, replyDiv);
+    syncInfo = await applyAiUiSync(d.ui_sync, replyDiv, requestSpecKey);
+    if (runState.originalSpec) aiPrevSpecBackup = runState.originalSpec;
   }
 
   if (r.ok && d.proposal && d.proposal.proposal_type === "bench_build") {
@@ -3241,7 +5107,7 @@ async function sendAiChat() {
         (st, i) =>
           `<div class="flex items-start justify-between gap-2 text-[11px] bg-slate-950/70 rounded px-2 py-1">
             <div><span class="text-emerald-300 font-semibold">${i + 1}. ${escapeHtml(st.role)}</span> · <span class="text-slate-200">${escapeHtml(st.matched)}</span></div>
-            <span class="text-slate-400 shrink-0 font-mono">距 ${st.spacing_mm}mm</span>
+            <span class="text-slate-400 shrink-0 font-mono">距 ${escapeHtml(st.spacing_mm)}mm</span>
           </div>`
       )
       .join("");
@@ -3287,8 +5153,8 @@ async function sendAiChat() {
     const card = document.createElement("div");
     card.className = "mt-2 p-2 rounded bg-slate-900 border border-violet-700/60 space-y-1.5";
     card.innerHTML = `
-      <div class="font-semibold text-violet-300">自定义指标配方：${rec.name} (${rec.unit || "无量纲"})</div>
-      <div class="font-mono text-[10px] text-sky-300 break-all">${rec.source_kind}: ${rec.expression}</div>
+      <div class="font-semibold text-violet-300">自定义指标配方：${escapeHtml(rec.name)} (${escapeHtml(rec.unit || "无量纲")})</div>
+      <div class="font-mono text-[10px] text-sky-300 break-all">${escapeHtml(rec.source_kind)}: ${escapeHtml(rec.expression)}</div>
     `;
     const btn = document.createElement("button");
     btn.className = "btn btn-emerald text-xs w-full";
@@ -3296,6 +5162,7 @@ async function sendAiChat() {
     btn.onclick = async () => {
       btn.disabled = true;
       btn.textContent = "试算验真中...";
+      const projectId = activeProjectId;
       const tr = await fetch("/api/metrics/custom", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3309,6 +5176,7 @@ async function sendAiChat() {
       }
       btn.textContent = `✓ 已加入！当前试算值 = ${td.trial_result.value} ${rec.unit || ""}`;
       await loadMetricPacks();
+      if (projectId !== activeProjectId) return;
       const updated = new Map((state.metricResults || []).map(x => [x.metric_id, x]));
       updated.set(td.trial_result.metric_id, td.trial_result);
       state.metricResults = Array.from(updated.values());
@@ -3378,11 +5246,33 @@ const zemaxState = {
   status: { connected: false, mode: "disconnected" },
   coreResult: null,
   corePlotTab: "spot",
+  huygensResult: null,
+  lastHuygensBenchSig: null,
   popResult: null,
-  popJobId: null,
-  popPollTimer: null,
+  lastPopBenchSig: null,
   popSliceIndex: 0,
+  syncedBench: null,
+  scanJobs: {},
 };
+
+function currentBenchHash(benchSig) {
+  return (fastRailResult?.specKey === benchSig && fastRailResult.data.spec_sha256)
+    || (zemaxState.syncedBench?.sig === benchSig && zemaxState.syncedBench.hash)
+    || null;
+}
+
+function updateZemaxStaleBadges() {
+  if (!zemaxState.huygensResult && !zemaxState.popResult) return;
+  const sig = JSON.stringify(state.spec);
+  const hash = currentBenchHash(sig);
+  for (const [id, result, resultSig] of [
+    ["zHuygensStaleBadge", zemaxState.huygensResult, zemaxState.lastHuygensBenchSig],
+    ["zPopStaleBadge", zemaxState.popResult, zemaxState.lastPopBenchSig],
+  ]) {
+    const stale = result && (resultSig !== sig || (hash && result.spec_sha256 !== hash));
+    document.getElementById(id)?.classList.toggle("hidden", !stale);
+  }
+}
 
 function applyZemaxFeatureUI(cfg) {
   if (!cfg) return;
@@ -3458,11 +5348,6 @@ async function toggleZemaxIntegration(enabled) {
     if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
     applyZemaxFeatureUI(d);
     if (d.zemax_status) updateZemaxStatusUI(d.zemax_status);
-    // Refresh Harness extensions list if modal is open
-    const extModal = document.getElementById("harnessExtModal");
-    if (extModal && !extModal.classList.contains("hidden")) {
-      loadHarnessPlugins();
-    }
   } catch (e) {
     if (chk) chk.checked = zemaxState.enabled;
     alert("切换 Zemax 开关失败：" + e.message);
@@ -3477,7 +5362,12 @@ function switchMainTab(tab) {
   if (tab === "zemax" && !zemaxState.enabled) {
     tab = "bench";
   }
+  const changed = zemaxState.activeTab !== tab;
   zemaxState.activeTab = tab;
+  if (changed) {
+    saveUiSettings();
+    scheduleProjectWorkspaceSave();
+  }
   const isZ = tab === "zemax";
   document.getElementById("viewBench").classList.toggle("hidden", isZ);
   document.getElementById("viewZemax").classList.toggle("hidden", !isZ);
@@ -3492,15 +5382,17 @@ function switchMainTab(tab) {
     ? "px-3 py-1 rounded-md font-medium bg-indigo-600 text-white flex items-center gap-1.5 transition"
     : "px-3 py-1 rounded-md font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition";
 
-  if (isZ) {
-    refreshZemaxStatus();
-    setTimeout(() => {
-      ["zCorePlotMain", "zPopAxialHeatmap", "zPopAxialCurves", "zPopSlice2d", "zPopSlice1d"].forEach(id => {
-        const el = document.getElementById(id);
-        if (el && el.data) Plotly.Plots.resize(el);
-      });
-    }, 60);
-  }
+  if (isZ) refreshZemaxStatus();
+  setTimeout(() => {
+    if (tab !== zemaxState.activeTab || typeof Plotly === "undefined") return;
+    const plotIds = isZ
+      ? ["zCorePlotMain", "zPopAxialHeatmap", "zPopAxialCurves", "zPopSlice2d", "zPopSlice1d", "zHuygensHeatmap", "zHuygensRadial", "zHuygensAxial"]
+      : SCHEME_PLOTS.map(p => p[0]);
+    plotIds.forEach(id => {
+      const el = document.getElementById(id);
+      if (el?.data && el.getClientRects().length) Plotly.Plots.resize(el);
+    });
+  }, 60);
 }
 
 function setZemaxError(msg) {
@@ -3535,7 +5427,12 @@ function setZemaxWarnings(list) {
 }
 
 function updateZemaxStatusUI(info) {
-  zemaxState.status = info || { connected: false, mode: "disconnected" };
+  // The sync endpoint reports spec_sha256; legacy status polls omit the loaded hash.
+  const loadedHash = info?.connected
+    ? Object.hasOwn(info, "loaded_spec_sha256") ? info.loaded_spec_sha256
+      : Object.hasOwn(info, "spec_sha256") ? info.spec_sha256 : zemaxState.status.loaded_spec_sha256
+    : null;
+  zemaxState.status = { mode: "disconnected", ...info, loaded_spec_sha256: loadedHash ?? null };
   const connected = !!zemaxState.status.connected;
   const connDot = document.getElementById("zemaxConnDot");
   const tabDot = document.getElementById("zemaxTabDot");
@@ -3590,6 +5487,8 @@ function populateZemaxSystemSelectors(sys) {
   fillSel("zPopWave", waves, w => `${(w.wavelength_um * 1000).toFixed(0)}nm`);
   fillSel("zCoreField", fields, f => `F${f.index}: (${f.x}, ${f.y})`);
   fillSel("zPopField", fields, f => `F${f.index}`);
+  fillSel("zHuygensWave", waves, w => `${(w.wavelength_um * 1000).toFixed(1)} nm`);
+  fillSel("zHuygensField", fields, f => `F${f.index}: (${f.x}, ${f.y})`);
 
   const endInp = document.getElementById("zPopEnd");
   if (endInp && sys.num_surfaces >= 2) {
@@ -3667,17 +5566,20 @@ async function syncBenchToZemax() {
     return;
   }
   const btn = document.getElementById("btnZemaxSync");
+  const sig = JSON.stringify(state.spec);
   btn.disabled = true;
   btn.textContent = "⏳ 正在导出并同步...";
   try {
     const r = await fetch("/api/zemax/sync-bench", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(state.spec),
+      body: sig,
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || "同步失败");
     updateZemaxStatusUI(d);
+    zemaxState.syncedBench = { sig, hash: d.loaded_spec_sha256 ?? d.spec_sha256 };
+    updateZemaxStaleBadges();
   } catch (e) {
     setZemaxError(`同步光路失败：${e.message}`);
   } finally {
@@ -3754,20 +5656,26 @@ async function runZemaxCoreAnalysis() {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || "复核计算失败");
-    zemaxState.coreResult = d;
-    setZemaxWarnings(d.warnings || []);
-    renderZemaxCoreSummary(d);
-    renderZemaxComparison(d);
-    document.getElementById("zCorePlotWrap").classList.remove("hidden");
-    // Pick first available plot tab
-    const firstTab = d.spot ? "spot" : d.wavefront ? "wavefront" : d.huygens_psf ? "huygens_psf" : d.mtf ? "mtf" : "chromatic";
-    switchZemaxCorePlotTab(firstTab);
+    displayZemaxCore(d);
   } catch (e) {
     setZemaxError(`Zemax 核心复核失败：${e.message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = "▶ 运行 Zemax 核心复核";
   }
+}
+
+function displayZemaxCore(d, stale = false) {
+  zemaxState.coreResult = d;
+  zemaxState.lastCoreBenchSig = stale ? "stale" : JSON.stringify(state.spec);
+  scheduleProjectWorkspaceSave();
+  setZemaxWarnings(d.warnings || []);
+  renderZemaxCoreSummary(d);
+  renderZemaxComparison(d);
+  const tab = d.spot ? "spot" : d.wavefront ? "wavefront" : d.huygens_psf ? "huygens_psf" :
+    d.mtf ? "mtf" : d.chromatic ? "chromatic" : null;
+  byId("zCorePlotWrap").classList.toggle("hidden", !tab);
+  if (tab) switchZemaxCorePlotTab(tab);
 }
 
 function renderZemaxCoreSummary(d) {
@@ -3788,8 +5696,8 @@ function renderZemaxCoreSummary(d) {
     .map(
       ([k, v]) => `
       <div class="card-sub p-2.5">
-        <div class="text-[11px] text-slate-400">${k}</div>
-        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${v}</div>
+        <div class="text-[11px] text-slate-400">${escapeHtml(k)}</div>
+        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${escapeHtml(v)}</div>
       </div>`
     )
     .join("");
@@ -3823,9 +5731,9 @@ function renderZemaxComparison(d) {
       return `
         <tr>
           <td class="py-1.5 px-2 text-slate-200">${escapeHtml(row.label)}</td>
-          <td class="py-1.5 px-2 text-right font-mono text-indigo-200">${fmtV(row.zemax, row.unit)}</td>
-          <td class="py-1.5 px-2 text-right font-mono text-sky-200">${fmtV(row.lensbench, row.unit)}</td>
-          <td class="py-1.5 px-2 text-right font-mono text-slate-300">${diffTxt}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-indigo-200">${escapeHtml(fmtV(row.zemax, row.unit))}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-sky-200">${escapeHtml(fmtV(row.lensbench, row.unit))}</td>
+          <td class="py-1.5 px-2 text-right font-mono text-slate-300">${escapeHtml(diffTxt)}</td>
           <td class="py-1.5 px-2 text-right font-mono ${badgeCls}">${relTxt}</td>
         </tr>`;
     })
@@ -3977,7 +5885,7 @@ function renderZemaxCorePlot(tab) {
         traces.push({
           type: "scatter",
           mode: "lines",
-          name: `${s.description} - ${lbl}`,
+          name: `${escapeHtml(s.description)} - ${lbl}`,
           x: s.freq_lpmm,
           y: yArr,
           line: { color: col, width: 2, dash: ci % 2 === 1 ? "dash" : "solid" },
@@ -4033,7 +5941,629 @@ function renderZemaxCorePlot(tab) {
   }
 }
 
-// --- Section Z2: Physical Optics Propagation (POP) ---
+// --- Section Z2: Huygens PSF ---
+function toggleHuygensScan(enabled) {
+  const fields = document.getElementById("zHuygensScanFields");
+  fields.disabled = !enabled;
+  fields.classList.toggle("hidden", !enabled);
+}
+
+async function fetchZemaxScanJob(url, options) {
+  const r = await fetch(url, options);
+  if (r.ok) return r.json();
+  const detail = (await r.json().catch(() => null))?.detail;
+  const error = new Error(`HTTP ${r.status}${detail ? `: ${typeof detail === "string" ? detail : JSON.stringify(detail)}` : ""}`);
+  error.status = r.status;
+  throw error;
+}
+
+function finishZemaxScan(scan) {
+  delete zemaxState.scanJobs[scan.kind];
+  scan.run.disabled = false;
+  scan.cancel.disabled = false;
+  scan.cancel.classList.add("hidden");
+}
+
+async function pollZemaxScan(scan, job) {
+  scan.polling = true;
+  let failures = 0;
+  try {
+    while (true) {
+      if (job) {
+        scan.onProgress(job);
+        if (job.status !== "running" && job.status !== "queued") break;
+      }
+      await new Promise(resolve => setTimeout(resolve, failures ? 1500 : 650));
+      try {
+        job = await fetchZemaxScanJob(scan.url);
+        failures = 0;
+      } catch (e) {
+        job = null;
+        if ([404, 401, 403].includes(e.status) || ++failures === 5) {
+          scan.msg.textContent = `状态轮询已停止${failures === 5 ? "（连续失败 5/5）" : ""}；可尝试取消任务。`;
+          setZemaxError(`${scan.label} 状态轮询失败：${e.message}`);
+          return;
+        }
+        scan.msg.textContent = `状态轮询网络抖动，正在重试 (${failures}/5)...`;
+      }
+    }
+    if (job.status === "error") throw new Error(job.error || job.message);
+    if (job.result) scan.onResult(job.result, scan.benchSig);
+    finishZemaxScan(scan);
+  } catch (e) {
+    setZemaxError(`${scan.label} 失败：${e.message}`);
+    finishZemaxScan(scan);
+  } finally {
+    scan.polling = false;
+  }
+}
+
+async function runZemaxScan(kind, payload, msg, onProgress, onResult) {
+  const isHuygens = kind === "Huygens";
+  const baseUrl = `/api/zemax/${isHuygens ? "huygens-psf" : "pop"}`;
+  const run = document.getElementById(`btnZemaxRun${kind}`);
+  const cancel = document.getElementById(`btnZemaxCancel${kind}`);
+  const scan = { kind, label: isHuygens ? "惠更斯 PSF" : "POP", run, cancel, msg,
+    onProgress, onResult, benchSig: JSON.stringify(state.spec) };
+  zemaxState.scanJobs[kind] = scan;
+  run.disabled = true;
+  msg.textContent = `正在提交 ${scan.label} 任务…`;
+  let job;
+  try {
+    job = await fetchZemaxScanJob(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload, sync_from_spec: false,
+        expected_spec_sha256: zemaxState.status.loaded_spec_sha256 || null,
+      }),
+    });
+  } catch (e) {
+    msg.textContent = `${scan.label} 任务未能启动。`;
+    setZemaxError(`${scan.label} 启动失败：${e.message}`);
+    finishZemaxScan(scan);
+    return;
+  }
+  scan.url = `${baseUrl}/${encodeURIComponent(job.job_id)}`;
+  cancel.classList.remove("hidden");
+  await pollZemaxScan(scan, job);
+}
+
+async function cancelZemaxScan(kind) {
+  const scan = zemaxState.scanJobs[kind];
+  if (!scan?.url || scan.cancel.disabled) return;
+  scan.cancel.disabled = true;
+  let job;
+  try {
+    job = await fetchZemaxScanJob(`${scan.url}/cancel`, { method: "POST" });
+  } catch (e) {
+    if (zemaxState.scanJobs[kind] !== scan) return;
+    setZemaxError(`取消 ${scan.label} 失败：${e.message}`);
+    if (e.status === 404 && !scan.polling) {
+      scan.msg.textContent = "任务已不存在。";
+      finishZemaxScan(scan);
+    }
+    return;
+  } finally {
+    if (zemaxState.scanJobs[kind] === scan) scan.cancel.disabled = false;
+  }
+  if (zemaxState.scanJobs[kind] === scan && !scan.polling) {
+    setZemaxError("");
+    await pollZemaxScan(scan, job);
+  }
+}
+
+async function runZemaxHuygens(form) {
+  const run = document.getElementById("btnZemaxRunHuygens");
+  if (run.disabled) return;
+  setZemaxError("");
+  if (!zemaxState.status.connected) {
+    setZemaxError("请先点击「连接 Zemax 引擎」。");
+    return;
+  }
+  const data = new FormData(form);
+  const payload = Object.fromEntries([...data].filter(([k]) => k !== "z_scan").map(([k, v]) => [k, Number(v)]));
+  payload.z_scan = data.has("z_scan");
+  const bar = document.getElementById("zHuygensProgressBar");
+  const msg = document.getElementById("zHuygensProgressMsg");
+  document.getElementById("zHuygensProgress").classList.remove("hidden");
+  bar.value = 0;
+  await runZemaxScan("Huygens", payload, msg, job => {
+    bar.value = job.progress_pct;
+    msg.textContent = `${job.message} · ${job.done}/${job.total} · ${job.elapsed_s} s`;
+  }, renderZemaxHuygensResults);
+}
+
+function cancelZemaxHuygens() {
+  return cancelZemaxScan("Huygens");
+}
+
+const HUYGENS_PLOT_LAYOUT = {
+  paper_bgcolor: "#020617",
+  plot_bgcolor: "#020617",
+  font: { color: "#cbd5e1", size: 11 },
+  margin: { l: 60, r: 58, t: 48, b: 48 },
+  legend: { orientation: "h", y: 1.14 },
+};
+
+function renderZemaxHuygensResults(res, benchSig) {
+  const warnings = document.getElementById("zHuygensWarnings");
+  warnings.replaceChildren(...(res.warnings || []).map(warning => {
+    const item = document.createElement("li");
+    item.textContent = warning;
+    return item;
+  }));
+  warnings.classList.toggle("hidden", !warnings.childElementCount);
+  if (!res.planes.length) return;
+  zemaxState.huygensResult = res;
+  zemaxState.lastHuygensBenchSig = benchSig;
+  updateZemaxStaleBadges();
+
+  const s = res.axial_summary;
+  const unit = (v, suffix, lowerBound = false) => v == null ? "—" : `${lowerBound ? "≥" : ""}${v.toFixed(3)}${suffix}`;
+  const pct = v => unit(v == null ? null : 100 * v, "%");
+  const cards = [
+    ["最佳面位置（工作距离）", unit(s.best_working_distance_mm, " mm")],
+    ["Bessel 有效长度（FWHM / 1/e²）", `${unit(s.bessel_fwhm_length_mm, " mm", s.clipped_low || s.clipped_high)} / ${unit(s.bessel_1e2_length_mm, " mm", s.clipped_1e2_low || s.clipped_1e2_high)}`],
+    ["主瓣 FWHM", unit(s.best_main_lobe_fwhm_um, " µm")],
+    ["第一暗环半径 r₀", unit(s.best_first_dark_ring_um, " µm")],
+    ["第一旁瓣相对峰值比", pct(s.best_first_sidelobe_ratio)],
+    ["主瓣包围能量占比", pct(s.best_main_lobe_energy_fraction)],
+    ["旁瓣总能量占比", pct(s.best_sidelobe_energy_fraction)],
+  ];
+  document.getElementById("zHuygensCards").innerHTML = cards.map(([k, v]) => `
+    <div class="card-sub p-2.5"><div class="text-[11px] text-slate-400">${escapeHtml(k)}</div>
+    <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${escapeHtml(v)}</div></div>`).join("");
+  document.getElementById("zHuygensResults").classList.remove("hidden");
+  const slider = document.getElementById("zHuygensSlider");
+  slider.max = String(res.planes.length - 1);
+  slider.value = String(res.best_plane_index ?? 0);
+  slider.disabled = res.planes.length < 2;
+  renderHuygensSlice(Number(slider.value));
+
+  const axial = document.getElementById("zHuygensAxial");
+  axial.classList.toggle("hidden", res.planes.length < 2);
+  if (res.planes.length < 2) return;
+  const x = s.axial_working_distance_mm;
+  const trace = (name, y, color, yaxis) => ({
+    type: "scatter", mode: "lines+markers", name, x, y, yaxis, line: { color },
+  });
+  Plotly.react(axial, [
+    trace("轴心光强 I(0,z)", s.axial_center_irradiance, "#fbbf24", "y"),
+    trace("主瓣 FWHM", s.axial_fwhm_um, "#38bdf8", "y2"),
+    trace("第一旁瓣峰值比", s.axial_first_sidelobe_ratio, "#c084fc", "y3"),
+    trace("旁瓣总能量占比", s.axial_sidelobe_energy_fraction, "#f472b6", "y3"),
+  ], {
+    ...HUYGENS_PLOT_LAYOUT,
+    xaxis: { title: "工作距离 (mm)", anchor: "y2", gridcolor: "#1e293b" },
+    yaxis: { title: "轴心光强", domain: [0.57, 1], gridcolor: "#1e293b" },
+    yaxis2: { title: "主瓣 FWHM (µm)", domain: [0, 0.43], gridcolor: "#1e293b" },
+    yaxis3: { title: "旁瓣占比", overlaying: "y2", side: "right", tickformat: ".0%", showgrid: false },
+  }, PLOTLY_CONFIG);
+}
+
+function renderHuygensSlice(index) {
+  const res = zemaxState.huygensResult;
+  const p = res.planes[index];
+  const label = document.getElementById("zHuygensSliceLabel");
+  const heatmap = document.getElementById("zHuygensHeatmap");
+  const radial = document.getElementById("zHuygensRadial");
+  label.textContent = `平面 ${index + 1}/${res.planes.length} · dz=${p.dz_mm.toFixed(3)} mm · 工作距离 ${p.working_distance_mm.toFixed(3)} mm`;
+  heatmap.classList.toggle("hidden", !p.ok);
+  radial.classList.toggle("hidden", !p.ok);
+  if (!p.ok) {
+    label.textContent += " · 未返回数据网格";
+    return;
+  }
+  const peak = Math.max(...res.axial_summary.axial_peak_irradiance);
+  Plotly.react(heatmap, [{
+    type: "heatmap", x: p.x_um, y: p.y_um, z: p.z, colorscale: "Inferno",
+    zmin: 0, zmax: peak || 1, colorbar: { title: "I" },
+    hovertemplate: "X=%{x:.2f} µm, Y=%{y:.2f} µm<br>I=%{z:.4g}<extra></extra>",
+  }], {
+    ...HUYGENS_PLOT_LAYOUT,
+    title: { text: "2D 像面光强", font: { size: 13 } },
+    xaxis: { title: "X (µm)" },
+    yaxis: { title: "Y (µm)", scaleanchor: "x" },
+  }, PLOTLY_CONFIG);
+  const prof = p.profile;
+  if (prof.is_hollow_ring) label.textContent += " · 轴心暗环";
+  Plotly.react(radial, [
+    { type: "scatter", mode: "lines", name: "I(r) / Imax", x: prof.radial_r_um, y: prof.radial_profile_norm, line: { color: "#38bdf8" } },
+    { type: "scatter", mode: "lines", name: "EE(r)", x: prof.encircled_energy_r_um, y: prof.encircled_energy_frac, line: { color: "#fbbf24" } },
+  ], {
+    ...HUYGENS_PLOT_LAYOUT,
+    xaxis: { title: "半径 r (µm)", gridcolor: "#1e293b" },
+    yaxis: { title: "归一化强度 / 累计包围能量", range: [0, 1.05], gridcolor: "#1e293b" },
+    shapes: prof.first_dark_ring_um == null ? [] : [{
+      type: "line", x0: prof.first_dark_ring_um, x1: prof.first_dark_ring_um,
+      y0: 0, y1: 1, yref: "paper", line: { color: "#cbd5e1", dash: "dot" },
+    }],
+  }, PLOTLY_CONFIG);
+}
+
+// --- Scheme snapshots and flexible A/B comparisons ---
+const SCHEME_PLOTS = [
+  ["schemeCompareRadialPlot", "radial", "最佳面径向光强", "半径 (µm)", "归一化光强", "r_um", "intensity_norm"],
+  ["schemeCompareEncircledPlot", "encircled", "最佳面包围能量", "半径 (µm)", "包围能量 (%)", "r_um", "ee_frac"],
+  ["schemeCompareAxialPlot", "axial", "轴向光强（峰值居中）", "相对峰值位置 (mm)", "归一化轴上光强", "dz_centered_mm", "center_irradiance_norm"],
+];
+const schemeCompareState = {
+  snapshots: [],
+  catalog: null,
+  selectedMetricIds: null, // null = follow catalog defaults
+  lastResult: null,
+};
+
+function showSchemeComparison() {
+  switchMainTab("bench");
+  document.getElementById("schemeCompareCard").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function requestSchemeComparison(path, payload, method) {
+  const opts = payload === undefined
+    ? (method ? { method } : undefined)
+    : { method: method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) };
+  compareRequests++;
+  try {
+    const r = await fetch(`/api/compare/${path}`, opts);
+    const data = await r.json();
+    if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${r.status}`);
+    return data;
+  } finally {
+    compareRequests--;
+  }
+}
+
+function getSelectedSchemeMetricIds() {
+  const boxes = [...document.querySelectorAll(".scheme-metric-cb")];
+  if (!boxes.length) return schemeCompareState.selectedMetricIds;
+  return boxes.filter(cb => cb.checked).map(cb => cb.value);
+}
+
+function renderSchemeMetricsGrid(catalog, preserveSelection = true) {
+  const grid = document.getElementById("schemeCompareMetricsGrid");
+  if (!grid || !catalog) return;
+  const prevCustomIds = new Set((schemeCompareState.catalog?.metrics || []).filter(m => m.custom).map(m => m.id));
+  schemeCompareState.catalog = catalog;
+  const allIds = new Set((catalog.metrics || []).map(m => m.id));
+  let checkedSet;
+  if (preserveSelection && Array.isArray(schemeCompareState.selectedMetricIds)) {
+    checkedSet = new Set(schemeCompareState.selectedMetricIds.filter(id => allIds.has(id)));
+    // Auto-check newly arrived custom / AI metrics so they show up immediately.
+    for (const m of (catalog.metrics || [])) {
+      if (m.custom && !prevCustomIds.has(m.id)) checkedSet.add(m.id);
+    }
+  } else {
+    checkedSet = new Set(catalog.recommended_ids || (catalog.metrics || []).filter(m => m.default_on).map(m => m.id));
+  }
+  if (JSON.stringify(schemeCompareState.selectedMetricIds) !== JSON.stringify([...checkedSet])) {
+    schemeCompareState.selectedMetricIds = [...checkedSet];
+    scheduleProjectWorkspaceSave();
+  }
+
+  const byGroup = new Map();
+  for (const g of (catalog.groups || [])) byGroup.set(g.id, { ...g, items: [] });
+  for (const m of (catalog.metrics || [])) {
+    if (!byGroup.has(m.group)) byGroup.set(m.group, { id: m.group, name: m.group, items: [] });
+    byGroup.get(m.group).items.push(m);
+  }
+  grid.replaceChildren();
+  for (const group of byGroup.values()) {
+    if (!group.items.length) continue;
+    const heading = document.createElement("div");
+    heading.className = `col-span-full text-[10px] font-semibold pt-1 ${group.id === "custom" ? "text-violet-300" : "text-sky-300/90"}`;
+    heading.textContent = group.name;
+    grid.appendChild(heading);
+    for (const m of group.items) {
+      const lbl = document.createElement("label");
+      lbl.className = "flex items-center gap-1.5 cursor-pointer select-none truncate py-0.5 text-slate-200 hover:text-white";
+      const tipParts = [m.label + (m.unit ? ` (${m.unit})` : "")];
+      if (m.description) tipParts.push(m.description);
+      if (m.custom) tipParts.push(m.source === "ai" ? "来源：AI 助手写入" : "来源：手动写入");
+      lbl.title = tipParts.join(" · ");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "scheme-metric-cb accent-emerald-500 shrink-0";
+      cb.value = m.id;
+      cb.checked = checkedSet.has(m.id);
+      cb.onchange = () => {
+        schemeCompareState.selectedMetricIds = getSelectedSchemeMetricIds();
+        scheduleProjectWorkspaceSave();
+        if (schemeCompareState.lastResult) runSchemeComparison();
+      };
+      const dot = document.createElement("span");
+      dot.className = `inline-block w-1.5 h-1.5 rounded-full shrink-0 ${m.has_data ? "bg-emerald-400" : "bg-slate-700"}`;
+      dot.title = m.has_data ? "当前所选方案已有此数据" : "所选方案暂缺此数据";
+      const txt = document.createElement("span");
+      txt.className = "truncate";
+      txt.textContent = m.label + (m.unit ? ` (${m.unit})` : "");
+      lbl.append(cb, dot, txt);
+      if (m.custom) {
+        const tag = document.createElement("span");
+        tag.className = `shrink-0 rounded px-1 text-[9px] ${m.source === "ai" ? "bg-violet-900/70 text-violet-200" : "bg-sky-900/70 text-sky-200"}`;
+        tag.textContent = m.source === "ai" ? "AI" : "自定义";
+        lbl.appendChild(tag);
+      }
+      grid.appendChild(lbl);
+    }
+  }
+}
+
+async function refreshSchemeMetricsCatalog(preserveSelection = true) {
+  try {
+    const id_a = document.getElementById("schemeCompareA")?.value || "";
+    const id_b = document.getElementById("schemeCompareB")?.value || "";
+    const qs = new URLSearchParams();
+    if (id_a) qs.set("id_a", id_a);
+    if (id_b) qs.set("id_b", id_b);
+    const catalog = await requestSchemeComparison(`metrics${qs.toString() ? "?" + qs.toString() : ""}`);
+    renderSchemeMetricsGrid(catalog, preserveSelection);
+  } catch (e) {
+    // Non-fatal; keep existing grid
+  }
+}
+
+function selectSchemeMetricsPreset(mode) {
+  const cat = schemeCompareState.catalog;
+  if (!cat) return;
+  const boxes = [...document.querySelectorAll(".scheme-metric-cb")];
+  const rec = new Set(cat.recommended_ids || []);
+  const avail = new Set((cat.metrics || []).filter(m => m.has_data).map(m => m.id));
+  boxes.forEach(cb => {
+    if (mode === "recommended") cb.checked = rec.has(cb.value);
+    else if (mode === "available") cb.checked = avail.has(cb.value);
+    else if (mode === "none") cb.checked = false;
+  });
+  schemeCompareState.selectedMetricIds = getSelectedSchemeMetricIds();
+  scheduleProjectWorkspaceSave();
+  if (schemeCompareState.lastResult) runSchemeComparison();
+}
+
+function toggleSchemeCustomMetricForm(force) {
+  const form = document.getElementById("schemeCustomMetricForm");
+  if (!form) return;
+  const show = force === undefined ? form.classList.contains("hidden") : Boolean(force);
+  form.classList.toggle("hidden", !show);
+  if (show) syncSchemeCustomTargetOptions();
+}
+
+function syncSchemeCustomTargetOptions() {
+  const sel = document.getElementById("schemeCustomTarget");
+  if (!sel) return;
+  const prev = sel.value;
+  const snaps = schemeCompareState.snapshots || [];
+  sel.replaceChildren(...snaps.map(s => makeOption(s.id, s.name)));
+  if (snaps.some(s => s.id === prev)) sel.value = prev;
+  else if (document.getElementById("schemeCompareA")?.value) sel.value = document.getElementById("schemeCompareA").value;
+}
+
+async function submitSchemeCustomMetric() {
+  const status = document.getElementById("schemeCompareStatus");
+  const snapId = document.getElementById("schemeCustomTarget")?.value;
+  const label = (document.getElementById("schemeCustomLabel")?.value || "").trim();
+  const value = Number(document.getElementById("schemeCustomValue")?.value);
+  const unit = (document.getElementById("schemeCustomUnit")?.value || "").trim();
+  const key = (document.getElementById("schemeCustomKey")?.value || "").trim();
+  const description = (document.getElementById("schemeCustomDesc")?.value || "").trim();
+  if (!snapId) { status.textContent = "请先保存至少一个方案快照后再写入自定义指标。"; return; }
+  if (!label || !Number.isFinite(value)) { status.textContent = "请填写有效的指标名称与数值。"; return; }
+  try {
+    const res = await requestSchemeComparison(`snapshots/${encodeURIComponent(snapId)}/metrics`, {
+      custom_metrics: [{ ...(key ? { key } : {}), label, value, unit, description }],
+      source: "user",
+    }, "PATCH");
+    renderSchemeSnapshots(res.snapshots, res.catalog);
+    document.getElementById("schemeCustomLabel").value = "";
+    document.getElementById("schemeCustomValue").value = "";
+    document.getElementById("schemeCustomDesc").value = "";
+    status.textContent = `已向「${res.snapshot.name}」写入自定义指标「${label}」。`;
+    if (schemeCompareState.lastResult) runSchemeComparison();
+  } catch (e) {
+    status.textContent = `写入自定义指标失败：${e.message}`;
+  }
+}
+
+function onSchemeCompareSelectionChange() {
+  refreshSchemeMetricsCatalog(true);
+}
+
+function renderSchemeSnapshots(snapshots, catalog = null) {
+  schemeCompareState.snapshots = snapshots || [];
+  const a = document.getElementById("schemeCompareA");
+  const b = document.getElementById("schemeCompareB");
+  const previous = [a.value, b.value];
+  const sourceLabels = { huygens: "惠更斯 PSF", pop: "POP" };
+  [a, b].forEach((select, i) => {
+    select.replaceChildren(...snapshots.map(s => {
+      const customCnt = Object.keys(s.summary?.custom_metrics || {}).length;
+      const tags = [sourceLabels[s.summary.wave_source] || (Object.keys(s.summary?.analysis || {}).length ? "体检" : "几何")];
+      if (customCnt) tags.push(`${customCnt}自定义`);
+      return makeOption(s.id, `${s.name} · ${tags.join("/")}`);
+    }));
+    if (snapshots.some(s => s.id === previous[i])) select.value = previous[i];
+    else if (snapshots[i]) select.value = snapshots[i].id;
+  });
+  if (snapshots.length > 1 && a.value === b.value) b.value = snapshots.find(s => s.id !== a.value).id;
+  document.getElementById("btnRunSchemeCompare").disabled = snapshots.length < 2;
+  document.getElementById("schemeCompareStatus").textContent =
+    snapshots.length ? `已保存 ${snapshots.length} / 16 个方案` : "暂无方案。请先保存两组光路。";
+  syncSchemeCustomTargetOptions();
+  if (catalog) renderSchemeMetricsGrid(catalog, true);
+  else refreshSchemeMetricsCatalog(true);
+}
+
+async function loadSchemeSnapshots() {
+  try {
+    const data = await requestSchemeComparison("snapshots");
+    renderSchemeSnapshots(data.snapshots || [], data.catalog || null);
+  } catch (e) {
+    document.getElementById("schemeCompareStatus").textContent = `加载快照失败：${e.message}`;
+  }
+}
+
+function snapshotWaveData(result, resultSig, benchSig, benchHash) {
+  if (!benchHash || result?.spec_sha256 !== benchHash || resultSig !== benchSig) return null;
+  const best = result.axial_summary?.best_plane_index ?? result.best_plane_index;
+  const profile = result.planes?.[best]?.profile || {};
+  const curves = ["radial_r_um", "radial_profile_norm", "encircled_energy_r_um", "encircled_energy_frac"];
+  const planes = (result.planes || []).map((_, i) => i === best
+    ? { profile: Object.fromEntries(curves.map(k => [k, profile[k]])) } : {});
+  return { spec_sha256: result.spec_sha256, config: result.config, axial_summary: result.axial_summary, best_plane_index: best, planes };
+}
+
+function snapshotAnalysisData(analysis, benchHash) {
+  if (!analysis || !benchHash || (analysis.spec_sha256 && analysis.spec_sha256 !== benchHash)) return null;
+  return {
+    spec_sha256: analysis.spec_sha256 || benchHash,
+    paraxial: analysis.paraxial?.data ? { data: analysis.paraxial.data } : undefined,
+    spot: analysis.spot?.data ? { data: analysis.spot.data } : undefined,
+    wavefront: analysis.wavefront?.data ? { data: analysis.wavefront.data } : undefined,
+    metric_results: (analysis.metric_results || []).slice(0, 40).map(m => ({
+      id: m.id, name: m.name, value: m.value, unit: m.unit, pack_id: m.pack_id, description: m.description,
+    })),
+  };
+}
+
+function snapshotZemaxCoreData(core, coreSig, benchSig, benchHash) {
+  if (!core?.summary) return null;
+  if (coreSig && coreSig !== benchSig) return null;
+  return { spec_sha256: benchHash || undefined, summary: core.summary };
+}
+
+function saveSchemeSnapshot() {
+  if (!state.spec) return;
+  byId("snapshotName").value = (state.spec.title || "").slice(0, 120);
+  byId("snapshotDialog").showModal();
+  byId("snapshotName").select();
+}
+
+byId("snapshotCancel").addEventListener("click", () => byId("snapshotDialog").close());
+byId("snapshotForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const name = byId("snapshotName").value.trim();
+  if (!name) return;
+  byId("snapshotDialog").close();
+  const setStatus = text => {
+    for (const id of ["schemeBenchStatus", "schemeCompareStatus", "zSchemeSaveStatus"]) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    }
+  };
+  setStatus("正在保存…");
+  try {
+    const spec = state.spec;
+    const benchSig = JSON.stringify(spec);
+    const benchHash = currentBenchHash(benchSig);
+    const data = await requestSchemeComparison("snapshots", {
+      name, spec,
+      fast_rail: fastRailResult?.specKey === benchSig
+        ? { spec_sha256: fastRailResult.data.spec_sha256, diagnostics: fastRailResult.data.diagnostics } : null,
+      huygens: snapshotWaveData(zemaxState.huygensResult, zemaxState.lastHuygensBenchSig, benchSig, benchHash),
+      pop: snapshotWaveData(zemaxState.popResult, zemaxState.lastPopBenchSig, benchSig, benchHash),
+      analysis: snapshotAnalysisData(state.lastAnalysis, benchHash),
+      zemax_core: snapshotZemaxCoreData(zemaxState.coreResult, zemaxState.lastCoreBenchSig, benchSig, benchHash),
+    });
+    renderSchemeSnapshots(data.snapshots, data.catalog || null);
+    setStatus(`已保存「${data.snapshot.name}」${data.snapshot.summary.wave_source ? "" : "（已记录几何/体检指标）"}`);
+  } catch (e) {
+    setStatus(`保存快照失败：${e.message}`);
+  }
+});
+
+async function runSchemeComparison() {
+  const status = document.getElementById("schemeCompareStatus");
+  const id_a = document.getElementById("schemeCompareA").value;
+  const id_b = document.getElementById("schemeCompareB").value;
+  if (!id_a || !id_b || id_a === id_b) {
+    status.textContent = "请选择两个不同的方案。";
+    return;
+  }
+  const metrics = getSelectedSchemeMetricIds();
+  if (Array.isArray(metrics) && !metrics.length) {
+    status.textContent = "请至少勾选一项对比观测指标。";
+    return;
+  }
+  status.textContent = "正在对比…";
+  try {
+    const payload = metrics ? { id_a, id_b, metrics } : { id_a, id_b };
+    renderSchemeComparison(await requestSchemeComparison("run", payload));
+  } catch (e) {
+    status.textContent = `对比失败：${e.message}`;
+  }
+}
+
+function renderSchemeComparison(result) {
+  schemeCompareState.lastResult = result;
+  document.getElementById("schemeCompareA").value = result.id_a;
+  document.getElementById("schemeCompareB").value = result.id_b;
+  if (Array.isArray(result.selected_metric_ids)) {
+    schemeCompareState.selectedMetricIds = [...result.selected_metric_ids];
+    scheduleProjectWorkspaceSave();
+    const sel = new Set(result.selected_metric_ids);
+    document.querySelectorAll(".scheme-metric-cb").forEach(cb => { cb.checked = sel.has(cb.value); });
+  }
+  document.getElementById("schemeCompareStatus").textContent =
+    `对比完成（共 ${result.metrics_table.length} 项观测指标）；— 表示无数据，能量百分比的差值以百分点计。`;
+  const number = v => Number.isFinite(v) ? Number(v.toPrecision(5)).toString() : "—";
+  const table = document.getElementById("schemeCompareTable");
+  table.innerHTML = `<table class="w-full text-left">
+    <thead class="text-slate-300"><tr class="border-b border-slate-700">
+      <th class="py-2 pr-3">指标</th><th class="pr-3">A · ${escapeHtml(result.name_a)}</th>
+      <th class="pr-3">B · ${escapeHtml(result.name_b)}</th><th class="pr-3">差值 B−A</th>
+      <th class="pr-3">B/A</th><th>相对变化 (%)</th>
+    </tr></thead><tbody>${result.metrics_table.map(row => {
+      const badge = row.custom
+        ? `<span class="ml-1.5 rounded px-1 py-0.2 text-[9px] ${row.source === "ai" ? "bg-violet-900/80 text-violet-200" : "bg-sky-900/80 text-sky-200"}">${row.source === "ai" ? "AI" : "自定义"}</span>`
+        : "";
+      const descTip = row.description ? ` title="${escapeHtml(row.description)}"` : "";
+      return `<tr class="border-b border-slate-800">
+      <th scope="row" class="py-1.5 pr-3 font-medium"${descTip}>${escapeHtml(row.label)}${row.unit ? ` [${escapeHtml(row.unit)}]` : ""}${badge}</th>
+      <td class="pr-3">${number(row.val_a)}</td><td class="pr-3">${number(row.val_b)}</td>
+      ${row.comparable === false
+        ? `<td colspan="3" class="py-1 pr-3 text-amber-200"><span class="badge bg-amber-950">不可直接比对</span>
+            <span class="ml-1" title="${escapeHtml(row.incomparable_reason || "至少一组缺少此指标")}">${escapeHtml(row.incomparable_reason || "至少一组缺少此指标")}</span></td>`
+        : ["delta", "ratio_b_over_a", "pct_diff"].map(k => `<td class="pr-3">${number(row[k])}</td>`).join("")}
+    </tr>`;
+    }).join("")}</tbody></table>`;
+  const listItem = text => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  };
+  const reasons = result.compatibility_warnings || [];
+  const warnings = document.getElementById("schemeCompareWarnings");
+  warnings.replaceChildren(...reasons.map(listItem));
+  warnings.classList.toggle("hidden", !reasons.length);
+  document.getElementById("schemeCompareHighlights").replaceChildren(...(result.highlights || [])
+    .filter(text => !reasons.some(reason => text === `不可直接比较：${reason}`)).map(listItem));
+  if (typeof Plotly === "undefined") return;
+  const hasAnyWaveCurve = Boolean(result.overlays && SCHEME_PLOTS.some(([, key, , , , xKey, yKey]) =>
+    ["a", "b"].some(side => result.overlays[key]?.[side]?.[xKey]?.length && result.overlays[key]?.[side]?.[yKey]?.length)));
+  document.getElementById("schemeComparePlots").classList.toggle("hidden", !hasAnyWaveCurve);
+  if (!hasAnyWaveCurve) return;
+  for (const [id, key, title, xTitle, yTitle, xKey, yKey] of SCHEME_PLOTS) {
+    const traces = ["a", "b"].flatMap((side, i) => {
+      const curve = result.overlays[key]?.[side];
+      if (!curve?.[xKey]?.length || !curve[yKey]?.length) return [];
+      return [{
+        name: `${side.toUpperCase()} · ${escapeHtml(curve.name)}`, x: curve[xKey],
+        y: key === "encircled" ? curve[yKey].map(y => y === null ? null : y * 100) : curve[yKey],
+        type: "scatter", mode: key === "axial" ? "lines+markers" : "lines",
+        line: { color: i ? "#fbbf24" : "#38bdf8", width: 2, dash: i ? "dash" : "solid" },
+      }];
+    });
+    Plotly.react(document.getElementById(id), traces, {
+      ...HUYGENS_PLOT_LAYOUT, title: { text: title, font: { size: 13 } },
+      margin: { l: 52, r: 14, t: 48, b: 40 }, legend: { orientation: "h", y: 1.02 },
+      xaxis: { title: xTitle, gridcolor: "#1e293b" },
+      yaxis: { title: yTitle, gridcolor: "#1e293b" },
+      annotations: traces.length ? [] : [{ text: "没有可绘制的波动数据", x: .5, y: .5, xref: "paper", yref: "paper", showarrow: false }],
+    }, { responsive: true, displaylogo: false });
+  }
+}
+
+// --- Section Z3: Physical Optics Propagation (POP) ---
 function toggleZPopScanInputs() {
   const on = document.getElementById("zPopZScan").checked;
   document.getElementById("zPopZScanFields").classList.toggle("hidden", !on);
@@ -4067,6 +6597,7 @@ function applyZemaxPopPreset(kind) {
 }
 
 async function runZemaxPop() {
+  if (document.getElementById("btnZemaxRunPop").disabled) return;
   setZemaxError("");
   setZemaxWarnings([]);
   if (!zemaxState.status.connected) {
@@ -4094,76 +6625,29 @@ async function runZemaxPop() {
     num_planes: parseInt(document.getElementById("zPopNumPlanes").value || "11", 10),
   };
 
-  document.getElementById("btnZemaxRunPop").disabled = true;
-  document.getElementById("btnZemaxCancelPop").classList.remove("hidden");
   document.getElementById("zPopProgWrap").classList.remove("hidden");
-  document.getElementById("zPopProgBar").style.width = "5%";
-  document.getElementById("zPopProgMsg").textContent = "已提交 Zemax POP 计算任务...";
-  document.getElementById("zPopProgPct").textContent = "0%";
-
-  try {
-    const r = await fetch("/api/zemax/pop", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const job = await r.json();
-    if (!r.ok) throw new Error(job.detail || "POP 启动失败");
-    zemaxState.popJobId = job.job_id;
-    if (zemaxState.popPollTimer) clearInterval(zemaxState.popPollTimer);
-    zemaxState.popPollTimer = setInterval(pollZemaxPopJob, 650);
-  } catch (e) {
-    setZemaxError(`POP 启动失败：${e.message}`);
-    document.getElementById("btnZemaxRunPop").disabled = false;
-    document.getElementById("btnZemaxCancelPop").classList.add("hidden");
-  }
+  const bar = document.getElementById("zPopProgBar");
+  const msg = document.getElementById("zPopProgMsg");
+  const pct = document.getElementById("zPopProgPct");
+  bar.style.width = pct.textContent = "0%";
+  await runZemaxScan("Pop", payload, msg, job => {
+    bar.style.width = `${Math.max(4, job.progress_pct || 0)}%`;
+    msg.textContent = `${job.message || "POP 运行中..."} (${job.elapsed_s ?? 0} s)`;
+    pct.textContent = `${Math.round(job.progress_pct || 0)}%`;
+  }, (result, benchSig) => {
+    setZemaxWarnings(result.warnings || []);
+    renderZemaxPopResults(result, benchSig);
+  });
 }
 
-async function pollZemaxPopJob() {
-  if (!zemaxState.popJobId) return;
-  try {
-    const r = await fetch(`/api/zemax/pop/${zemaxState.popJobId}`);
-    const job = await r.json();
-    if (!r.ok) throw new Error(job.detail || "查询失败");
-
-    document.getElementById("zPopProgBar").style.width = `${Math.max(4, job.progress_pct || 0)}%`;
-    document.getElementById("zPopProgMsg").textContent = `${job.message || "POP 运行中..."} (${job.elapsed_s ?? 0} s)`;
-    document.getElementById("zPopProgPct").textContent = `${Math.round(job.progress_pct || 0)}%`;
-
-    if (job.status === "done" || job.status === "cancelled" || job.status === "error") {
-      clearInterval(zemaxState.popPollTimer);
-      zemaxState.popPollTimer = null;
-      document.getElementById("btnZemaxRunPop").disabled = false;
-      document.getElementById("btnZemaxCancelPop").classList.add("hidden");
-      if (job.status === "error") {
-        setZemaxError(`POP 计算错误：${job.error || job.message}`);
-        return;
-      }
-      if (job.result) {
-        zemaxState.popResult = job.result;
-        setZemaxWarnings(job.result.warnings || []);
-        renderZemaxPopResults(job.result);
-      }
-    }
-  } catch (e) {
-    clearInterval(zemaxState.popPollTimer);
-    zemaxState.popPollTimer = null;
-    document.getElementById("btnZemaxRunPop").disabled = false;
-    document.getElementById("btnZemaxCancelPop").classList.add("hidden");
-    setZemaxError(`POP 状态轮询异常：${e.message}`);
-  }
+function cancelZemaxPop() {
+  return cancelZemaxScan("Pop");
 }
 
-async function cancelZemaxPop() {
-  if (!zemaxState.popJobId) return;
-  try {
-    await fetch(`/api/zemax/pop/${zemaxState.popJobId}/cancel`, { method: "POST" });
-  } catch (e) {
-    // ignore
-  }
-}
-
-function renderZemaxPopResults(res) {
+function renderZemaxPopResults(res, benchSig) {
+  zemaxState.popResult = res;
+  zemaxState.lastPopBenchSig = benchSig;
+  updateZemaxStaleBadges();
   const wrap = document.getElementById("zPopResultWrap");
   wrap.classList.remove("hidden");
   document.getElementById("btnZemaxPopCsv").classList.remove("hidden");
@@ -4180,8 +6664,8 @@ function renderZemaxPopResults(res) {
     .map(
       ([k, v]) => `
       <div class="card-sub p-2.5">
-        <div class="text-[11px] text-slate-400">${k}</div>
-        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${v}</div>
+        <div class="text-[11px] text-slate-400">${escapeHtml(k)}</div>
+        <div class="text-sm font-semibold text-indigo-200 mt-0.5 font-mono">${escapeHtml(v)}</div>
       </div>`
     )
     .join("");
@@ -4316,6 +6800,7 @@ function exportZemaxPopCsv() {
 // ONLINE WEB OPTICAL SEARCH & MODEL DOWNLOAD/IMPORT
 // =========================================================================
 function setWebLensStatus(kind, text) {
+  document.getElementById("webLensAssist")?.replaceChildren();
   const box = document.getElementById("webLensStatus");
   if (!box) return;
   if (!text) { box.classList.add("hidden"); box.textContent = ""; return; }
@@ -4347,7 +6832,7 @@ async function runWebCatalogSearch() {
       setWebLensStatus("error", `搜索未返回有效结果：${(d.errors || [d.error || d.detail]).join("；")}`);
       return;
     }
-    setWebLensStatus("ok", `✓ 搜索完成（来源: ${d.provider}，共 ${d.count} 条）。可点击「⬇ 尝试下载入库」直接解析该链接或厂商页内的 .zmx 模型。`);
+    setWebLensStatus("ok", `${d.search_note || ""} ✓ 搜索完成（来源: ${d.provider}，共 ${d.count} 条）。可点击「⬇ 尝试下载入库」直接解析该链接或厂商页内的 .zmx 模型。`);
     (d.results || []).forEach(item => {
       const card = document.createElement("div");
       card.className = "card-sub p-2.5 flex items-start justify-between gap-2";
@@ -4391,6 +6876,7 @@ async function importWebLensUrl(urlOverride) {
     const d = await r.json();
     if (!r.ok || !d.ok) {
       setWebLensStatus("error", d.error || formatApiErrorDetail(d.detail, "在线下载解析失败"));
+      renderDownloadAssist(document.getElementById("webLensAssist"), [d.manual_assist], true);
       return;
     }
     setWebLensStatus("ok", `✓ ${d.message || "下载并入库成功！"}`);
@@ -4399,7 +6885,7 @@ async function importWebLensUrl(urlOverride) {
       const list = document.getElementById("webLensResults");
       const box = document.createElement("div");
       box.className = "card-sub p-2.5 border-emerald-600/70 flex items-center justify-between gap-2";
-      box.innerHTML = `<div class="text-emerald-200">✓ 新入库：<strong>${escapeHtml(d.item.vendor)} ${escapeHtml(d.item.part_no)}</strong>（Ø${d.item.diameter_mm ?? "—"}mm，f=${d.item.efl_mm ?? "—"}mm）</div>`;
+      box.innerHTML = `<div class="text-emerald-200">✓ 新入库：<strong>${escapeHtml(d.item.vendor)} ${escapeHtml(d.item.part_no)}</strong>（Ø${escapeHtml(d.item.diameter_mm ?? "—")}mm，f=${escapeHtml(d.item.efl_mm ?? "—")}mm）</div>`;
       const addBtn = document.createElement("button");
       addBtn.className = "btn btn-primary text-xs py-1 px-2.5 shrink-0";
       addBtn.textContent = "＋ 立即加入当前光路";
@@ -4427,7 +6913,7 @@ function closeHarnessModal() {
 }
 
 function switchHarnessTab(tab) {
-  ["plugins", "skills", "sessions"].forEach(t => {
+  ["plugins", "skills", "mcp", "sessions"].forEach(t => {
     const cap = t[0].toUpperCase() + t.slice(1);
     document.getElementById(`hTab${cap}`).classList.toggle("hidden", t !== tab);
     const btn = document.getElementById(`hTabBtn${cap}`);
@@ -4436,7 +6922,76 @@ function switchHarnessTab(tab) {
   if (tab === "plugins") loadHarnessPlugins();
   if (tab === "skills") loadHarnessSkills();
   if (tab === "sessions") loadHarnessSessions();
+  if (tab === "mcp") loadMcpServers();
 }
+
+const mcpForm = byId("mcpForm");
+const mcpPath = "/api/harness/mcp";
+let mcpBusy = false;
+
+function showMcpFields() {
+  const http = mcpForm.elements.transport.value === "http";
+  byId("mcpStdioFields").classList.toggle("hidden", http);
+  byId("mcpHttpFields").classList.toggle("hidden", !http);
+  byId("mcpSecretLabel").textContent = http ? "HTTP 请求头" : "环境变量";
+  mcpForm.elements.secrets.value = "";
+}
+mcpForm.elements.transport.onchange = showMcpFields;
+
+async function loadMcpServers(path = "", method = "GET", config) {
+  if (mcpBusy) return;
+  const status = byId("mcpStatus");
+  status.textContent = "正在更新 MCP 服务…";
+  mcpBusy = true;
+  try {
+    if (method !== "GET") {
+      await projectRequest(mcpPath + path, method, config);
+      if (path === "") { mcpForm.reset(); showMcpFields(); }
+    }
+    const { servers, load_error } = await projectRequest(mcpPath);
+    const list = byId("mcpList");
+    list.replaceChildren();
+    status.textContent = load_error || (servers.length ? "" : "尚未添加 MCP 服务");
+    for (const server of servers) {
+      const card = document.createElement("div");
+      card.className = "card-sub p-3 flex flex-wrap gap-2 items-center";
+      const info = document.createElement("div");
+      info.className = "flex-1 break-all";
+      const state = !server.enabled ? "已停用" : server.connected ? "已连接" : "未连接";
+      info.textContent = server.name + " (" + server.id + ") · " + server.transport + " · " + state +
+        " · " + server.tool_count + " 个工具 " + (server.last_error || "");
+      card.append(info);
+      const url = "/" + encodeURIComponent(server.id);
+      function action(label, onClick, disabled = false) {
+        const btn = document.createElement("button");
+        btn.className = "btn btn-ghost text-xs";
+        btn.textContent = label;
+        btn.disabled = disabled;
+        btn.onclick = onClick;
+        card.append(btn);
+      }
+      action(server.enabled ? "停用" : "启用", () => loadMcpServers(url, "PATCH", { enabled: !server.enabled }));
+      action("重连", () => loadMcpServers(url + "/reconnect", "POST"), !server.enabled);
+      action("删除", () => {
+        if (confirm("删除 MCP 服务 " + server.name + "？")) loadMcpServers(url, "DELETE");
+      });
+      list.append(card);
+    }
+  } catch (e) { status.textContent = e.message; }
+  finally { mcpBusy = false; }
+}
+
+mcpForm.onsubmit = e => {
+  e.preventDefault();
+  const form = Object.fromEntries(new FormData(mcpForm));
+  try {
+    const secrets = JSON.parse(form.secrets || "{}");
+    const fields = form.transport === "http" ? { url: form.url.trim(), headers: secrets }
+      : { command: form.command.trim(), args: JSON.parse(form.args || "[]"), env: secrets };
+    loadMcpServers("", "POST", { id: form.id, name: form.name, transport: form.transport,
+      enabled: !!form.enabled, timeout_s: Number(form.timeout_s), ...fields });
+  } catch { byId("mcpStatus").textContent = "请检查参数和环境变量或请求头的 JSON 格式。"; }
+};
 
 async function loadHarnessPlugins() {
   const list = document.getElementById("harnessPluginList");
@@ -4446,7 +7001,7 @@ async function loadHarnessPlugins() {
     const d = await r.json();
     if (d.plugins_dir) document.getElementById("harnessPluginsDir").textContent = d.plugins_dir;
     list.innerHTML = "";
-    (d.plugins || []).forEach(p => {
+    (d.plugins || []).filter(p => p.kind !== "mcp").forEach(p => {
       const card = document.createElement("div");
       card.className = "card-sub p-3 space-y-1.5";
       const kindBadge = p.kind === "core"
@@ -4463,7 +7018,7 @@ async function loadHarnessPlugins() {
             <span class="text-[10px] text-slate-500 font-mono">${escapeHtml(p.id)} v${escapeHtml(p.version)}</span>
           </div>
           <label class="inline-flex items-center gap-1.5 cursor-pointer text-[11px] ${p.loaded ? "text-emerald-300" : "text-slate-400"}">
-            <input type="checkbox" ${p.loaded ? "checked" : ""} onchange="toggleHarnessPlugin('${escapeHtml(p.id)}', this.checked)" />
+            <input type="checkbox" ${p.loaded ? "checked" : ""} data-plugin-id="${escapeHtml(p.id)}" onchange="toggleHarnessPlugin(this.dataset.pluginId, this.checked)" />
             <span>${p.loaded ? "已挂载" : "已卸载"}</span>
           </label>
         </div>
@@ -4521,10 +7076,10 @@ async function loadHarnessSkills() {
             <span class="text-slate-300">${escapeHtml(s.description)}</span>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <button onclick="editHarnessSkill('${escapeHtml(s.name)}')" class="btn btn-ghost text-[11px] py-0.5 px-2">编辑</button>
-            ${s.source === "file" ? `<button onclick="deleteHarnessSkill('${escapeHtml(s.name)}')" class="btn btn-danger text-[11px] py-0.5 px-2">删除</button>` : ""}
+            <button data-skill-name="${escapeHtml(s.name)}" onclick="editHarnessSkill(this.dataset.skillName)" class="btn btn-ghost text-[11px] py-0.5 px-2">编辑</button>
+            ${s.source === "file" ? `<button data-skill-name="${escapeHtml(s.name)}" onclick="deleteHarnessSkill(this.dataset.skillName)" class="btn btn-danger text-[11px] py-0.5 px-2">删除</button>` : ""}
             <label class="inline-flex items-center gap-1 cursor-pointer text-[11px] ${s.enabled ? "text-emerald-300" : "text-slate-500"}">
-              <input type="checkbox" ${s.enabled ? "checked" : ""} onchange="toggleHarnessSkill('${escapeHtml(s.name)}', this.checked)" />
+              <input type="checkbox" ${s.enabled ? "checked" : ""} data-skill-name="${escapeHtml(s.name)}" onchange="toggleHarnessSkill(this.dataset.skillName, this.checked)" />
               <span>${s.enabled ? "启用" : "停用"}</span>
             </label>
           </div>
@@ -4609,7 +7164,7 @@ async function loadHarnessSessions() {
       btn.innerHTML = `
         <div class="flex justify-between text-[11px]">
           <span class="font-mono text-sky-300">${escapeHtml(s.session_id)}</span>
-          <span class="text-slate-500">${s.turns} 轮 · ${s.tool_calls} 工具</span>
+          <span class="text-slate-500">${escapeHtml(s.turns)} 轮 · ${escapeHtml(s.tool_calls)} 工具</span>
         </div>
         <div class="text-slate-300 truncate">${escapeHtml(s.preview)}</div>
         <div class="text-[10px] text-slate-500">${escapeHtml(s.updated_at || "")}</div>
@@ -5260,4 +7815,5 @@ async function restartAppAfterUpdate() {
   }
 }
 
+initFastRail();
 init();

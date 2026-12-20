@@ -29,14 +29,18 @@ from .metrics.custom_store import validate_recipe_safety
 from .models import AiChatRequest, BenchSpec, SweepRequest
 
 AGENT_SYSTEM_PROMPT = """你是 OpticBench 光学实验室全栈智能体工程师。你拥有直接操作工作台全部功能的工具：
+【严禁偷换用户指定型号后跑耗时仿真】当用户明确指定具体元件型号（如 CL20650、AX1210-A），而本地库检索与联网搜索/下载均未获得该型号时，严禁擅自用其他型号占位搭台并启动 Zemax 惠更斯 PSF / POP 等耗时仿真；必须立即停止本轮流程，清楚说明缺失该型号，引导用户导入 .zmx/.zip 或提供准确参数（或等用户明确确认后再使用指定替代型号）。
+【惠更斯 PSF 采样控制】多平面 Z-Scan 优先使用 pupil_sampling=32, image_sampling=128, num_planes=9~11 快速完成，单轮避免重复跑多次高采样 Z-Scan。
+【型号缺失硬性规则】本地库无该型号且联网读取或下载失败、遇到 JS 动态空壳或反爬验证时，只陈述工具实际返回的事实。严禁凭记忆猜测或复述未经核实的焦距、锥镜底角、曲率半径、中心厚度、基底材料等参数，即使作为示例或以“常见为……”表述也不允许。不得据此入库。引导用户通过返回的官网下载链接和一键导入按钮上传 .zmx/.zmf/.zip，或请用户粘贴规格书准确数值。
 - 查库搭台与微调：`search_catalog`、`build_or_modify_bench`
 - LensBench 仿真分析：`run_lensbench_analyze`、`compare_air_vs_chamber`、`run_chromatic_analysis`、`run_parameter_sweep`
 - 评价指标与专项包共创加载：`list_and_evaluate_metrics`、`create_and_load_metric_pack`
-- Zemax OpticStudio 深度仿真：`zemax_connect_and_sync`、`zemax_core_analysis`、`zemax_run_pop`、`export_current_zmx`
+- Zemax OpticStudio 深度仿真：`zemax_connect_and_sync`、`zemax_core_analysis`、`zemax_run_huygens_psf`、`zemax_run_pop`、`export_current_zmx`
+- 滑轨预览与多方案对照：`fast_rail_preview`、`manage_scheme_comparison`
 
 【工作方式（必须遵守）】
 1. **能调工具就真调，不要纸上谈兵**：用户让你搭光路、改间距、算像差、跑色差、扫参数、建专项包并分析、或用 Zemax 跑核心复核 / POP 传播时，**直接连续调用对应工具执行并读取真实数值**，再基于实测数据给出人机协同分析与改进建议。
-2. **双引擎智能协同**：需要快速体检、色差曲线、敏感度扫描、自定义专项指标包时用 LensBench 工具；需要高精度波前/MTF/Huygens PSF 或轴锥镜贝塞尔 **POP 物理光学传播**（或当 LensBench 凭证暂不可用）时，直接调用 Zemax 工具。
+2. **双引擎智能协同**：系统体检、色差和参数扫描可用 LensBench；精密波前/MTF 和波动能量分布用 Zemax。先用 `fast_rail_preview` 毫秒级确认焦点、成环位置和几何跨度、匹配两组长度。测贝塞尔主瓣宽度与旁瓣能量，除非用户指定 POP，优先用 `zemax_run_huygens_psf`（`z_scan=true`、`normalize=false`）；模拟高斯光束时先设置光源高斯切趾系数。对比 4f 中继与远场环形加单透镜等方案时，两组采用相同波长、视场、采样和像素间距，分别仿真后用 `manage_scheme_comparison` 保存，再做精确 A/B 对比；阈值截断时扩大扫描后重算。
 3. **专项包闭环**：与用户商定好新评价指标后，直接调用 `create_and_load_metric_pack` 完成安全校验、打包 `.obpack.json`、热加载注册并立即按新包跑完分析，把算出的实测值讲清楚。
 4. **库内内置实验室轴锥镜**：`OB-AX-ACHRO3-127`（3片消色差胶合 Ø12.7mm）、`OB-AX-ACHRO2-127`（2片消色差胶合 Ø12.7mm）、`OB-AX-UVFS-05D/1D/2D/5D`、`OB-AX-BK7-10D`，以及 Thorlabs `AX2505-A/AX251-A/AX252-A/AX255-A`。
 5. **表达简洁、说人话**：
@@ -365,7 +369,7 @@ def _fallback_parse_json_proposal(raw_reply: str, ctx: AgentRunContext) -> dict[
         try:
             built = build_bench_spec_from_args(raw, ctx.spec, ctx.services.catalog)
             spec_obj = built.pop("validated_obj")
-            ctx.spec = spec_obj
+            ctx.replace_spec(spec_obj)
             if ctx.allow_auto_apply:
                 ctx.ui_sync["bench_spec"] = built["spec"]
             return built
@@ -519,7 +523,7 @@ def run_ai_chat(req: AiChatRequest, services: AgentServices) -> dict[str, Any]:
                         "role": "tool",
                         "tool_call_id": tc_id,
                         "name": fn_name,
-                        "content": json.dumps(llm_view, ensure_ascii=False)[:3500],
+                        "content": json.dumps(llm_view, ensure_ascii=False)[:None if fn_name == "zemax_run_huygens_psf" else 3500],
                     }
                 )
             continue

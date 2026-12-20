@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class FieldPoint(BaseModel):
@@ -18,6 +18,8 @@ class SourceSpec(BaseModel):
     primary_index: int = Field(default=0, ge=0)
     aperture_type: Literal["EPD", "NA", "FNO", "float"] = "EPD"
     aperture_value: float = Field(default=12.7, gt=0)
+    apodization_type: Literal["uniform", "gaussian", "cosine_cubed"] = "uniform"
+    apodization_factor: float = Field(default=0.0, ge=0.0, le=20.0)
     object_distance_mm: float | Literal["inf"] = "inf"
     field_type: Literal["angle", "object_height", "paraxial_image_height", "real_image_height"] = "angle"
     fields: list[FieldPoint] = Field(default_factory=lambda: [FieldPoint(x=0.0, y=0.0)])
@@ -130,6 +132,7 @@ class ElementSpec(BaseModel):
     catalog_ref: CatalogRef | None = None
     spacing_before_mm: float = Field(default=20.0)
     flipped: bool = False
+    bypassed: bool = False
     is_stop: bool = False
     clear_semi_dia_mm: float | None = None
     pose: PoseSpec = Field(default_factory=PoseSpec)
@@ -182,13 +185,13 @@ class BenchSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_bench(self) -> "BenchSpec":
-        stop_count = sum(1 for e in self.elements if e.is_stop)
+        stop_count = sum(1 for e in self.elements if e.is_stop and not e.bypassed)
         if stop_count > 1:
             raise ValueError(f"系统中标记了 {stop_count} 个光阑元件，最多只能有 1 个")
         if self.source.aperture_type == "float":
-            stop_el = next((e for e in self.elements if e.is_stop), None)
+            stop_el = next((e for e in self.elements if e.is_stop and not e.bypassed), None)
             if stop_el is None:
-                raise ValueError("孔径类型为 float 时，必须指定一个光阑元件 (is_stop=true)")
+                raise ValueError("孔径类型为 float 时，必须指定一个未旁路的光阑元件 (is_stop=true)")
             if stop_el.clear_semi_dia_mm is None and not (stop_el.params.get("semi_dia_mm")):
                 raise ValueError("孔径类型为 float 时，光阑元件必须显式设置半口径 clear_semi_dia_mm")
         ids = [e.id for e in self.elements]
@@ -232,6 +235,13 @@ class PlotOptions(BaseModel):
     psf_pixels: int = Field(default=96, ge=32, le=128)
     field_index: int = Field(default=0, ge=0)
     enable_wave_layer: bool = False
+
+
+class FastRailRequest(BaseModel):
+    spec: BenchSpec
+    num_rays: Literal[5, 7, 9] = 7
+    wave_index: int | None = None
+    field_index: int = Field(default=0, ge=0)
 
 
 class AnalyzeRequest(BaseModel):
@@ -289,7 +299,83 @@ class ChromaticRequest(BaseModel):
         return self
 
 
-class AiChatRequest(BaseModel):
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    bench_spec: dict[str, Any] | None = None
+    copy_from_id: str | None = None
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+
+
+class WorkspaceSaveRequest(BaseModel):
+    bench_spec: dict[str, Any] | None = None
+    last_analysis: dict[str, Any] | None = None
+    last_zemax_core: dict[str, Any] | None = None
+    last_fast_rail: dict[str, Any] | None = None
+    ui_state: dict[str, Any] = Field(default_factory=dict)
+
+
+MemoryCategory = Literal["goal", "constraint", "design", "finding", "preference", "note"]
+
+
+class MemorySaveRequest(BaseModel):
+    title: str
+    content: str
+    category: MemoryCategory = "finding"
+    key: str | None = None
+    pinned: bool = False
+
+
+class MemoryUpdateRequest(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    category: MemoryCategory | None = None
+    key: str | None = None
+    pinned: bool | None = None
+
+
+class SessionCompactRequest(BaseModel):
+    summary_text: str | None = None
+    keep_recent_turns: int = Field(default=6, ge=0)
+
+
+class ContextSettings(BaseModel):
+    context_window_tokens: int = Field(default=0, ge=0)
+    compact_trigger_ratio: float = Field(default=0.78, allow_inf_nan=False)
+
+    @field_validator("compact_trigger_ratio")
+    @classmethod
+    def clamp_ratio(cls, v):
+        return min(0.92, max(0.50, v))
+
+
+ApprovalMode = Literal["auto", "ask_write", "ask_all"]
+
+
+class ApprovalDecision(BaseModel):
+    decision: Literal["allow_once", "allow_run", "deny"]
+    reason: str = Field(default="", max_length=1000)
+
+
+class UISettingsRequest(ContextSettings):
+    approval_mode: ApprovalMode = "auto"
+    project_sidebar_width: int = Field(default=260, ge=180, le=460)
+    ai_drawer_width: int = Field(default=420, ge=320, le=780)
+    ai_auto_apply: bool = True
+    ai_reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
+    ai_drawer_open: bool = False
+    project_sidebar_open: bool = True
+    main_tab: str = Field(default="bench", min_length=1, max_length=64)
+
+
+class AiChatRequest(ContextSettings):
+    approval_mode: ApprovalMode | None = None
+    attachment_ids: list[str] = Field(default_factory=list, max_length=60)
+    project_id: str | None = None
     message: str
     spec: BenchSpec
     api_base: str | None = None
@@ -369,6 +455,7 @@ class ZemaxCoreRequest(BaseModel):
 class ZemaxPopRequest(BaseModel):
     spec: BenchSpec | None = None
     sync_from_spec: bool = False
+    expected_spec_sha256: str | None = None
     start_surface: int = Field(default=1, ge=1)
     end_surface: int | None = None
     wave_index: int = Field(default=1, ge=1)
@@ -385,3 +472,45 @@ class ZemaxPopRequest(BaseModel):
     dz_start_mm: float = Field(default=-0.5, ge=-200.0, le=200.0)
     dz_end_mm: float = Field(default=0.5, ge=-200.0, le=200.0)
     num_planes: int = Field(default=9, ge=1, le=41)
+
+
+class ZemaxHuygensRequest(BaseModel):
+    spec: BenchSpec | None = None
+    sync_from_spec: bool = False
+    expected_spec_sha256: str | None = None
+    wave_index: int = Field(default=1, ge=1)
+    field_index: int = Field(default=1, ge=1)
+    pupil_sampling: Literal[32, 64, 128, 256] = 64
+    image_sampling: Literal[32, 64, 128, 256] = 128
+    image_delta_um: float = Field(default=0.0, ge=0.0, le=500.0)
+    normalize: bool = False
+    use_centroid: bool = False
+    z_scan: bool = True
+    dz_start_mm: float = Field(default=-5.0, ge=-500.0, le=500.0)
+    dz_end_mm: float = Field(default=5.0, ge=-500.0, le=500.0)
+    num_planes: int = Field(default=11, ge=1, le=51)
+
+
+class SchemeSnapshotSaveRequest(BaseModel):
+    name: str = Field(max_length=120)
+    spec: BenchSpec
+    fast_rail: dict[str, Any] | None = None
+    huygens: dict[str, Any] | None = None
+    pop: dict[str, Any] | None = None
+    analysis: dict[str, Any] | None = None
+    zemax_core: dict[str, Any] | None = None
+    custom_metrics: list[dict[str, Any]] | dict[str, Any] | None = None
+    notes: str = Field(default="", max_length=2000)
+
+
+class SchemeCustomMetricsRequest(BaseModel):
+    custom_metrics: list[dict[str, Any]] | dict[str, Any] = Field(default_factory=list)
+    replace: bool = False
+    remove_keys: list[str] = Field(default_factory=list)
+    source: str = Field(default="user", max_length=24)
+
+
+class SchemeCompareRequest(BaseModel):
+    id_a: str
+    id_b: str
+    metrics: list[str] | None = None

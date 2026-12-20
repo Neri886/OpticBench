@@ -384,65 +384,80 @@ class CatalogDB:
         return summary
 
     def ingest_catalog_upload(self, filename: str, raw_bytes: bytes, staging_dir: Path) -> dict[str, Any]:
-        """Ingest an uploaded official vendor .ZMF file OR .zip archive containing .ZMF / .zmx files."""
-        import zipfile
+        """Validate the entire upload before writing any model to the catalog."""
         import io
+        import zipfile
 
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(filename).name
-        lower = safe_name.lower()
-        results: list[dict[str, Any]] = []
+        remaining = 96 * 1024 * 1024
+        count = 0
+        models: list[tuple[str, bytes, str]] = []
 
-        if lower.endswith(".zmf"):
-            dest = staging_dir / safe_name
-            dest.write_bytes(raw_bytes)
-            results.append(self.ingest_zmf(dest))
-        elif lower.endswith(".zip"):
-            vendor_fallback = Path(safe_name).stem.upper()
-            total_unpacked = 0
-            max_total_unpacked = 64 * 1024 * 1024
-            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-                for info in zf.infolist():
+        def collect(path: str, data: bytes, depth: int) -> None:
+            nonlocal remaining, count
+            name = Path(path).name
+            suffix = Path(name).suffix.lower()
+            if not name or ":" in name or Path(name).is_reserved():
+                raise ValueError("无效的镜头库文件名")
+            if suffix in (".zmf", ".zmx"):
+                models.append((name, data, path))
+                return
+            if suffix != ".zip":
+                raise ValueError("仅支持 .zmx、.zmf 或最多嵌套一层的 .zip")
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for info in archive.infolist():
                     if info.is_dir():
                         continue
-                    inner_name = Path(info.filename).name
-                    if not inner_name or inner_name.startswith("."):
+                    count += 1
+                    if count > 2000:
+                        raise ValueError("压缩包文件数超过 2000")
+                    inner = Path(info.filename).name
+                    ext = Path(inner).suffix.lower()
+                    if inner.startswith(".") or ext not in (".zmf", ".zmx", ".zip"):
                         continue
-                    in_low = inner_name.lower()
-                    if not in_low.endswith((".zmf", ".zmx")):
-                        continue
-                    per_limit = 32 * 1024 * 1024 if in_low.endswith(".zmf") else 4 * 1024 * 1024
-                    rem_limit = min(per_limit, max_total_unpacked - total_unpacked)
-                    if rem_limit <= 0 or info.file_size > rem_limit:
-                        raise ValueError(f"压缩包成员 {inner_name} 解压体积超过安全上限，已中止导入。")
-                    buf = bytearray()
-                    with zf.open(info, "r") as fp:
-                        while True:
-                            chunk = fp.read(65536)
-                            if not chunk:
-                                break
-                            buf.extend(chunk)
-                            if len(buf) > rem_limit:
-                                raise ValueError(f"压缩包成员 {inner_name} 实际解压字节超限（疑似压缩炸弹），已中止。")
-                    data = bytes(buf)
-                    total_unpacked += len(data)
-                    if in_low.endswith(".zmf"):
-                        dest = staging_dir / inner_name
-                        dest.write_bytes(data)
-                        results.append(self.ingest_zmf(dest))
-                    elif in_low.endswith(".zmx"):
-                        item = self.ingest_zmx_bytes(inner_name, data, vendor=vendor_fallback)
-                        results.append({
-                            "file": inner_name,
-                            "vendor": vendor_fallback,
-                            "total": 1,
-                            "supported": 1 if item.get("supported") else 0,
-                            "unsupported": 0 if item.get("supported") else 1,
-                        })
-            if not results:
-                raise ValueError("压缩包中未找到任何 .ZMF 或 .zmx 镜头库文件")
-        else:
-            raise ValueError("仅支持上传厂商 .ZMF 镜头库文件或包含 .ZMF/.zmx 的 .zip 压缩包")
+                    if ext == ".zip" and depth >= 1:
+                        raise ValueError("ZIP 最多嵌套一层")
+                    limit = min(remaining, {".zmf": 32, ".zmx": 4, ".zip": 96}[ext] * 1024 * 1024)
+                    if info.file_size > limit:
+                        raise ValueError(f"压缩包成员 {inner} 解压体积超过安全上限")
+                    payload = bytearray()
+                    with archive.open(info) as stream:
+                        while chunk := stream.read(65536):
+                            if len(payload) + len(chunk) > limit:
+                                raise ValueError("实际解压字节超限")
+                            payload.extend(chunk)
+                    remaining -= len(payload)
+                    collect(path + "/" + info.filename, bytes(payload), depth + 1)
+
+        collect(Path(filename).name, raw_bytes, 0)
+        if not models:
+            raise ValueError("压缩包中未找到任何 .ZMF 或 .zmx 镜头库文件")
+        results: list[dict[str, Any]] = []
+        for name, data, path in models:
+            if name.lower().endswith(".zmf"):
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                dest = staging_dir / name
+                dest.write_bytes(data)
+                results.append(self.ingest_zmf(dest))
+                continue
+            _vendor_map = {
+                "thorlabs": "THORLABS",
+                "edmund": "EDMUND OPTICS",
+                "asphericon": "ASPHERICON",
+                "newport": "NEWPORT CORP",
+                "eksma": "EKSMA OPTICS",
+                "optosigma": "OPTOSIGMA",
+                "linos": "LINOS PHOTONICS",
+                "cvi": "CVI MELLES GRIOT",
+                "ross": "ROSS OPTICAL",
+            }
+            brand = re.search(r"thorlabs|edmund|asphericon|newport|eksma|optosigma|linos|cvi|ross", path, re.I)
+            vendor = _vendor_map[brand[0].lower()] if brand else "USER_CUSTOM"
+            if not brand and re.search(r"(?<![A-Z0-9])(?:AXN?|L[ABCDEFJK]|ACA?|ACL|ALN?|LBF|LAF)\d{3,}", path, re.I):
+                vendor = "THORLABS"
+            item = self.ingest_zmx_bytes(name, data, vendor=vendor)
+            supported = int(bool(item.get("supported")))
+            results.append({"file": name, "vendor": vendor, "total": 1,
+                            "supported": supported, "unsupported": 1 - supported})
 
         total_rec = sum(int(r.get("total", 0)) for r in results)
         sup_rec = sum(int(r.get("supported", 0)) for r in results)

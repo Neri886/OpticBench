@@ -121,7 +121,7 @@ class AiCredentialStore:
         """Return non-sensitive config for UI rendering (never exposes plaintext key)."""
         with self._lock:
             raw = self._read_raw()
-        key = self.get_plaintext_key()
+        key = self._decrypt_key_from_raw(raw)
         return {
             "api_base": str(raw.get("api_base") or ""),
             "model": str(raw.get("model") or ""),
@@ -134,6 +134,10 @@ class AiCredentialStore:
     def get_plaintext_key(self) -> str:
         with self._lock:
             raw = self._read_raw()
+        return self._decrypt_key_from_raw(raw)
+
+    @staticmethod
+    def _decrypt_key_from_raw(raw: dict[str, Any]) -> str:
         b64 = raw.get("api_key_dpapi_b64")
         if not b64:
             return ""
@@ -166,12 +170,12 @@ class AiCredentialStore:
         if req_key:
             eff_key = req_key
         elif not req_base:
-            eff_key = self.get_plaintext_key()
+            eff_key = self._decrypt_key_from_raw(raw)
         else:
             same_base = bool(stored_base) and (
                 _normalize_api_base(req_base) == _normalize_api_base(stored_base)
             )
-            eff_key = self.get_plaintext_key() if same_base else ""
+            eff_key = self._decrypt_key_from_raw(raw) if same_base else ""
         return eff_base, eff_key, eff_model
 
     def save_config(

@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .compaction import is_context_overflow
+
 
 def normalize_chat_endpoint(api_base: str) -> str:
     base = (api_base or "").strip().rstrip("/")
@@ -65,8 +67,71 @@ def diagnose_http_error(exc: Exception, endpoint: str, model: str) -> str:
     return f"请求异常：{exc}"
 
 
+def _parse_sse(response, emit):
+    message = {"role": "assistant", "content": ""}
+    calls = {}
+    usage = {}
+    finished = False
+    for line in response.iter_lines():
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == "[DONE]":
+            finished = True
+            break
+        if not raw:
+            continue
+        chunk = json.loads(raw)
+        if chunk.get("error"):
+            raise ValueError(str(chunk["error"]))
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            if choice.get("index", 0) != 0:
+                continue
+            finished |= bool(choice.get("finish_reason"))
+            delta = choice.get("delta") or {}
+            for field, kind, text in (
+                ("content", "content_delta", delta.get("content")),
+                ("reasoning_content", "thinking_delta", delta.get("reasoning_content") or delta.get("reasoning")),
+            ):
+                if text:
+                    message[field] = message.get(field, "") + text
+                    emit(kind, {"delta": text})
+            for piece in delta.get("tool_calls") or []:
+                call = calls.setdefault(piece.get("index", 0), {
+                    "type": "function", "id": "", "function": {"name": "", "arguments": ""}})
+                call["id"] += piece.get("id") or ""
+                for key in ("name", "arguments"):
+                    call["function"][key] += (piece.get("function") or {}).get(key) or ""
+    if not finished:
+        raise ValueError("模型流中断，未收到结束标志")
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    return {"choices": [{"message": message}], "usage": usage}
+
+
+def vision_unsupported(exc):
+    return (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 400
+            and any(word in exc.response.text.lower() for word in
+                    ("image_url", "vision", "multimodal", "content must be a string")))
+
+
 class OpenAICompatibleAdapter:
     """OpenAI-compatible chat/completions adapter with reasoning effort & HTTP 400 fallback."""
+
+    @staticmethod
+    def _unsupported_images(exc, messages):
+        return vision_unsupported(exc) and any(isinstance(m.get("content"), list) for m in messages)
+
+    def stream_chat_completion(self, *, on_event, **kwargs):
+        try:
+            return self.chat_completion(**kwargs, on_delta=on_event)
+        except httpx.HTTPStatusError as exc:
+            if (self._unsupported_images(exc, kwargs["messages"]) or is_context_overflow(exc)
+                    or exc.response.status_code not in (400, 404, 405, 415, 422, 501)):
+                raise
+            return self.chat_completion(**kwargs)
 
     def chat_completion(
         self,
@@ -81,6 +146,7 @@ class OpenAICompatibleAdapter:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         timeout: float = 95.0,
+        on_delta: Callable | None = None,
         on_client_ready: Callable[[httpx.Client | None], None] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -109,6 +175,17 @@ class OpenAICompatibleAdapter:
                 if on_client_ready is not None:
                     on_client_ready(client)
                 try:
+                    if on_delta:
+                        with client.stream("POST", endpoint, headers=headers, json={
+                            **body, "stream": True, "stream_options": {"include_usage": True},
+                        }) as response:
+                            if response.is_error:
+                                response.read()
+                            response.raise_for_status()
+                            if "application/json" in response.headers.get("content-type", ""):
+                                response.read()
+                                return response.json()
+                            return _parse_sse(response, on_delta)
                     r = client.post(endpoint, headers=headers, json=body)
                     r.raise_for_status()
                     return r.json()
@@ -119,7 +196,8 @@ class OpenAICompatibleAdapter:
         try:
             return _send(payload)
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 400:
+            if (on_delta or self._unsupported_images(exc, messages)
+                    or is_context_overflow(exc) or exc.response.status_code != 400):
                 raise
             err_txt = (exc.response.text or "").lower()
             retried = dict(payload)

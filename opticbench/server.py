@@ -1,7 +1,8 @@
-"""FastAPI web server for OpticBench."""
+"""Embedded FastAPI backend for the unified OpticBench desktop application."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -10,21 +11,27 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from .ai_tools import AgentServices
+from .attachments import MAX_BYTES
 from .catalog import CATEGORY_LABELS_ZH, CatalogDB, PRIORITY_ZMF_FILES
 from .chromatic import CHROMATIC_METRIC_CATALOG, ChromaticService
+from .compare import SchemeCompareStore
 from .compiler import compile_bench
 from .credentials import AiCredentialStore
 from .engine import LensBenchMcpWorker, SimulationService
 from .errors import ERROR_CATALOG, read_recent_errors, record_error
+from .fast_rail import fast_trace_bench
 from .harness import OpticBenchHarness
+from .harness.channels import BufferedChannel, HeadlessAgentRunner, SSEChannel
+from .harness.mcp_client import McpClientManager
 from .metrics import (
     CustomMetricRecipe,
     MetricContext,
@@ -34,8 +41,10 @@ from .metrics import (
     list_metric_rules,
 )
 from .metrics.custom_store import CustomMetricStore
+from .knowledge import KnowledgeEdit, KnowledgeEntry
 from .models import (
     AiChatRequest,
+    ApprovalDecision,
     AiConfigSaveRequest,
     AiTestRequest,
     AnalyzeRequest,
@@ -43,24 +52,38 @@ from .models import (
     ChromaticRequest,
     ConvertPackRequest,
     EvaluateMetricsRequest,
+    FastRailRequest,
     HarnessToggleRequest,
     PlotDataRequest,
     PlotOptions,
+    MemorySaveRequest,
+    MemoryUpdateRequest,
+    ProjectCreateRequest,
+    ProjectUpdateRequest,
+    SessionCompactRequest,
+    UISettingsRequest,
+    WorkspaceSaveRequest,
     RenderPlotRequest,
+    SchemeCompareRequest,
+    SchemeCustomMetricsRequest,
+    SchemeSnapshotSaveRequest,
     SkillSaveRequest,
     SweepRequest,
     WebCatalogImportRequest,
     WebCatalogSearchRequest,
     ZemaxConnectRequest,
     ZemaxCoreRequest,
+    ZemaxHuygensRequest,
     ZemaxPopRequest,
     ZemaxSettingUpdateRequest,
 )
 from .plotting import compute_layout_data, compute_spot_data
+from .projects import MAX_BUNDLE_BYTES, ProjectStore
+from .reporting import render_project_report_html, render_project_report_markdown
 from .settings import AppSettingsStore
-from .updater import MAX_UPDATE_ZIP_BYTES, UpdateManager, schedule_app_restart
+from .updater import MAX_UPDATE_ZIP_BYTES, UpdateManager, read_version_metadata, schedule_app_restart
 from .web_catalog import download_and_import_lens, web_search_optics
-from .zemax_service import ZemaxService
+from .zemax_service import ZemaxService, _compute_spec_sha256
 from .zmf_parser import parse_zmx_as_system
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -73,7 +96,12 @@ SESSION_TOKEN = secrets.token_urlsafe(24)
 
 _LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::\d+)?$", re.IGNORECASE)
 _LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", re.IGNORECASE)
-_SENSITIVE_GET_PREFIXES = ("/api/harness/sessions", "/api/errors/recent", "/api/ai/config")
+_SENSITIVE_GET_PREFIXES = (
+    "/api/ai/approvals", "/api/harness/mcp", "/api/harness/sessions", "/api/errors/recent", "/api/ai/config",
+    "/api/knowledge", "/api/projects", "/api/settings/ui", "/api/compare/metrics",
+    "/api/compare/snapshots", "/api/zemax/pop/", "/api/zemax/huygens-psf/",
+)
+_MAX_SNAPSHOT_BODY_BYTES = 2 * 1024 * 1024
 
 
 async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str = "上传文件") -> bytes:
@@ -91,7 +119,8 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str = "�
     return bytes(buf)
 
 
-app = FastAPI(title="OpticBench — 实验室可视化光路搭台与自动化仿真平台", version="0.2.0")
+APP_VERSION = read_version_metadata(ROOT_DIR, fallback_version="0.4.0")["version"] or "0.4.0"
+app = FastAPI(title="OpticBench Desktop — 统一桌面应用后端", version=APP_VERSION)
 
 
 def _canonical_origin(scheme: str, host: str) -> tuple[str, str]:
@@ -165,6 +194,8 @@ zemax_service = ZemaxService(
     detected_path=_initial_zemax_cfg["detected_path"],
 )
 sim_service.set_zemax_service(zemax_service)
+compare_store = SchemeCompareStore()
+project_store = ProjectStore(DATA_DIR / "projects", compare_store=compare_store)
 agent_services = AgentServices(
     catalog=catalog_db,
     registry=metric_registry,
@@ -172,11 +203,14 @@ agent_services = AgentServices(
     chromatic_service=chromatic_service,
     zemax_service=zemax_service,
     jobs_root=JOBS_DIR,
+    compare_store=compare_store,
+    project_store=project_store,
 )
 harness = OpticBenchHarness(services=agent_services, root_dir=ROOT_DIR, data_dir=DATA_DIR)
+mcp_manager = McpClientManager(harness.kernel, DATA_DIR)
 update_manager = UpdateManager(
     root_dir=ROOT_DIR,
-    app_version="0.3.0",
+    app_version=APP_VERSION,
     feed_url_getter=app_settings.get_update_feed_url,
 )
 
@@ -211,6 +245,7 @@ def _apply_zemax_settings(cfg: dict[str, Any]) -> dict[str, Any]:
 
 @app.on_event("startup")
 def _startup() -> None:
+    threading.Thread(target=mcp_manager.start, daemon=True).start()
     # Auto-ingest priority local ZMF catalogs if DB is empty
     if catalog_db.stats()["total"] == 0:
         threading.Thread(
@@ -241,6 +276,7 @@ def _safe_warmup() -> None:
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    mcp_manager.close()
     zemax_service.disconnect()
     worker.close()
 
@@ -255,6 +291,8 @@ def api_health() -> dict[str, Any]:
     return {
         "ok": True,
         "app": "OpticBench",
+        "runtime_mode": "desktop",
+        "active_project_id": project_store.get_active_project_id(),
         "instance_id": APP_INSTANCE_ID,
         "pid": os.getpid(),
         "engine_ready": engine_ready,
@@ -276,6 +314,226 @@ def api_health() -> dict[str, Any]:
         "server_info": worker.server_info,
         "catalog": catalog_db.stats(),
     }
+
+
+@app.get("/api/settings/ui")
+def api_get_ui_settings():
+    return app_settings.get_ui_settings()
+
+
+@app.put("/api/settings/ui")
+def api_put_ui_settings(req: UISettingsRequest):
+    return app_settings.set_ui_settings(req.model_dump(exclude_unset=True))
+
+
+def _project_errors():
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(404, "未找到项目、附件或记忆") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+projects_api = APIRouter(prefix="/api/projects", dependencies=[Depends(_project_errors)])
+
+
+@projects_api.get("")
+def api_projects():
+    return {"projects": project_store.list_projects(), "active_project_id": project_store.get_active_project_id()}
+
+
+@projects_api.post("")
+def api_create_project(req: ProjectCreateRequest):
+    return {"ok": True, "project": project_store.create_project(**req.model_dump())}
+
+
+@projects_api.post("/import")
+async def api_import_project(file: UploadFile = File(...), new_name: str | None = None):
+    raw = await _read_upload_bounded(file, MAX_BUNDLE_BYTES, "项目包")
+
+    def restore():
+        project = project_store.import_project_bundle(raw, new_name=new_name)
+        active = project_store.switch_project(project["id"])
+        return {"ok": True, "project": project, **api_projects(), "active_project": active}
+
+    return await run_in_threadpool(restore)
+
+
+def _project_download(content, mime, filename):
+    return Response(content, media_type=mime, headers={
+        "Content-Disposition": f'attachment; filename="{filename}"; filename*=UTF-8\'\'{quote(filename, safe="")}',
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    })
+
+
+@projects_api.get("/{project_id}/export")
+def api_export_project(project_id: str):
+    filename, raw = project_store.export_project_bundle(project_id)
+    return _project_download(raw, "application/zip", filename)
+
+
+@projects_api.get("/{project_id}/report")
+def api_project_report(project_id: str, format: str = "html"):
+    if format not in ("html", "md"):
+        raise ValueError("报告格式须为 html 或 md")
+    state = project_store.get_full_project_state(project_id, for_report=True)
+    ws = state["workspace"]
+    rail = ws.get("last_fast_rail")
+    if not rail and ws.get("bench_spec"):
+        try:
+            rail = fast_trace_bench(BenchSpec.model_validate(ws["bench_spec"]))
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            rail = {"status_text": "无法计算，请检查光路处方"}
+    render, mime = ((render_project_report_html, "text/html") if format == "html"
+                    else (render_project_report_markdown, "text/markdown"))
+    return _project_download(render(state, fast_rail=rail), mime, f"{project_id}-report.{format}")
+
+
+@projects_api.get("/{project_id}")
+def api_project_state(project_id: str):
+    return project_store.get_full_project_state(project_id)
+
+
+@projects_api.post("/{project_id}/activate")
+def api_activate_project(project_id: str):
+    return project_store.switch_project(project_id)
+
+
+@projects_api.patch("/{project_id}")
+def api_rename_project(project_id: str, req: ProjectUpdateRequest):
+    name = req.name if req.name is not None else project_store.get_project(project_id)["name"]
+    return {"ok": True, "project": project_store.rename_project(project_id, name, req.description)}
+
+
+@projects_api.delete("/{project_id}")
+def api_delete_project(project_id: str):
+    active = project_store.delete_project(project_id)
+    return {"ok": True, **api_projects(), "active_project": project_store.get_full_project_state(active)}
+
+
+@projects_api.put("/{project_id}/workspace")
+def api_save_workspace(project_id: str, req: WorkspaceSaveRequest):
+    workspace = project_store.save_workspace(project_id, req.model_dump(exclude_unset=True))
+    return {"ok": True, "workspace": workspace}
+
+
+@projects_api.post("/{project_id}/session/clear")
+def api_clear_project_session(project_id: str):
+    project_store.clear_session(project_id)
+    return {"ok": True}
+
+
+@projects_api.post("/{project_id}/session/compact")
+def api_compact_project_session(project_id: str, req: SessionCompactRequest = SessionCompactRequest()):
+    return {"ok": True, "compaction": project_store.compact_session(project_id, **req.model_dump())}
+
+
+@projects_api.get("/{project_id}/attachments")
+def api_attachments(project_id: str):
+    project_store.get_project(project_id)
+    return {"attachments": project_store.attachments.list(project_id)}
+
+
+@projects_api.post("/{project_id}/attachments")
+async def api_upload_attachment(project_id: str, file: UploadFile = File(...)):
+    with project_store.turn_scope(project_id):
+        data = await _read_upload_bounded(file, MAX_BYTES, "附件")
+        item = await run_in_threadpool(project_store.attachments.upload, project_id, file.filename, data)
+        return {"ok": True, "attachment": item}
+
+
+@projects_api.get("/{project_id}/attachments/{att_id}/content")
+def api_attachment_content(project_id: str, att_id: str):
+    project_store.get_project(project_id)
+    item, data = project_store.attachments.content(project_id, att_id)
+    mode = "inline" if item["kind"] == "image" else "attachment"
+    return Response(data, media_type=item["media_type"], headers={
+        "Content-Disposition": f"{mode}; filename*=UTF-8''{quote(item['name'])}",
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    })
+
+
+@projects_api.delete("/{project_id}/attachments/{att_id}")
+def api_delete_attachment(project_id: str, att_id: str):
+    project_store.get_project(project_id)
+    project_store.attachments.delete(project_id, att_id)
+    return {"ok": True}
+
+
+@projects_api.get("/{project_id}/memories")
+def api_memories(project_id: str, q: str = "", category: str | None = None, limit: int = Query(100, ge=1, le=200)):
+    return {"memories": project_store.search_memories(project_id, q, limit, category)}
+
+
+@projects_api.post("/{project_id}/memories")
+def api_save_memory(project_id: str, req: MemorySaveRequest):
+    return {"ok": True, "memory": project_store.upsert_memory(project_id, **req.model_dump(), source="user")}
+
+
+@projects_api.patch("/{project_id}/memories/{memory_id}")
+def api_update_memory(project_id: str, memory_id: str, req: MemoryUpdateRequest):
+    memory = project_store.update_memory(project_id, memory_id, **req.model_dump(exclude_unset=True))
+    return {"ok": True, "memory": memory}
+
+
+@projects_api.delete("/{project_id}/memories/{memory_id}")
+def api_delete_memory(project_id: str, memory_id: str):
+    if not project_store.delete_memory(project_id, memory_id):
+        raise HTTPException(404, "未找到记忆")
+    return {"ok": True}
+
+
+knowledge_api = APIRouter(dependencies=[Depends(_project_errors)])
+
+
+def _knowledge(request: Request):
+    pid = request.path_params.get("project_id")
+    return project_store.knowledge(pid) if pid else project_store.global_knowledge
+
+
+@knowledge_api.get("")
+def list_knowledge(q: str = "", tag: list[str] | None = Query(None), category: str | None = None,
+                   limit: int = Query(100, ge=1, le=200), kb=Depends(_knowledge)):
+    return {"entries": kb.search(q, tags=tag, category=category, limit=limit), "tags": kb.tags()}
+
+
+@knowledge_api.get("/tags")
+def knowledge_tags(kb=Depends(_knowledge)):
+    return {"tags": kb.tags()}
+
+
+@knowledge_api.post("")
+def add_knowledge(req: KnowledgeEntry, kb=Depends(_knowledge)):
+    return {"ok": True, "entry": kb.upsert(**req.model_dump())}
+
+
+@knowledge_api.post("/import")
+async def import_knowledge(file: UploadFile = File(...), kb=Depends(_knowledge)):
+    raw = await _read_upload_bounded(file, 1024 * 1024)
+    return {"ok": True, "entry": await asyncio.to_thread(kb.import_file, file.filename or "", raw)}
+
+
+@knowledge_api.get("/{entry_id}")
+def get_knowledge(entry_id: str, kb=Depends(_knowledge)):
+    return {"entry": kb.get(entry_id)}
+
+
+@knowledge_api.patch("/{entry_id}")
+def edit_knowledge(entry_id: str, req: KnowledgeEdit, kb=Depends(_knowledge)):
+    return {"ok": True, "entry": kb.update(entry_id, **req.model_dump(exclude_unset=True))}
+
+
+@knowledge_api.delete("/{entry_id}")
+def delete_knowledge(entry_id: str, kb=Depends(_knowledge)):
+    if not kb.delete(entry_id):
+        raise HTTPException(404, "未找到条目")
+    return {"ok": True}
+
+
+app.include_router(knowledge_api, prefix="/api/knowledge/global")
+projects_api.include_router(knowledge_api, prefix="/{project_id}/knowledge")
+app.include_router(projects_api)
 
 
 @app.get("/api/settings/lensbench")
@@ -489,7 +747,7 @@ def api_import_all_zmf() -> dict[str, Any]:
 
 @app.post("/api/catalog/upload-zmf")
 async def api_upload_catalog_zmf(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = await _read_upload_bounded(file, 48 * 1024 * 1024, "ZMF/ZIP 镜头库")
+    raw = await _read_upload_bounded(file, 48 * 1024 * 1024, "ZMX/ZMF/ZIP 镜头库")
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
     fname = file.filename or "vendor.zmf"
@@ -516,6 +774,110 @@ def api_compile(spec: BenchSpec) -> dict[str, Any]:
         }
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/fast-rail/trace")
+def api_fast_rail_trace(req: FastRailRequest) -> dict[str, Any]:
+    try:
+        return fast_trace_bench(req.spec, num_rays=req.num_rays, wave_index=req.wave_index, field_index=req.field_index)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/compare/metrics")
+def api_list_compare_metrics(id_a: str | None = None, id_b: str | None = None) -> dict[str, Any]:
+    return compare_store.metric_catalog(id_a, id_b)
+
+
+@app.get("/api/compare/snapshots")
+def api_list_scheme_snapshots() -> dict[str, Any]:
+    return {
+        "snapshots": compare_store.list_snapshots(),
+        "catalog": compare_store.metric_catalog(),
+    }
+
+
+@app.post("/api/compare/snapshots")
+async def api_save_scheme_snapshot(request: Request) -> dict[str, Any]:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_SNAPSHOT_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="方案快照请求体超过上限（2 MB）。")
+        body.extend(chunk)
+    try:
+        req = SchemeSnapshotSaveRequest.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors(include_input=False, include_context=False)) from exc
+    return await run_in_threadpool(_save_scheme_snapshot, req)
+
+
+def _save_scheme_snapshot(req: SchemeSnapshotSaveRequest) -> dict[str, Any]:
+    spec_sha = _compute_spec_sha256(req.spec)
+    analysis_ok = (
+        req.analysis
+        if isinstance(req.analysis, dict)
+        and (not req.analysis.get("spec_sha256") or req.analysis.get("spec_sha256") == spec_sha)
+        else None
+    )
+    zcore_ok = (
+        req.zemax_core
+        if isinstance(req.zemax_core, dict)
+        and (not req.zemax_core.get("spec_sha256") or req.zemax_core.get("spec_sha256") == spec_sha)
+        else None
+    )
+    try:
+        snapshot = compare_store.save_snapshot(
+            req.name, req.spec, notes=req.notes,
+            fast_rail=req.fast_rail if (req.fast_rail or {}).get("spec_sha256") == spec_sha else fast_trace_bench(req.spec),
+            huygens=req.huygens if (req.huygens or {}).get("spec_sha256") == spec_sha else None,
+            pop=req.pop if (req.pop or {}).get("spec_sha256") == spec_sha else None,
+            analysis=analysis_ok,
+            zemax_core=zcore_ok,
+            custom_metrics=req.custom_metrics,
+        )
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "snapshot": snapshot,
+        "snapshots": compare_store.list_snapshots(),
+        "catalog": compare_store.metric_catalog(),
+    }
+
+
+@app.patch("/api/compare/snapshots/{snap_id}/metrics")
+def api_update_scheme_custom_metrics(snap_id: str, req: SchemeCustomMetricsRequest) -> dict[str, Any]:
+    try:
+        snapshot = compare_store.set_custom_metrics(
+            snap_id,
+            req.custom_metrics,
+            replace=req.replace,
+            remove_keys=req.remove_keys,
+            default_source=req.source or "user",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"未找到方案快照：{exc.args[0]}") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "snapshot": snapshot,
+        "snapshots": compare_store.list_snapshots(),
+        "catalog": compare_store.metric_catalog(),
+    }
+
+
+@app.delete("/api/compare/snapshots/{snap_id}")
+def api_delete_scheme_snapshot(snap_id: str) -> dict[str, Any]:
+    if not compare_store.delete_snapshot(snap_id):
+        raise HTTPException(status_code=404, detail=f"未找到方案快照：{snap_id}")
+    return {"ok": True, "snapshots": compare_store.list_snapshots(), "catalog": compare_store.metric_catalog()}
+
+
+@app.post("/api/compare/run")
+def api_run_scheme_comparison(req: SchemeCompareRequest) -> dict[str, Any]:
+    try:
+        return compare_store.compare_snapshots(req.id_a, req.id_b, metrics=req.metrics)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"未找到方案快照：{exc.args[0]}") from exc
 
 
 @app.post("/api/analyze")
@@ -802,28 +1164,63 @@ def api_ai_test(req: AiTestRequest) -> dict[str, Any]:
     return harness.test_connection(eff_base, eff_key, eff_model, req.reasoning_effort)
 
 
+@app.get("/api/ai/approvals/pending")
+def pending_approvals():
+    return harness.loop.kernel.approval_manager.pending()
+
+
+@app.post("/api/ai/approval/{approval_id}")
+def resolve_approval(approval_id: str, req: ApprovalDecision):
+    try:
+        record = harness.loop.kernel.approval_manager.resolve(approval_id, req.decision, req.reason)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="审批不存在或已结束")
+    return {"ok": True, "approval": record}
+
+
+def _run_chat(channel, req):
+    runner = HeadlessAgentRunner(harness, credentials=credential_store, settings=app_settings)
+    return runner.run(channel, **req.model_dump())
+
+
 @app.post("/api/ai/chat")
 def api_ai_chat(req: AiChatRequest) -> dict[str, Any]:
     try:
-        eff_base, eff_key, eff_model = credential_store.resolve_runtime_credentials(
-            req.api_base, req.api_key, req.model
-        )
-        eff_req = req.model_copy(
-            update={
-                "api_base": eff_base or None,
-                "api_key": eff_key or None,
-                "model": eff_model or None,
-            }
-        )
-        return harness.run_chat(eff_req)
+        return _run_chat(BufferedChannel(), req)
     except Exception as exc:
         err = record_error("OB-AI-500", f"{type(exc).__name__}: {exc}", exc=exc)
         raise HTTPException(status_code=400, detail=err["display"])
 
 
+@app.post("/api/ai/chat/stream")
+def stream_ai_chat(req: AiChatRequest):
+    channel = SSEChannel()
+
+    def run():
+        try:
+            _run_chat(channel, req)
+        except Exception as exc:
+            record_error("OB-AI-500", f"{type(exc).__name__}: {exc}", exc=exc)
+
+    async def events():
+        threading.Thread(target=run, daemon=True, name="opticbench-chat").start()
+        frames = channel.iter_sse()
+        try:
+            while (frame := await asyncio.to_thread(next, frames, None)) is not None:
+                yield frame
+        finally:
+            channel.close()
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/ai/chat/status/{run_id}")
-def api_ai_chat_status(run_id: str) -> dict[str, Any]:
-    return harness.get_chat_run_status(run_id)
+def api_ai_chat_status(run_id: str, request: Request) -> dict[str, Any]:
+    status = harness.get_chat_run_status(run_id)
+    if not secrets.compare_digest(request.headers.get("x-opticbench-token", ""), SESSION_TOKEN):
+        status.pop("pending_approval", None)
+    return status
 
 
 @app.post("/api/ai/chat/cancel/{run_id}")
@@ -837,6 +1234,47 @@ def api_recent_errors(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
 
 
 # ---------- Open Harness (Plugins / Skills / Sessions) API ----------
+def _mcp_errors():
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(404, "未找到 MCP 服务") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+mcp_api = APIRouter(prefix="/api/harness/mcp", dependencies=[Depends(_mcp_errors)])
+
+
+@mcp_api.get("")
+def api_mcp_servers():
+    return {"servers": mcp_manager.list_servers(), "load_error": mcp_manager.load_error}
+
+
+@mcp_api.post("")
+def api_mcp_save(config: dict):
+    return {"ok": True, "server": mcp_manager.upsert(config)}
+
+
+@mcp_api.patch("/{server_id}")
+def api_mcp_patch(server_id: str, config: dict):
+    return {"ok": True, "server": mcp_manager.patch(server_id, config)}
+
+
+@mcp_api.post("/{server_id}/reconnect")
+def api_mcp_reconnect(server_id: str):
+    return {"ok": True, "server": mcp_manager.reconnect(server_id)}
+
+
+@mcp_api.delete("/{server_id}")
+def api_mcp_delete(server_id: str):
+    mcp_manager.delete(server_id)
+    return {"ok": True}
+
+
+app.include_router(mcp_api)
+
+
 @app.get("/api/harness/status")
 def api_harness_status() -> dict[str, Any]:
     return harness.status()
@@ -864,6 +1302,8 @@ def api_harness_plugins_reload() -> dict[str, Any]:
 @app.post("/api/harness/plugins/{plugin_id}/toggle")
 def api_harness_plugin_toggle(plugin_id: str, req: HarnessToggleRequest) -> dict[str, Any]:
     try:
+        if plugin_id.startswith("mcp:"):
+            raise HTTPException(400, "请在 MCP 服务中管理该插件")
         if plugin_id == "zemax-zosapi-plugin":
             cfg = app_settings.set_zemax_enabled(req.enabled)
             _apply_zemax_settings(cfg)
@@ -1191,7 +1631,7 @@ def api_zemax_start_pop(req: ZemaxPopRequest) -> dict[str, Any]:
     try:
         return zemax_service.start_pop_job(req)
     except Exception as exc:
-        code = 400 if "OB-ZMX-403" in str(exc) else 500
+        code = _scan_start_error_status(exc)
         raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
@@ -1209,6 +1649,37 @@ def api_zemax_cancel_pop(job_id: str) -> dict[str, Any]:
         return zemax_service.cancel_pop_job(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/huygens-psf")
+def api_zemax_start_huygens(req: ZemaxHuygensRequest) -> dict[str, Any]:
+    try:
+        return zemax_service.start_huygens_job(req)
+    except Exception as exc:
+        code = _scan_start_error_status(exc)
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@app.get("/api/zemax/huygens-psf/{job_id}")
+def api_zemax_get_huygens(job_id: str) -> dict[str, Any]:
+    try:
+        return zemax_service.get_huygens_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/zemax/huygens-psf/{job_id}/cancel")
+def api_zemax_cancel_huygens(job_id: str) -> dict[str, Any]:
+    try:
+        return zemax_service.cancel_huygens_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _scan_start_error_status(exc: Exception) -> int:
+    if str(exc).startswith("OB-ZMX-429:"):
+        return 429
+    return 400 if "OB-ZMX-403" in str(exc) else 500
 
 
 @app.get("/")
