@@ -23,6 +23,7 @@ data/*.jsonl
 data/sessions/
 data/knowledge/
 data/projects/
+data/uploaded_catalogs/
 data/web_downloads/
 data/harness_state.json
 data/mcp_servers.json

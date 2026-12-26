@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import re
+import tempfile
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +25,7 @@ ALLOWED_CALC_IDENTS = {
     "OPDC", "OPDX", "RSCE", "RSCH", "RWCE", "RWCH", "CENX", "CENY",
     "SPHA", "COMA", "ASTI", "FCUR", "DIST", "DISC", "LACL", "AXCL", "OSCD",
     "CTVA", "ETVA", "MNCT", "MXCT", "MNSD", "MXSD", "THDF", "THDM",
-    "IMA", "OBJ", "STO", "Hx", "Hy", "Px", "Py", "wave", "field", "ring", "freq", "temp",
+    "IMA", "OBJ", "STO", "Hx", "Hy", "Px", "Py", "wave", "surf", "field", "ring", "freq", "temp",
     "abs", "min", "max", "mean", "sum", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "log", "log10", "exp", "pi",
 }
 
@@ -40,6 +43,13 @@ ALLOWED_FORMULA_FUNCS = {
 }
 
 
+def formula_dependencies(expr: str) -> list[str]:
+    return list(dict.fromkeys(
+        node.id for node in ast.walk(ast.parse(expr.strip(), mode="eval"))
+        if isinstance(node, ast.Name) and node.id not in ALLOWED_FORMULA_FUNCS and node.id != "pi"
+    ))
+
+
 def validate_recipe_safety(recipe: CustomMetricRecipe, known_metric_ids: set[str]) -> None:
     """Strictly validate a declarative CustomMetricRecipe before trial-run or persistence."""
     expr = recipe.expression.strip()
@@ -50,7 +60,8 @@ def validate_recipe_safety(recipe: CustomMetricRecipe, known_metric_ids: set[str
         tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)
         if not tokens:
             raise ValueError("lb calc 表达式必须包含至少一个合法光学操作数")
-        unknown = [t for t in tokens if t not in ALLOWED_CALC_IDENTS and t.upper() not in ALLOWED_CALC_IDENTS]
+        unknown = [t for t in tokens if t not in ALLOWED_CALC_IDENTS and t.upper() not in ALLOWED_CALC_IDENTS
+                   and not re.fullmatch(r"[RTK]\d+", t)]
         if unknown:
             raise ValueError(f"表达式包含未在白名单中的标识符: {', '.join(sorted(set(unknown)))}")
         return
@@ -81,7 +92,7 @@ def validate_recipe_safety(recipe: CustomMetricRecipe, known_metric_ids: set[str
 
 def eval_safe_formula(expr: str, values: dict[str, float]) -> float:
     """Safely evaluate a validated arithmetic formula over metric values (rejecting div-by-zero / NaN)."""
-    tree = ast.parse(expr, mode="eval")
+    tree = ast.parse(expr.strip(), mode="eval")
 
     def _ev(node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
@@ -181,6 +192,9 @@ class DeclarativePackPlugin(MetricPlugin):
         wanted = [m for m in (metric_ids or list(self.recipes.keys())) if m in self.recipes]
         results: list[MetricResult] = []
         for mid in wanted:
+            if mid in ctx._eval_cache:
+                results.append(ctx._eval_cache[mid])
+                continue
             r = self.recipes[mid]
             ok, reason = self.applicable(ctx.spec, mid)
             if not ok:
@@ -190,11 +204,13 @@ class DeclarativePackPlugin(MetricPlugin):
                         value=None, unit=r.unit, status="not_applicable", reason=reason, caveat=r.caveat,
                     )
                 )
+                ctx._eval_cache[mid] = results[-1]
                 continue
 
             val: float | None = None
             ev_ids: list[str] = []
             err = ""
+            ctx._eval_stack.append(mid)
             try:
                 if r.source_kind == "lb_calc":
                     # Replace IMA token with actual compiled image surface number
@@ -206,28 +222,37 @@ class DeclarativePackPlugin(MetricPlugin):
                         if res.get("evidence"):
                             ev_ids.append(str(res["evidence"]))
                         raw_v = (res.get("data") or {}).get("value")
-                        if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                        if isinstance(raw_v, list) and len(raw_v) == 1:
+                            raw_v = raw_v[0]
+                        if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and math.isfinite(raw_v):
                             val = float(raw_v)
-                        elif isinstance(raw_v, list) and len(raw_v) == 1 and isinstance(raw_v[0], (int, float)):
-                            val = float(raw_v[0])
                         else:
                             err = "lb calc 返回非标量或空值（缺测不填零）"
                 else:
-                    # formula over other registered metrics
-                    dep_names = [
-                        t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", r.expression)
-                        if t not in ALLOWED_FORMULA_FUNCS and t != "pi"
-                    ]
                     dep_vals: dict[str, float] = {}
-                    if self._registry is not None and dep_names:
-                        dep_res = self._registry.evaluate(ctx, dep_names)
-                        for dr in dep_res:
-                            ev_ids.extend(dr.evidence_ids)
-                            if dr.status == "ok" and dr.value is not None:
-                                dep_vals[dr.metric_id] = dr.value
+                    for d in formula_dependencies(r.expression):
+                        if d in ctx._eval_stack:
+                            cycle = ctx._eval_stack[ctx._eval_stack.index(d):] + [d]
+                            raise ValueError(f"自定义指标存在循环依赖: {' -> '.join(cycle)}")
+                        dr = ctx._eval_cache.get(d)
+                        if dr is None:
+                            if d in self.recipes:
+                                dr = self.compute(ctx, [d])[0]
+                            elif self._registry is not None:
+                                dr = next(iter(self._registry.evaluate(ctx, [d])), None)
+                            if dr is None:
+                                raise ValueError(f"依赖指标 {d} 缺测")
+                            ctx._eval_cache[d] = dr
+                        ev_ids.extend(dr.evidence_ids)
+                        if dr.status == "failed":
+                            raise ValueError(f"依赖指标 {d} 计算失败: {dr.reason}")
+                        if dr.status == "ok" and dr.value is not None:
+                            dep_vals[d] = dr.value
                     val = eval_safe_formula(r.expression, dep_vals)
             except Exception as exc:
                 err = str(exc)
+            finally:
+                ctx._eval_stack.pop()
 
             results.append(
                 MetricResult(
@@ -244,6 +269,7 @@ class DeclarativePackPlugin(MetricPlugin):
                     caveat=r.caveat,
                 )
             )
+            ctx._eval_cache[mid] = results[-1]
         return results
 
 
@@ -301,23 +327,54 @@ class CustomMetricStore:
                 continue
         return packs
 
-    def import_pack_json(self, raw_data: dict[str, Any], known_metric_ids: set[str]) -> dict[str, Any]:
-        """Validate and install an .obpack.json pack into imported_packs/."""
+    def validate_pack(self, raw_data: dict[str, Any], known_metric_ids: set[str]) -> list[CustomMetricRecipe]:
         pack_id = str(raw_data.get("pack_id", "")).strip()
         if not re.match(r"^[a-z][a-z0-9_]{1,40}$", pack_id):
             raise ValueError("pack_id 必须是小写字母开头的字母/数字/下划线标识")
-        pack_name = str(raw_data.get("pack_name", pack_id)).strip()
         recipes_raw = raw_data.get("recipes")
         if not isinstance(recipes_raw, list) or not recipes_raw:
             raise ValueError("专项包内至少需要包含 1 条指标配方")
 
-        validated: list[CustomMetricRecipe] = []
-        all_ids = set(known_metric_ids) | {r.get("id", "") for r in recipes_raw if isinstance(r, dict)}
-        for item in recipes_raw:
-            rec = CustomMetricRecipe(**{**item, "pack": pack_id})
-            validate_recipe_safety(rec, all_ids)
-            validated.append(rec)
+        validated = [CustomMetricRecipe(**{**item, "pack": pack_id}) for item in recipes_raw]
+        new_ids = {r.id for r in validated}
+        if len(new_ids) != len(validated):
+            raise ValueError("专项包内指标 ID 重复")
+        # Converting a saved personal recipe to a pack preserves its identity.
+        # Only an exact copy (apart from pack ownership) qualifies.
+        by_id = {r.id: r for r in validated}
+        existing = []
+        owned = set()
+        for rec in self.load_custom_recipes():
+            if rec.model_copy(update={"pack": pack_id}) == by_id.get(rec.id):
+                owned.add(rec.id)
+            else:
+                existing.append(rec)
+        for pack in self.load_imported_packs():
+            if pack["pack_id"] == pack_id:
+                owned.update(r.id for r in pack["recipes"])
+            else:
+                existing.extend(pack["recipes"])
+        reserved = (known_metric_ids - owned) | {r.id for r in existing}
+        if conflicts := new_ids & reserved:
+            raise ValueError(f"指标 ID 已被占用: {', '.join(sorted(conflicts))}")
+        available = reserved | new_ids
+        for rec in validated:
+            validate_recipe_safety(rec, available)
+        graph = TopologicalSorter()
+        for rec in existing + validated:
+            if rec.source_kind == "formula":
+                graph.add(rec.id, *formula_dependencies(rec.expression))
+        try:
+            graph.prepare()
+        except CycleError as exc:
+            raise ValueError(f"自定义指标存在循环依赖: {' -> '.join(exc.args[1])}") from exc
+        return validated
 
+    def import_pack_json(self, raw_data: dict[str, Any], known_metric_ids: set[str]) -> dict[str, Any]:
+        """Validate and install an .obpack.json pack into imported_packs/."""
+        validated = self.validate_pack(raw_data, known_metric_ids)
+        pack_id = validated[0].pack
+        pack_name = str(raw_data.get("pack_name", pack_id)).strip()
         pack_obj = {
             "format": "opticbench_metric_pack_v1",
             "pack_id": pack_id,
@@ -328,7 +385,13 @@ class CustomMetricStore:
             "recipes": [r.model_dump() for r in validated],
         }
         out_path = self.packs_dir / f"{pack_id}.obpack.json"
-        out_path.write_text(json.dumps(pack_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.packs_dir, delete=False)
+        try:
+            with tmp:
+                json.dump(pack_obj, tmp, ensure_ascii=False, indent=2)
+            os.replace(tmp.name, out_path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
         return pack_obj
 
     @staticmethod

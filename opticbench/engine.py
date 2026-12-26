@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager
 import copy
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -17,13 +17,16 @@ from typing import Any
 
 import numpy as np
 
-from .compiler import CompiledBench, compile_bench, make_air_baseline_spec
+from . import __version__
+from .compiler import (CompiledBench, canonical_focal_param, compile_bench, focal_length_mm,
+                       make_air_baseline_spec, materialize_active_bench, wall_is_tilted)
 from .errors import record_error
 from .metrics import MetricContext, MetricRegistry, get_default_registry
+from .metrics.extraction import _extract_ee_radius_um, _valid_num
 from .models import BenchSpec, PlotOptions, SweepAxis, SweepRequest
 from .plotting import compute_layout_data, compute_spot_data
 
-DEFAULT_LB_EXE = Path(os.environ.get("LENSBENCH_EXE", r"E:\LensBench\bridge\lb.exe"))
+DEFAULT_LB_EXE = Path(os.environ.get("LENSBENCH_EXE") or shutil.which("lb.exe") or "lb.exe")
 
 # Capability matrix: which metrics are valid under afocal mode
 AFOCAL_BLOCKED_METRICS = {
@@ -51,6 +54,7 @@ class LensBenchMcpWorker:
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         self.lb_exe = lb_exe
         self._lock = threading.Lock()
+        self._generation = 0
         self._proc: subprocess.Popen[str] | None = None
         self._req_id = 0
         self.server_info: dict[str, Any] = {}
@@ -139,6 +143,7 @@ class LensBenchMcpWorker:
                 bufsize=1,
                 creationflags=creationflags,
             )
+            self._generation += 1
             self._proc = proc
 
             def _drain_stderr() -> None:
@@ -157,7 +162,7 @@ class LensBenchMcpWorker:
                     {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {},
-                        "clientInfo": {"name": "opticbench", "version": "0.1.0"},
+                        "clientInfo": {"name": "opticbench", "version": __version__},
                     },
                     timeout=self._init_timeout_s,
                 )
@@ -209,11 +214,13 @@ class LensBenchMcpWorker:
         result_holder: list[dict[str, Any]] = []
         err_holder: list[Exception] = []
 
+        proc = self._proc
+        stdout, gen = proc.stdout, self._generation
+
         def _reader() -> None:
             try:
-                assert self._proc is not None and self._proc.stdout is not None
-                while True:
-                    line = self._proc.stdout.readline()
+                while self._generation == gen and self._proc is proc:
+                    line = stdout.readline()
                     if not line:
                         err_holder.append(RuntimeError("LensBench MCP 进程意外退出"))
                         return
@@ -376,7 +383,7 @@ def _extract_scalar_from_analysis(
     def _first_num(obj: Any, keys: list[str]) -> float | None:
         if isinstance(obj, dict):
             for k in keys:
-                if k in obj and isinstance(obj[k], (int, float)):
+                if k in obj and _valid_num(obj[k]):
                     return float(obj[k])
         return None
 
@@ -416,7 +423,7 @@ def _extract_scalar_from_analysis(
         d = (results_map.get("psf") or {}).get("data") or {}
         if metric == "psf_airy_um":
             return _first_num(d, ["airy_um", "airy_radius_um"])
-        return _first_num(d, ["strehl", "peak", "peak_intensity"])
+        return _first_num(d, ["strehl"] if metric == "strehl" else ["peak", "peak_intensity", "strehl"])
 
     if metric in ("huygens_psf_peak", "huygens_main_lobe_um"):
         d = (results_map.get("huygens_psf") or {}).get("data") or {}
@@ -504,35 +511,18 @@ def _extract_scalar_from_analysis(
         return None
 
     if metric in ("wavefront_rms_waves", "wavefront_pv_waves"):
+        key = "rms" if metric == "wavefront_rms_waves" else "pv"
+        wf = (results_map.get("wavefront") or {}).get("data") or {}
+        direct = _first_num(wf, [key, f"{key}_waves"])
+        if direct is not None:
+            return direct
         d = (results_map.get("zernike") or {}).get("data") or {}
-        if metric == "wavefront_rms_waves":
-            v = _first_num(d, ["rms_waves", "rms_wave", "opd_rms_waves", "rms", "fit_rms"])
-            if v is not None:
-                return v
-            coefs = d.get("coef")
-            if isinstance(coefs, list) and len(coefs) > 1:
-                # Approximate RMS from Fringe/Standard coeffs excluding piston (idx 0)
-                return float(np.sqrt(np.mean(np.square(np.asarray(coefs[1:], dtype=float)))))
-            return None
-        return _first_num(d, ["pv_waves", "pv_wave", "opd_pv_waves", "pv"])
+        return _first_num(d, [f"{key}_waves", f"{key}_wave", f"opd_{key}_waves",
+                              f"{key}_centroid", key, f"{key}_chief"])
 
     if metric in ("encircled_80_um", "encircled_99_um"):
         d = (results_map.get("encircled_energy") or {}).get("data") or {}
-        target_frac = 0.80 if metric == "encircled_80_um" else 0.99
-        radii = d.get("radius_um")
-        curves = d.get("ee") or d.get("energy") or d.get("curves")
-        if isinstance(radii, list) and isinstance(curves, list) and curves:
-            curve = curves[min(field_index, len(curves) - 1)]
-            if isinstance(curve, list) and len(curve) == len(radii):
-                for r_val, e_val in zip(radii, curve):
-                    if isinstance(e_val, (int, float)) and e_val >= target_frac:
-                        return float(r_val)
-                return float(radii[-1])
-        fields = d.get("fields") or []
-        if isinstance(fields, list) and fields:
-            fobj = fields[min(field_index, len(fields) - 1)]
-            return _first_num(fobj, ["r80_um", "radius_80_um"] if metric == "encircled_80_um" else ["r99_um", "r90_um"])
-        return None
+        return _extract_ee_radius_um(d, field_index, 0.80 if metric == "encircled_80_um" else 0.99)
 
     if metric == "relative_illumination":
         d = (results_map.get("relative_illumination") or {}).get("data") or {}
@@ -590,6 +580,8 @@ def read_axis_value(spec: BenchSpec, axis: SweepAxis) -> float | None:
                 return float(pose_map[axis.param])
             if axis.param.startswith("params."):
                 pk = axis.param.split(".", 1)[1]
+                if pk in ("f_mm", "efl_mm") and canonical_focal_param(el.kind):
+                    return focal_length_mm(el)
                 if pk in el.params and isinstance(el.params[pk], (int, float)):
                     return float(el.params[pk])
     except Exception:
@@ -597,8 +589,39 @@ def read_axis_value(spec: BenchSpec, axis: SweepAxis) -> float | None:
     return None
 
 
+SWEEP_VALID_PARAMS: dict[str, tuple[str, ...]] = {
+    "source": ("wavelength_um", "aperture_value", "object_distance_mm"),
+    "image_plane": ("distance_mm",),
+    "chamber": ("air_gap_before_mm", "depth_in_medium_mm", "wall.thickness_mm", "wall.tilt_x_deg",
+                "wall.tilt_y_deg", "custom_medium_nd"),
+    "element": ("spacing_before_mm", "pose.dx_mm", "pose.dy_mm", "pose.tx_deg", "pose.ty_deg", "pose.tz_deg",
+                "params.f_mm", "params.efl_mm", "params.base_angle_deg"),
+}
+
+
+def validate_sweep_param(spec: BenchSpec, target: str, param: str, element_id: str | None) -> None:
+    valid = SWEEP_VALID_PARAMS.get(target, ())
+    hint = f"可选参数: {', '.join(valid)}" if valid else f"可选目标: {', '.join(SWEEP_VALID_PARAMS)}"
+    if param not in valid:
+        raise ValueError(f"不支持的扫描参数: {target}.{param}；{hint}")
+    if target == "element":
+        el = next((e for e in spec.elements if e.id == element_id), None)
+        if el is None:
+            raise ValueError(f"未找到元件 {element_id}；{hint}")
+        if param in ("params.f_mm", "params.efl_mm") and not canonical_focal_param(el.kind):
+            raise ValueError(f"{el.kind} 不支持焦距扫描；{hint}")
+
+
 def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpec:
     """Return a mutated copy of BenchSpec with a single sweep axis set to `value`."""
+    validate_sweep_param(spec, axis.target, axis.param, axis.element_id)
+    try:
+        return _apply_axis_value(spec, axis, value)
+    except ValueError as exc:
+        raise ValueError(f"{exc}；可选参数: {', '.join(SWEEP_VALID_PARAMS[axis.target])}") from exc
+
+
+def _apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpec:
     s = copy.deepcopy(spec)
     if axis.target == "source":
         if axis.param == "wavelength_um":
@@ -607,14 +630,10 @@ def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpe
             s.source.aperture_value = float(value)
         elif axis.param == "object_distance_mm":
             s.source.object_distance_mm = float(value)
-        else:
-            raise ValueError(f"不支持的光源扫描参数: {axis.param}")
     elif axis.target == "image_plane":
         if axis.param == "distance_mm":
             s.image_plane.auto_focus = False
             s.image_plane.distance_mm = float(value)
-        else:
-            raise ValueError(f"不支持的像面扫描参数: {axis.param}")
     elif axis.target == "chamber":
         ch = s.image_plane.chamber
         if axis.param == "air_gap_before_mm":
@@ -631,12 +650,8 @@ def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpe
         elif axis.param == "depth_in_medium_mm":
             s.image_plane.auto_focus = False
             ch.depth_in_medium_mm = float(value)
-        else:
-            raise ValueError(f"不支持的成像环境扫描参数: {axis.param}")
     elif axis.target == "element":
-        el = next((e for e in s.elements if e.id == axis.element_id), None)
-        if el is None:
-            raise ValueError(f"未找到元件 {axis.element_id}")
+        el = next(e for e in s.elements if e.id == axis.element_id)
         if axis.param == "spacing_before_mm":
             el.spacing_before_mm = float(value)
         elif axis.param == "pose.dx_mm":
@@ -649,12 +664,12 @@ def apply_axis_value(spec: BenchSpec, axis: SweepAxis, value: float) -> BenchSpe
             el.pose.ty_deg = float(value)
         elif axis.param == "pose.tz_deg":
             el.pose.tz_deg = float(value)
-        elif axis.param == "params.f_mm":
-            el.params["f_mm"] = float(value)
+        elif axis.param in ("params.f_mm", "params.efl_mm") and (key := canonical_focal_param(el.kind)):
+            el.params.pop("efl_mm" if key == "f_mm" else "f_mm", None)
+            el.params[key] = float(value)
+            focal_length_mm(el)  # Validate before accepting the sweep point.
         elif axis.param == "params.base_angle_deg":
             el.params["base_angle_deg"] = float(value)
-        else:
-            raise ValueError(f"不支持的元件扫描参数: {axis.param}")
     return s
 
 
@@ -743,7 +758,7 @@ class SimulationService:
             ("spot", {"rings": opts.spot_rings, "ref": opts.spot_ref}),
             ("field_curvature", {}),
             ("mtf", {"freqs": [10, 30, 50]}),
-            ("psf", {"field": 1, "sampling": 64}),
+            ("psf", {"field": opts.field_index + 1, "sampling": opts.psf_sampling}),
         ]
         if len(spec.source.wavelengths_um) > 1 and not spec.source.afocal_image:
             calls.append(("focal_shift", {}))
@@ -799,6 +814,7 @@ class SimulationService:
             worker=self.worker,
             job_dir=job_dir,
             field_index=opts.field_index,
+            psf_sampling=opts.psf_sampling,
             enable_wave_layer=opts.enable_wave_layer,
         )
         # Seed tool cache with already-computed tools so we don't duplicate calls
@@ -809,11 +825,13 @@ class SimulationService:
 
         return {
             "job_id": job_id,
+            "field_index": opts.field_index,
             "spec_sha256": compiled.spec_sha256,
             "lens_text": compiled.lens_text,
             "element_surface_map": compiled.element_surface_map,
             "chamber_surfaces": compiled.chamber_surfaces,
             "has_coordbreak": compiled.has_coordbreak,
+            "effective_auto_focus": compiled.effective_auto_focus,
             "warnings": compiled.warnings,
             "evidence_ids": sorted(set(evidences)),
             "check": mapped.get("check"),
@@ -857,7 +875,33 @@ class SimulationService:
             else:
                 delta[k] = None
 
+        active, _ = materialize_active_bench(spec)
+        ch = active.image_plane.chamber
+        dish = ch.mode == "dish_liquid"
+        posed = any(el.pose.is_nonzero() for el in active.elements)
+        air_cb = air_res.get("has_coordbreak", posed)
+        chamber_cb = chamber_res.get("has_coordbreak", posed or wall_is_tilted(ch))
+        auto = spec.image_plane.auto_focus and not spec.source.afocal_image
+        shift = None
+        if not (air_cb or chamber_cb) and delta["bfl_mm"] is not None:
+            offset = ch.air_gap_before_mm + ch.wall.thickness_mm if dish else 0.0
+            shift = round(offset + m_ch["bfl_mm"] - m_air["bfl_mm"], 6)
+        notes = []
+        if dish:
+            notes.append("bfl_mm 在空气中从末镜背面量起，在样品中从皿壁背面量起；原始 BFL 差不是共同参考面的焦移。")
+        if spec.image_plane.auto_focus:
+            notes.append("两侧沿用各自追焦设置；坐标断点或无焦像方禁用追焦，不保证探测器位置相同。")
+        if air_cb or chamber_cb:
+            notes.append("非共轴系统不报告轴向焦移；倾斜皿壁的空气基线保留原像距。")
         return {
+            "reference_surface_changed": dish,
+            "effective_auto_focus": {
+                "air": air_res.get("effective_auto_focus", auto and not air_cb),
+                "chamber": chamber_res.get("effective_auto_focus", auto and not chamber_cb),
+            },
+            "axial_focus_shift_mm": shift,
+            "detector_displacement_mm": delta["totr_mm"],
+            "comparison_notes": notes,
             "air": {"summary": m_air, "full": air_res},
             "chamber": {"summary": m_ch, "full": chamber_res},
             "delta_chamber_minus_air": delta,

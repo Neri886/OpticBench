@@ -54,7 +54,7 @@ class MetricResult(BaseModel):
 
 class CustomMetricRecipe(BaseModel):
     """Safe declarative metric recipe created by user or AI assistant (no arbitrary Python eval)."""
-    id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,48}$")
+    id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,48}$")
     name: str = Field(min_length=1, max_length=80)
     unit: str = Field(default="", max_length=24)
     description: str = Field(default="", max_length=300)
@@ -83,6 +83,8 @@ class MetricContext:
     psf_sampling: int = 64
     enable_wave_layer: bool = False
     wave_z_planes: int = 7
+    _eval_stack: list[str] = field(default_factory=list)
+    _eval_cache: dict[str, MetricResult] = field(default_factory=dict)
 
     def get_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Lazy cached MCP tool call within the current compiled lens session."""

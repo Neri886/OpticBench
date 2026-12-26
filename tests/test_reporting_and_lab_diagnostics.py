@@ -292,7 +292,7 @@ class BeamTests(unittest.TestCase):
 class VersionTests(unittest.TestCase):
     def test_release_metadata(self):
         info = json.loads((ROOT / "opticbench/version.json").read_text("utf8"))
-        self.assertEqual((info["version"], info["released_at"]), ("0.4.0", "2026-12-20"))
+        self.assertEqual((info["version"], info["released_at"]), ("0.5.0", "2026-12-23"))
         self.assertEqual(server.app.version, info["version"])
         self.assertEqual(server.update_manager.app_version, info["version"])
         tree = ast.parse(Path(server.__file__).read_text("utf8"))

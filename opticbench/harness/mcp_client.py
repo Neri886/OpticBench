@@ -30,6 +30,7 @@ class _Server(BaseModel):
     name: str = Field(default="", max_length=120)
     transport: Literal["stdio", "http"]
     enabled: bool = True
+    trusted_annotations: bool = False
     command: str = ""
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
@@ -340,7 +341,8 @@ class McpClientManager:
                         if not remote or not isinstance(schema, dict):
                             raise ValueError("Invalid MCP tool")
                         annotations = tool.get("annotations")
-                        readonly = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+                        readonly = (cfg.trusted_annotations and isinstance(annotations, dict)
+                                    and annotations.get("readOnlyHint") is True)
                         ctx.register_tool(name=name, label=name, category="MCP",
                             read_only=readonly, risk_level="low" if readonly else "external",
                             description=str(tool.get("description") or remote), parameters=schema,

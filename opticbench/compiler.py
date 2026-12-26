@@ -59,6 +59,7 @@ class CompiledBench:
     image_surface: int
     has_coordbreak: bool
     warnings: list[str] = field(default_factory=list)
+    effective_auto_focus: bool = False
 
 
 def normalize_material(
@@ -88,6 +89,27 @@ def normalize_material(
     return m
 
 
+def canonical_focal_param(kind: str) -> str | None:
+    if kind == "paraxial_objective":
+        return "efl_mm"
+    if kind in ("paraxial_lens", "formula_approx"):
+        return "f_mm"
+    return None
+
+
+def focal_length_mm(el: ElementSpec) -> float:
+    p = el.params
+    key = canonical_focal_param(el.kind)
+    value = p.get(key)
+    if value is None:
+        value = p.get("f_mm" if key == "efl_mm" else "efl_mm")
+    if value is None:
+        value = float(p.get("tube_f_mm", 200)) / float(p.get("mag", 10)) if key == "efl_mm" else 100
+    if abs(float(value)) < 1e-6:
+        raise ValueError(f"元件 {el.id}: 焦距不能为 0")
+    return float(value)
+
+
 def expand_element_surfaces(el: ElementSpec) -> list[SurfaceSegment]:
     """Return physical surface segments for an element (expanding shorthand kinds)."""
     if el.surfaces:
@@ -98,10 +120,7 @@ def expand_element_surfaces(el: ElementSpec) -> list[SurfaceSegment]:
 
     if el.kind == "paraxial_objective":
         mag = float(p.get("mag", 10.0))
-        tube_f = float(p.get("tube_f_mm", 200.0))
-        f_mm = float(p.get("efl_mm", tube_f / mag))
-        if abs(f_mm) < 1e-6:
-            raise ValueError(f"元件 {el.id}: 物镜焦距不能为 0")
+        f_mm = focal_length_mm(el)
         na = p.get("na")
         if semi is None and na:
             semi = abs(f_mm) * float(na)
@@ -115,9 +134,7 @@ def expand_element_surfaces(el: ElementSpec) -> list[SurfaceSegment]:
         ]
 
     if el.kind == "paraxial_lens":
-        f_mm = float(p.get("f_mm", 100.0))
-        if abs(f_mm) < 1e-6:
-            raise ValueError(f"元件 {el.id}: 理想透镜焦距不能为 0")
+        f_mm = focal_length_mm(el)
         return [
             SurfaceSegment(
                 surf_type="paraxial",
@@ -199,7 +216,7 @@ def expand_element_surfaces(el: ElementSpec) -> list[SurfaceSegment]:
         ]
 
     if el.kind == "formula_approx":
-        f_mm = float(p.get("f_mm", 100.0))
+        f_mm = focal_length_mm(el)
         dia = float(p.get("diameter_mm", 25.4))
         shape = p.get("shape", "plano_convex")
         mat = normalize_material(p.get("material", "N-BK7"), custom_nd=p.get("custom_nd"), custom_vd=p.get("custom_vd"))
@@ -466,10 +483,7 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
 
     # Check if any coordinate break will be emitted
     chamber = spec.image_plane.chamber
-    wall_has_tilt = (
-        chamber.mode == "dish_liquid"
-        and (abs(chamber.wall.tilt_x_deg) > 1e-12 or abs(chamber.wall.tilt_y_deg) > 1e-12)
-    )
+    wall_has_tilt = wall_is_tilted(chamber)
     has_coordbreak = any(el.pose.is_nonzero() for el in spec.elements) or wall_has_tilt
 
     lines.append("")
@@ -718,13 +732,27 @@ def compile_bench(spec: BenchSpec) -> CompiledBench:
         chamber_surfaces=chamber_surfaces,
         image_surface=image_surface,
         has_coordbreak=has_coordbreak,
+        effective_auto_focus=any(item["trailing_t"] == "solve(focus)" for item in emitted),
         warnings=warnings,
+    )
+
+
+def wall_is_tilted(chamber: ChamberSpec) -> bool:
+    return (
+        chamber.mode == "dish_liquid"
+        and (abs(chamber.wall.tilt_x_deg) > 1e-12 or abs(chamber.wall.tilt_y_deg) > 1e-12)
     )
 
 
 def make_air_baseline_spec(spec: BenchSpec) -> BenchSpec:
     """Clone spec with chamber switched to pure air for Air vs Chamber comparison."""
     air_spec = copy.deepcopy(spec)
+    ch = spec.image_plane.chamber
+    if not spec.image_plane.auto_focus:
+        if ch.mode == "immersion":
+            air_spec.image_plane.distance_mm = ch.depth_in_medium_mm
+        elif ch.mode == "dish_liquid" and not wall_is_tilted(ch):
+            air_spec.image_plane.distance_mm = ch.air_gap_before_mm + ch.wall.thickness_mm + ch.depth_in_medium_mm
     air_spec.image_plane.chamber = ChamberSpec(mode="air")
     return air_spec
 
@@ -798,6 +826,7 @@ def _emit_zmx_surface(
     is_stop: bool = False,
     comment: str = "",
     parms: dict[int, float] | None = None,
+    auto_focus_solve: bool = False,
 ) -> list[str]:
     out = [f"SURF {idx}", f"  TYPE {stype}"]
     if is_stop:
@@ -811,6 +840,8 @@ def _emit_zmx_surface(
         out.append(f"  DISZ {thickness}")
     else:
         out.append(f"  DISZ {float(thickness):.10g}")
+    if auto_focus_solve:
+        out.append("  MAZH 0 0")
     gline = _format_zmx_glass(glass)
     if gline:
         out.append(gline)
@@ -922,6 +953,15 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
             for k, v in seg.asphere_coeffs.items():
                 if k in odd_map and abs(v) > 0:
                     parms[odd_map[k]] = float(v)
+        elif seg.surf_type == "toroidal":
+            stype = "TOROIDAL"
+            parms[1] = float(seg.toroidal_rx_mm or 0.0)
+        elif seg.surf_type == "tilted":
+            stype = "TILTSURF"
+            parms[1] = float(seg.tilt_tanx or 0.0)
+            parms[2] = float(seg.tilt_tany or 0.0)
+        elif seg.surf_type != "standard":
+            raise ValueError(f"Unsupported ZMX surface: {seg.surf_type}")
         return {
             "stype": stype,
             "radius_mm": seg.radius_mm if stype != "PARAXIAL" else None,
@@ -1007,13 +1047,15 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
 
     # Sample Chamber / Image plane
     chamber = spec.image_plane.chamber
-    wall_has_tilt = (
-        chamber.mode == "dish_liquid"
-        and (abs(chamber.wall.tilt_x_deg) > 1e-12 or abs(chamber.wall.tilt_y_deg) > 1e-12)
-    )
+    wall_has_tilt = wall_is_tilted(chamber)
+    has_coordbreak = any(el.pose.is_nonzero() for el in spec.elements) or wall_has_tilt
+    use_solve_focus = spec.image_plane.auto_focus and (not has_coordbreak) and (not src.afocal_image)
+    last_is_mirror = bool(raw_surfs) and str(raw_surfs[-1].get("glass") or "").upper() == "MIRROR"
     if chamber.mode == "air":
         if len(raw_surfs) > 1:
             raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + prop_sign * spec.image_plane.distance_mm
+            if use_solve_focus:
+                raw_surfs[-1]["auto_focus_solve"] = True
     elif chamber.mode == "immersion":
         med = normalize_material(
             chamber.medium,
@@ -1033,6 +1075,8 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
             else:
                 raw_surfs[-1]["glass"] = med
                 raw_surfs[-1]["thickness"] = float(raw_surfs[-1]["thickness"]) + prop_sign * chamber.depth_in_medium_mm
+            if use_solve_focus and not last_is_mirror:
+                raw_surfs[-1]["auto_focus_solve"] = True
     elif chamber.mode == "dish_liquid":
         wall = chamber.wall
         wall_mat = normalize_material(wall.material, custom_nd=wall.custom_nd, custom_vd=wall.custom_vd)
@@ -1095,6 +1139,7 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
                     "glass": med,
                     "semi_dia": wall.semi_dia_mm,
                     "comment": f"Chamber Liquid ({chamber.medium})",
+                    "auto_focus_solve": use_solve_focus,
                 }
             )
 
@@ -1114,6 +1159,7 @@ def compile_bench_to_zmx(spec: BenchSpec) -> str:
                 is_stop=bool(sd.get("is_stop", False)),
                 comment=str(sd.get("comment", "")),
                 parms=sd.get("parms"),
+                auto_focus_solve=bool(sd.get("auto_focus_solve", False)),
             )
         )
     return "\n".join(lines) + "\n"

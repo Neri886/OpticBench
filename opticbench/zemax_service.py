@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import atexit
 import collections
+from contextlib import contextmanager
 import hashlib
 import json
-import math
 import os
 import queue
 import subprocess
@@ -19,7 +19,10 @@ from typing import Any, Callable
 
 from .engine import SimulationService, _extract_scalar_from_analysis
 from .errors import record_error
-from .models import BenchSpec, ZemaxCoreRequest, ZemaxHuygensRequest, ZemaxPopRequest
+from .zemax_tx import CrossProcessMutex, ZemaxDirtyStateError, ZemaxTransactionJournal, baseline_digest
+from .zemax_worker import _CONIC_EXEMPT_KINDS
+from .metrics.extraction import _valid_num, extract_lensbench_imaging_scalars, successful_metrics
+from .models import BenchSpec, PlotOptions, ZemaxCoreRequest, ZemaxHuygensRequest, ZemaxPopRequest
 
 MAX_ACTIVE_SCAN_JOBS = 2
 MAX_TERMINAL_SCAN_JOBS = 6
@@ -53,6 +56,8 @@ class ZemaxService:
         enabled: bool = True,
         installed: bool = False,
         detected_path: str | None = None,
+        allow_extension_mutation: bool = False,
+        resource_key: str | None = None,
     ) -> None:
         self.sim_service = sim_service
         self.jobs_root = Path(jobs_root) / "zemax"
@@ -64,6 +69,11 @@ class ZemaxService:
         self._enabled: bool = bool(enabled)
         self._installed: bool = bool(installed)
         self._detected_path: str | None = detected_path
+        self.allow_extension_mutation = allow_extension_mutation
+        self._resource_key = resource_key or (os.path.normcase(os.path.realpath(detected_path)) if detected_path else "OpticStudio:0")
+        self._tx_mode = "standalone"
+        self._trusted_digest = None
+        self._recovery_spec = None
         self._connected: bool = False
         self._last_info: dict[str, Any] = {
             "connected": False,
@@ -90,6 +100,8 @@ class ZemaxService:
         *,
         installed: bool | None = None,
         detected_path: str | None = None,
+        allow_extension_mutation: bool = False,
+        resource_key: str | None = None,
     ) -> dict[str, Any]:
         if installed is not None:
             self._installed = bool(installed)
@@ -118,6 +130,9 @@ class ZemaxService:
     def _decorate_status(self, info: dict[str, Any]) -> dict[str, Any]:
         out = dict(info)
         out["enabled"] = self._enabled
+        out["tx_status"] = self.tx_status
+        if out["tx_status"]["status"] == "DIRTY":
+            out.update(connected=False, system=None)
         out["installed"] = self._installed
         out["detected_path"] = self._detected_path
         if not self._enabled:
@@ -334,6 +349,10 @@ class ZemaxService:
             info = self._rpc_locked("connect", {"mode": mode}, timeout_s=60.0)
             self._connected = bool(info.get("connected"))
             self._last_info = info
+            self._tx_mode = info.get("mode", mode)
+            self._trusted_digest = None
+            self._last_synced_spec = None
+            self._invalidate_model_identity()
             return self._decorate_status(info)
 
     def disconnect(self) -> dict[str, Any]:
@@ -369,7 +388,127 @@ class ZemaxService:
         except Exception:
             pass
 
+    def _journal(self):
+        mode = self._last_info.get("mode")
+        if mode in ("extension", "standalone"):
+            self._tx_mode = mode
+        return ZemaxTransactionJournal(self.jobs_root, self._tx_mode, self._resource_key)
+
+    @property
+    def tx_status(self):
+        return self._journal().read()
+
+    @contextmanager
+    def _owner(self):
+        journal = self._journal()
+        if journal.mode == "extension" and not self.allow_extension_mutation:
+            raise PermissionError("Zemax extension is read-only")
+        with CrossProcessMutex(journal.mode, self._resource_key) as mutex:
+            try:
+                journal.check(mutex.abandoned)
+                yield journal
+            except BaseException as exc:
+                if journal.status in ("STARTED", "RESTORING"):
+                    journal.dirty(exc)
+                if journal.status == "DIRTY":
+                    self._kill_proc_now()
+                    raise ZemaxDirtyStateError(str(exc)) from exc
+                raise
+
+    def _state_digest(self, info, spec):
+        if not info.get("connected") or info.get("mode") != self._tx_mode or not info.get("system"):
+            raise ZemaxDirtyStateError("Missing Zemax readback")
+        system = info["system"]
+        native = (self._is_proc_alive() or "num_surfaces" in system
+                  or any("type" in s for s in system.get("surfaces") or []))
+        if (not system.get("surfaces") or system.get("readback_complete") is False
+                or native and (
+                    system.get("readback_complete") is not True
+                    or len(system["surfaces"]) != system.get("num_surfaces")
+                    or any(
+                        (s.get("conic") is None and s.get("type") not in _CONIC_EXEMPT_KINDS)
+                        or "parameters" not in s
+                        for s in system["surfaces"]
+                    ))):
+            raise ZemaxDirtyStateError("Incomplete native optical readback")
+        return baseline_digest(dict(mode=info["mode"], system=system))
+
+    def _readback(self, spec):
+        try:
+            return self._state_digest(self._rpc_locked("ping", timeout_s=8.0), spec)
+        except Exception as exc:
+            self._journal().dirty(exc)
+            raise ZemaxDirtyStateError("Zemax readback unavailable") from exc
+
+    def _commit_load(self, journal, info, spec):
+        # Explicit sync intentionally establishes a new baseline, not a temporary trial.
+        if self._proc is not None or self._is_proc_alive() or "system" in info or "mode" in info:
+            expected = self._state_digest(info, spec)
+            journal.bind_readback(expected, baseline_digest(spec) if spec else None)
+            post = self._readback(spec)
+        else:
+            # In-process spec-only backends have no ZOS-API system to query.
+            post = baseline_digest(self._last_synced_spec if spec else self._last_synced_zmx.read_bytes())
+        journal.restoring()
+        journal.complete(post)
+        self._trusted_digest = post
+        self._recovery_spec = spec
+
+    def recover_dirty(self, baseline=None):
+        with self._lock:
+            journal = self._journal()
+            if journal.mode != "standalone":
+                raise ZemaxDirtyStateError("Reconnect standalone for recovery")
+            self._require_enabled("Zemax recovery")
+            spec = baseline or self._recovery_spec
+            if spec is None:
+                raise ZemaxDirtyStateError("A known clean baseline is required")
+            with CrossProcessMutex(journal.mode, self._resource_key) as mutex:
+                if mutex.abandoned or journal.status in ("STARTED", "RESTORING"):
+                    journal.dirty("Interrupted Zemax owner", abandoned_mutex=mutex.abandoned)
+                if journal.status != "DIRTY":
+                    return journal.read()
+                expected_spec = journal.read().get("prescription_digest")
+                if expected_spec and baseline_digest(spec) != expected_spec:
+                    raise ZemaxDirtyStateError("Recovery prescription mismatch")
+                try:
+                    if not self._connected:
+                        self._last_info = self._rpc_locked("connect", {"mode": "standalone"}, timeout_s=60)
+                        self._connected = bool(self._last_info.get("connected"))
+                    if self._last_info.get("mode") != "standalone":
+                        raise ZemaxDirtyStateError("Not standalone")
+                    info, _ = self._load_spec_locked(spec)
+                    post = self._readback(spec)
+                    if post != self._state_digest(info, spec):
+                        raise ZemaxDirtyStateError("Unstable recovery readback")
+                    journal.recover_dirty(post, reloaded_spec_digest=baseline_digest(spec))
+                    self._trusted_digest = post
+                    self._recovery_spec = spec.model_copy(deep=True)
+                    return journal.read()
+                except Exception as exc:
+                    journal.dirty(exc)
+                    self._kill_proc_now()
+                    raise ZemaxDirtyStateError(str(exc)) from exc
+
     def _sync_bench_locked(self, spec: BenchSpec) -> tuple[dict[str, Any], str]:
+        with self._owner() as journal:
+            if not self._connected:
+                raise RuntimeError("请先连接 Zemax")
+            spec = spec.model_copy(deep=True)
+            return self._sync_owned(journal, spec)
+
+    def _sync_owned(self, journal, spec):
+        if self._trusted_digest and "system" in self._last_info:
+            if self._readback(self._last_synced_spec) != self._trusted_digest:
+                journal.dirty("Zemax sync pre-state mismatch")
+                raise ZemaxDirtyStateError("Zemax sync pre-state mismatch")
+        journal.start(baseline_digest(spec))
+        self._recovery_spec = spec
+        info, sha = self._load_spec_locked(spec)
+        self._commit_load(journal, info, spec)
+        return info, sha
+
+    def _load_spec_locked(self, spec: BenchSpec) -> tuple[dict[str, Any], str]:
         """Atomically write unique .zmx file and load into OpticStudio while caller holds `self._lock`."""
         if not self._connected:
             raise RuntimeError("请先点击「连接 Zemax 引擎」再同步当前光路。")
@@ -406,15 +545,17 @@ class ZemaxService:
         if suffix not in (".zmx", ".zos"):
             raise ValueError("仅支持上传 .zmx 或 .zos 镜头文件")
         out_path = self.jobs_root / f"upload_{uuid.uuid4().hex[:8]}_{safe_name}"
-        with self._lock:
+        with self._lock, self._owner() as journal:
             if not self._connected:
                 raise RuntimeError("请先点击「连接 Zemax 引擎」再加载镜头文件。")
+            journal.start(baseline_digest(raw_bytes))
             out_path.write_bytes(raw_bytes)
             self._invalidate_model_identity()
             info = self._rpc_locked("load_zmx", {"path": str(out_path), "label": safe_name}, timeout_s=30.0)
             self._last_info = info
             self._last_synced_zmx = out_path
             self._last_synced_spec = None
+            self._commit_load(journal, info, None)
             self._active_spec_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
             return self._decorate_status({**info, "spec_sha256": None, "model_revision": self._model_revision})
 
@@ -432,6 +573,8 @@ class ZemaxService:
         t0 = time.perf_counter()
         # Hold ONE atomic lock across sync + core_analysis so concurrent callers can NEVER cross-contaminate!
         with self._lock:
+            if self.tx_status["status"] == "DIRTY":
+                raise ZemaxDirtyStateError("DIRTY Zemax resource")
             if not self._connected:
                 raise RuntimeError("请先点击「连接 Zemax 引擎」。")
             expected_sha: str | None = self._active_spec_sha
@@ -464,7 +607,10 @@ class ZemaxService:
         if req.compare_lensbench and req.spec is not None:
             req_sha = _compute_spec_sha256(req.spec)
             if expected_sha is None or expected_sha == req_sha:
-                comparison = self._build_lensbench_comparison(req.spec, z_res.get("summary") or {})
+                comparison = self._build_lensbench_comparison(
+                    req.spec, z_res.get("summary") or {}, field_index=req.field_index,
+                    wave_index=req.wave_index, psf_sampling=req.psf_sampling,
+                )
             else:
                 comparison = {"ok": False, "error": "当前 Zemax 加载模型与工作台处方不一致，已跳过对照。", "rows": []}
 
@@ -472,10 +618,14 @@ class ZemaxService:
         z_res["elapsed_s"] = round(time.perf_counter() - t0, 3)
         return z_res
 
-    def _build_lensbench_comparison(self, spec: BenchSpec, z_sum: dict[str, Any]) -> dict[str, Any]:
+    def _build_lensbench_comparison(
+        self, spec: BenchSpec, z_sum: dict[str, Any], *, field_index: int = 1,
+        wave_index: int = 1, psf_sampling: int = 64,
+    ) -> dict[str, Any]:
         """Run LensBench on the same BenchSpec and produce a structured metric-by-metric comparison."""
         try:
-            lb_res = self.sim_service.analyze_single(spec, include_plots=False)
+            opts = PlotOptions(field_index=max(0, field_index - 1), psf_sampling=psf_sampling)
+            lb_res = self.sim_service.analyze_single(spec, include_plots=False, options=opts)
         except Exception as exc:
             return {"ok": False, "error": f"LensBench 对照运行失败: {exc}", "rows": []}
 
@@ -485,36 +635,21 @@ class ZemaxService:
         if lb_errs and not summary_data:
             return {"ok": False, "error": f"LensBench 当前不可用（{lb_errs[0]}）", "rows": []}
 
-        # Pull metric pack values if present (metric_results can be list of pack dicts or dict)
-        pack_vals: dict[str, float | None] = {}
-        mr = lb_res.get("metric_results")
-        packs_iter = mr.get("packs", []) if isinstance(mr, dict) else (mr if isinstance(mr, list) else [])
-        for pack in packs_iter:
-            if not isinstance(pack, dict):
-                continue
-            items = pack.get("metrics") or ([pack] if "id" in pack else [])
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                mid = item.get("id")
-                val = item.get("value")
-                if mid and isinstance(val, (int, float)) and math.isfinite(val):
-                    pack_vals[mid] = float(val)
-
-        lb_summary = {
-            "effl_mm": _extract_scalar_from_analysis("effl_mm", lb_res),
-            "bfl_mm": _extract_scalar_from_analysis("bfl_mm", lb_res),
-            "totr_mm": _extract_scalar_from_analysis("totr_mm", lb_res),
-            "rms_spot_um": _extract_scalar_from_analysis("rms_spot_um", lb_res),
-            "geo_spot_um": _extract_scalar_from_analysis("geo_spot_um", lb_res),
-            "opd_rms_waves": pack_vals.get("opd_rms_waves") or _extract_scalar_from_analysis("opd_rms_waves", lb_res),
-            "opd_pv_waves": pack_vals.get("opd_pv_waves") or _extract_scalar_from_analysis("opd_pv_waves", lb_res),
-            "strehl": pack_vals.get("strehl") or _extract_scalar_from_analysis("strehl", lb_res),
-            "mtf_50_t": _extract_scalar_from_analysis("mtf_t", lb_res, mtf_freq=50.0),
-            "mtf_50_s": _extract_scalar_from_analysis("mtf_s", lb_res, mtf_freq=50.0),
-            "chromatic_shift_pv_um": pack_vals.get("chromatic_focal_shift_um")
-            or _extract_scalar_from_analysis("focal_shift_um", lb_res),
-        }
+        lb_summary = extract_lensbench_imaging_scalars(lb_res, opts.field_index)
+        # The scalar wavefront defaults to primary; the pack retains each monochromatic value.
+        if wave_index != spec.source.primary_index + 1:
+            wave_keys = {"wavefront_rms_waves": "opd_rms_waves", "wavefront_pv_waves": "opd_pv_waves",
+                         "opd_rms_waves": "opd_rms_waves", "opd_pv_waves": "opd_pv_waves", "strehl": "strehl"}
+            for item in successful_metrics(lb_res):
+                key = wave_keys.get(item.get("metric_id") or item.get("id"))
+                samples = (item.get("qualifiers") or {}).get("per_wavelength")
+                if key and samples:
+                    value = samples[wave_index - 1].get("value") if 1 <= wave_index <= len(samples) else None
+                    lb_summary[key] = value if _valid_num(value) else None
+        for direction in ("t", "s"):
+            lb_summary[f"mtf_50_{direction}"] = _extract_scalar_from_analysis(
+                f"mtf_{direction}", lb_res, field_index=opts.field_index, mtf_freq=50.0,
+            )
 
         specs = [
             ("effl_mm", "有效焦距 EFFL", "mm"),
@@ -536,7 +671,7 @@ class ZemaxService:
             lv = lb_summary.get(key)
             diff = None
             rel_pct = None
-            if isinstance(zv, (int, float)) and isinstance(lv, (int, float)) and math.isfinite(zv) and math.isfinite(lv):
+            if _valid_num(zv) and _valid_num(lv):
                 diff = round(zv - lv, 5)
                 denom = max(abs(zv), abs(lv))
                 if denom > 1e-9:
@@ -546,8 +681,8 @@ class ZemaxService:
                     "key": key,
                     "label": label,
                     "unit": unit,
-                    "zemax": round(zv, 5) if isinstance(zv, (int, float)) and math.isfinite(zv) else None,
-                    "lensbench": round(lv, 5) if isinstance(lv, (int, float)) and math.isfinite(lv) else None,
+                    "zemax": round(zv, 5) if _valid_num(zv) else None,
+                    "lensbench": round(lv, 5) if _valid_num(lv) else None,
                     "diff": diff,
                     "rel_pct": rel_pct,
                 }
@@ -577,6 +712,46 @@ class ZemaxService:
     def cancel_huygens_job(self, job_id: str) -> dict[str, Any]:
         return self._cancel_scan_job(self._huygens_jobs, job_id, "惠更斯 PSF")
 
+    def research_plane(self, baseline: BenchSpec, req: ZemaxHuygensRequest | ZemaxPopRequest, *, pupils=()) -> dict[str, Any]:
+        """Private full-resolution capture. Never load into an interactive GUI."""
+        self._require_enabled("研究采集")
+        with self._lock, self._owner() as journal:
+            if not self._connected:
+                raise ValueError("请先在独立 Zemax 实例连接并同步当前基线处方")
+            info = self._rpc_locked("ping", timeout_s=8.0)
+            if info.get("mode") != "standalone" or not info.get("connected"):
+                raise ValueError("研究采集只允许已同步的 standalone 实例")
+            baseline = baseline.model_copy(deep=True)
+            if self._loaded_spec_sha256 != _compute_spec_sha256(baseline) or not self._trusted_digest:
+                self._sync_owned(journal, baseline)
+            journal.start(self._trusted_digest, prescription_digest=baseline_digest(baseline))
+            if self._readback(baseline) != self._trusted_digest:
+                raise ZemaxDirtyStateError("Zemax pre-state mismatch")
+            restore_error = None
+            try:
+                self._load_spec_locked(req.spec)
+                params = req.model_dump(exclude={"spec", "sync_from_spec", "expected_spec_sha256"})
+                cmd = "run_pop" if isinstance(req, ZemaxPopRequest) else "run_huygens_psf"
+                result = self._rpc_locked(cmd, dict(params, research_raw=True, z_scan=False),
+                                          timeout_s=180.0, max_total_s=240.0)
+                if pupils:
+                    result["rays"] = self._rpc_locked("research_rays", dict(
+                        pupils=pupils, wave=req.wave_index, field=req.field_index), timeout_s=90)
+                return result
+            except Exception as exc:
+                if "Zemax restore failed" in str(exc):
+                    restore_error = exc
+                raise
+            finally:
+                journal.restoring()
+                restored, _ = self._load_spec_locked(baseline)
+                post = self._state_digest(restored, baseline)
+                if post == self._trusted_digest:
+                    post = self._readback(baseline)
+                if restore_error:
+                    raise ZemaxDirtyStateError(str(restore_error))
+                journal.complete(post)
+
     def run_huygens_psf_sync(self, req: ZemaxHuygensRequest, timeout_s: float = 180.0) -> dict[str, Any]:
         """Run Huygens PSF synchronously; timeout_s bounds worker inactivity."""
         self._require_enabled("Zemax 惠更斯 PSF")
@@ -588,18 +763,38 @@ class ZemaxService:
         timeout_s: float, max_total_s: float | None = None, cancel_file: Path | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
+        if self.tx_status["status"] == "DIRTY":
+            raise ZemaxDirtyStateError("DIRTY Zemax resource")
         if not self._connected:
             raise RuntimeError("请先点击「连接 Zemax 引擎」。")
-        if req.sync_from_spec and req.spec is not None:
-            self._sync_bench_locked(req.spec)
-        elif not req.sync_from_spec and req.expected_spec_sha256 is not None:
-            if self._loaded_spec_sha256 != req.expected_spec_sha256:
-                raise _StaleScanModelError(_STALE_SCAN_MODEL)
-        spec_sha, revision = self._loaded_spec_sha256, self._model_revision
         params = req.model_dump(mode="json", exclude={"spec", "sync_from_spec", "expected_spec_sha256"})
         if cancel_file is not None:
             params["cancel_file"] = str(cancel_file)
-        result = self._rpc_locked(cmd, params, on_progress=on_progress, timeout_s=timeout_s, max_total_s=max_total_s)
+        with self._owner() as journal:
+            if req.sync_from_spec and req.spec is not None:
+                self._sync_owned(journal, req.spec.model_copy(deep=True))
+            elif not req.sync_from_spec and req.expected_spec_sha256 is not None:
+                if self._loaded_spec_sha256 != req.expected_spec_sha256:
+                    raise _StaleScanModelError(_STALE_SCAN_MODEL)
+            spec_sha, revision = self._loaded_spec_sha256, self._model_revision
+            spec = self._last_synced_spec
+            live = (self._proc is not None or self._is_proc_alive() or "system" in self._last_info
+                    or self._last_info.get("mode") in ("standalone", "extension"))
+            pre = self._readback(spec) if live else baseline_digest(spec)
+            journal.start(self._trusted_digest or pre, prescription_digest=baseline_digest(spec) if spec else None)
+            if live and self._trusted_digest and pre != self._trusted_digest:
+                raise ZemaxDirtyStateError("Zemax scan pre-state mismatch")
+            try:
+                result = self._rpc_locked(cmd, params, on_progress=on_progress, timeout_s=timeout_s, max_total_s=max_total_s)
+            except Exception as exc:
+                if "Zemax restore failed" in str(exc):
+                    journal.dirty(exc)
+                raise
+            finally:
+                # Worker restores the working distance and POP settings in its finally.
+                if journal.status == "STARTED":
+                    journal.restoring()
+                    journal.complete(self._readback(spec) if live else baseline_digest(spec))
         result["spec_sha256"] = spec_sha
         result["model_revision"] = revision
         # The browser sends thin snapshots without the original per-plane box_um.

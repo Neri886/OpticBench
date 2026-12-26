@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .approval import ApprovalManager
 
@@ -26,6 +26,41 @@ logger = logging.getLogger(__name__)
 
 ToolHandler = Callable[[dict[str, Any], Any], dict[str, Any]]
 HookCallback = Callable[[dict[str, Any]], dict[str, Any] | None]
+
+
+PHASES = frozenset({"general", "phase_a", "phase_b"})
+DEFAULT_PHASES = PHASES - {"phase_b"}
+EFFECTS = {"network_access", "engine_mutation", "workspace_write", "code_execution",
+           "external_transfer", "billable_operation"}
+
+
+SNAPSHOT_READ_ACTIONS = ("list", "catalog", "compare")
+
+
+def denial(code, error):
+    return {"ok": False, "denied": True, "outcome": "not_applied", "deny_code": code, "error": error}
+
+
+@dataclass(frozen=True)
+class ToolPolicyMeta:
+    read_only: bool
+    risk_level: Literal["low", "medium", "high"]
+    effects: frozenset[str] = frozenset()
+    allowed_phases: frozenset[str] = DEFAULT_PHASES
+    deferred: bool = False
+    hidden_alias: bool = False
+    alias_target: str | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "effects", frozenset(self.effects))
+        object.__setattr__(self, "allowed_phases", frozenset(self.allowed_phases))
+        if self.risk_level not in {"low", "medium", "high"}:
+            raise ValueError("Invalid risk level")
+        if not self.effects <= EFFECTS or not self.allowed_phases <= PHASES:
+            raise ValueError("Invalid tool effects or phases")
+        if self.deferred and (not self.read_only or self.risk_level != "low"
+                              or self.effects & {"workspace_write", "engine_mutation"}):
+            raise ValueError("Deferred tools must be low-risk and read-only")
 
 
 @dataclass
@@ -40,11 +75,32 @@ class ToolDef:
     requires_approval: bool = False
     read_only: bool = False
     risk_level: str = "low"
+    effects: frozenset[str] = frozenset()
+    allowed_phases: frozenset[str] = DEFAULT_PHASES
+    deferred: bool = False
+    hidden_alias: bool = False
+    alias_target: str | None = None
+    policy: ToolPolicyMeta = field(init=False)
+
+    def __post_init__(self):
+        risk = {"write": "medium", "external": "high"}.get(self.risk_level, self.risk_level)
+        self.effects = frozenset(self.effects)
+        self.allowed_phases = frozenset(self.allowed_phases)
+        self.policy = ToolPolicyMeta(self.read_only, risk, self.effects, self.allowed_phases,
+                                     self.deferred, self.hidden_alias, self.alias_target)
 
     def for_args(self, args):
-        if ((self.name == "list_and_evaluate_metrics" and args.get("evaluate_now", True))
+        if ((self.name == "manage_scheme_comparison" and args.get("action") in SNAPSHOT_READ_ACTIONS)
+                or (self.name == "research_protocol" and args.get("action") == "list")):
+            return replace(self, read_only=True, risk_level="low", effects=frozenset(), allowed_phases=PHASES)
+        if self.name == "run_python_calc" and args.get("enable_optical_broker"):
+            return replace(self, read_only=False, risk_level="write", deferred=False,
+                           allowed_phases=DEFAULT_PHASES, effects=self.effects | {"workspace_write"})
+        if ((self.name == "run_python_calc" and ("dataset_ids" in args or "experiment_id" in args))
+                or (self.name == "list_and_evaluate_metrics" and args.get("evaluate_now", True))
                 or (self.name == "fast_rail_preview" and args.get("auto_align_image_plane"))):
-            return replace(self, read_only=False, risk_level="write")
+            return replace(self, read_only=False, risk_level="write", deferred=False,
+                           effects=self.effects | {"workspace_write"})
         return self
 
     def to_openai_schema(self) -> dict[str, Any]:
@@ -66,6 +122,12 @@ class ToolDef:
             "requires_approval": self.requires_approval,
             "read_only": self.read_only,
             "risk_level": self.risk_level,
+            "policy_risk_level": self.policy.risk_level,
+            "effects": sorted(self.effects),
+            "allowed_phases": sorted(self.allowed_phases),
+            "deferred": self.deferred,
+            "hidden_alias": self.hidden_alias,
+            "alias_target": self.alias_target,
         }
 
 
@@ -143,6 +205,11 @@ class PluginContext:
         requires_approval: bool = False,
         read_only: bool = False,
         risk_level: str = "low",
+        effects: frozenset[str] = frozenset(),
+        allowed_phases: frozenset[str] = DEFAULT_PHASES,
+        deferred: bool = False,
+        hidden_alias: bool = False,
+        alias_target: str | None = None,
     ) -> None:
         tdef = ToolDef(
             name=name,
@@ -154,7 +221,8 @@ class PluginContext:
             plugin_id=self.plugin_id,
             requires_approval=requires_approval,
             read_only=read_only,
-            risk_level=risk_level,
+            risk_level=risk_level, effects=effects, allowed_phases=allowed_phases,
+            deferred=deferred, hidden_alias=hidden_alias, alias_target=alias_target,
         )
         self._kernel._register_tool(tdef)
         self._registered_tools.append(name)
@@ -339,13 +407,36 @@ class HarnessKernel:
         with self._lock:
             return self._tools.get(name)
 
-    def list_tools_meta(self) -> list[dict[str, Any]]:
+    def _visible(self, include_deferred=True, include_hidden=False, phase=None):
         with self._lock:
-            return [t.to_meta() for t in self._tools.values()]
+            return [t for t in self._tools.values() if t.plugin_id not in self._disabled_plugins
+                    and (include_hidden or not t.hidden_alias)
+                    and (include_deferred or not t.deferred)
+                    and (phase is None or phase in t.allowed_phases)]
 
-    def get_openai_tool_schemas(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [t.to_openai_schema() for t in self._tools.values()]
+    def list_tools_meta(self, include_hidden=False):
+        return [t.to_meta() for t in self._visible(include_hidden=include_hidden)]
+
+    def get_openai_tool_schemas(self, include_deferred=True, include_hidden=False, phase=None):
+        return [t.to_openai_schema() for t in self._visible(include_deferred, include_hidden, phase)]
+
+    def get_model_tool_schemas(self, *, phase="general", include_deferred=False,
+                               allowed_names=None, excluded_names=None):
+        return [t.to_openai_schema() for t in self._visible(include_deferred, phase=phase)
+                if (allowed_names is None or t.name in allowed_names)
+                and not (excluded_names and t.name in excluded_names)]
+
+    def search_tools(self, query="", *, category=None, deferred_only=False, phase=None, limit=12,
+                     allowed_names=None):
+        query = query.strip().casefold()
+        matches = [t for t in self._visible(phase=phase)
+                   if (allowed_names is None or t.name in allowed_names)
+                   and (not category or category == t.category)
+                   and (not deferred_only or t.deferred)
+                   and query in " ".join((t.name, t.label, t.category, t.description)).casefold()]
+        matches.sort(key=lambda t: query not in t.name.casefold())
+        return [dict(t.to_meta(), description=t.description, parameters=t.parameters)
+                for t in matches[:max(0, min(100, int(limit)))]]
 
     def list_plugins(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -353,45 +444,92 @@ class HarnessKernel:
             items = sorted(self._plugins.values(), key=lambda m: (order.get(m.kind, 9), m.id))
             return [m.to_dict() for m in items]
 
-    def execute_tool(self, name: str, args: dict[str, Any], run_ctx: Any, *,
-                     expected: ToolDef | None = None, parallel: bool = False) -> dict[str, Any]:
-        tdef = self.get_tool(name)
-        if tdef is None:
-            return {"ok": False, "error": f"未知或已禁用的工具: {name}"}
-
+    def evaluate_tool_policy(self, tool, args, run_ctx, *, phase=None, parallel=False, via_deferred=False):
+        if isinstance(tool, str):
+            tool = self.get_tool(tool)
+        child = getattr(run_ctx, "subagent_depth", 0)
+        restricted = parallel or child or via_deferred
+        unsafe = denial("deferred_policy_denied", "仅允许符合策略的低风险只读工具")
+        if not tool or tool.plugin_id in self.get_disabled_plugins():
+            return unsafe if restricted else denial("unknown_tool", "未知或已禁用的工具")
+        if self.get_tool(tool.name) is not tool:
+            return denial("tool_changed", "工具已变更，请重新调用")
         cancel = getattr(run_ctx, "cancel_event", None)
         if cancel and cancel.is_set():
-            return {"ok": False, "error": "已取消"}
-        if expected is not None and tdef is not expected:
-            return {"ok": False, "error": "工具已变更，请重新调用"}
-        if getattr(run_ctx, "subagent_depth", 0) and name not in getattr(run_ctx, "allowed_tools", ()):
-            return {"ok": False, "error": "子任务无权调用此工具"}
-
-        pre = self.emit(
-            "before_tool_call",
-            {"tool": name, "plugin_id": tdef.plugin_id, "args": args, "run_ctx": run_ctx, "cancel": False},
-        )
-        if pre.get("cancel"):
-            return {"ok": False, "error": pre.get("cancel_reason") or f"工具 {name} 被策略插件拦截"}
-
-        eff_args = pre.get("args", args)
-        effective = tdef.for_args(eff_args)
-        if (parallel or getattr(run_ctx, "subagent_depth", 0)) and not effective.read_only:
-            return {"ok": False, "error": "此调用不允许写操作"}
-        # Mandatory final before_tool_call hook: inspect the actual post-plugin
-        # arguments; never swallow a gate failure in the optional hook bus.
-        blocked = self.approval_manager.before_tool_call(effective, eff_args, run_ctx)
-        if blocked:
-            return {"ok": False, "error": blocked, "denied": True}
-        if self.get_tool(name) is not tdef:
-            return {"ok": False, "error": "工具已变更，请重新调用"}
+            return denial("cancelled", "已取消")
+        effective = tool.for_args(args)
+        # Recheck after before_tool_call hooks, which may rewrite arguments.
+        if (getattr(run_ctx, "research_mode", False) and tool.name == "manage_scheme_comparison"
+                and args.get("action") not in SNAPSHOT_READ_ACTIONS):
+            return denial("tool_not_allowed", "科研模式仅允许只读查询方案快照，禁止修改或删除")
+        if (getattr(run_ctx, "research_mode", False) and tool.name == "invoke_deferred_tool"
+                and args.get("tool_name") != "read_spool"):
+            return denial("tool_not_allowed", "科研模式仅允许通过此入口读取项目 spool")
+        domain = getattr(run_ctx, "research_phase", "general")
+        frozen = "phase_b" in (phase, domain, getattr(run_ctx, "phase", None))
+        if frozen and via_deferred and domain == "phase_b" and "phase_b" not in effective.allowed_phases:
+            return denial("phase_denied", "Frozen research domain")
+        if frozen and not via_deferred and not child:
+            # Registered replay is checked against the persisted snapshot by the controller.
+            protocol = tool.name == "research_protocol"
+            replay = (tool.name == "collect_optical_dataset" or
+                      tool.name == "run_python_calc" and "dataset_ids" in args
+                      and not args.get("enable_optical_broker"))
+            active = getattr(run_ctx, "ui_sync", {}).get("research", {})
+            if not protocol and not (replay and active.get("id") and active["id"] == args.get("experiment_id")
+                                     and active.get("phase") == "exploring") and "phase_b" not in effective.allowed_phases:
+                return denial("phase_denied", "Frozen research domain")
+            if protocol or replay:
+                phase = "phase_a"
+        if via_deferred and (tool.hidden_alias or not tool.deferred or not effective.deferred):
+            return unsafe
+        if restricted and (not effective.read_only or effective.policy.risk_level != "low"):
+            return unsafe
+        if phase is None:
+            phase = domain if domain == "phase_a" and not frozen else getattr(run_ctx, "phase", "general")
+        if phase not in effective.allowed_phases:
+            return denial("phase_forbidden", "当前阶段不可调用此工具")
+        allowed = getattr(run_ctx, "allowed_tools", None)
+        if (child or allowed is not None) and tool.name not in (allowed or ()):
+            return denial("tool_not_allowed", "当前任务无权调用此工具")
+        blocked = self.approval_manager.before_tool_call(effective, args, run_ctx)
         if cancel and cancel.is_set():
-            return {"ok": False, "error": "已取消"}
+            return denial("cancelled", "已取消")
+        if blocked:
+            return denial("approval_denied", blocked)
+        if self.get_tool(tool.name) is not tool or tool.plugin_id in self.get_disabled_plugins():
+            return denial("tool_changed", "工具已变更，请重新调用")
+        return None
+
+    def execute_tool(self, name: str, args: dict[str, Any], run_ctx: Any, *,
+                     expected: ToolDef | None = None, parallel: bool = False,
+                     via_deferred: bool = False) -> dict[str, Any]:
+        tdef = expected or self.get_tool(name)
+        if expected and expected.name != name:
+            return denial("tool_changed", "工具已变更，请重新调用")
+        eff_args = args
+        if tdef:
+            pre = self.emit("before_tool_call", {"tool": name, "plugin_id": tdef.plugin_id,
+                            "args": args, "run_ctx": run_ctx, "cancel": False})
+            if pre.get("cancel"):
+                return denial("cancelled", pre.get("cancel_reason") or f"工具 {name} 被策略插件拦截")
+            eff_args = pre.get("args", args)
+        blocked = self.evaluate_tool_policy(tdef, eff_args, run_ctx, parallel=parallel,
+                                            via_deferred=via_deferred)
+        if blocked:
+            return blocked
+        writing = not tdef.for_args(eff_args).read_only
+        outcome = "unknown"
         t0 = time.perf_counter()
         try:
             res = tdef.handler(eff_args, run_ctx)
             if not isinstance(res, dict):
                 res = {"ok": True, "result": res}
+            outcome = res.get("outcome", "committed" if res.get("ok") else "unknown")
+            cancel = getattr(run_ctx, "cancel_event", None)
+            if (cancel and cancel.is_set() or res.get("cancelled") or res.get("timed_out")
+                    or outcome not in ("committed", "not_applied", "unknown")):
+                outcome = "unknown"
         except Exception as exc:
             res = {"ok": False, "error": f"工具 {name} 执行异常: {exc}"}
             self.emit("on_error", {"stage": "tool", "tool": name, "error": str(exc)})
@@ -408,7 +546,8 @@ class HarnessKernel:
                 "run_ctx": run_ctx,
             },
         )
-        return post.get("result", res)
+        result = post.get("result", res)
+        return dict(result, outcome=outcome) if writing else result
 
     def status(self) -> dict[str, Any]:
         with self._lock:

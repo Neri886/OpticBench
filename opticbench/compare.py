@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
+from .metrics.extraction import extract_lensbench_imaging_scalars, successful_metrics
 from .models import BenchSpec
 
 _RADIAL_KEYS = (
@@ -195,28 +196,9 @@ def _extract_analysis_scalars(
     pack_metrics: dict[str, dict[str, Any]] = {}
 
     if isinstance(analysis, dict):
-        par = (analysis.get("paraxial") or {}).get("data") if isinstance(analysis.get("paraxial"), dict) else analysis.get("paraxial")
-        spot = (analysis.get("spot") or {}).get("data") if isinstance(analysis.get("spot"), dict) else analysis.get("spot")
-        wf = (analysis.get("wavefront") or {}).get("data") if isinstance(analysis.get("wavefront"), dict) else analysis.get("wavefront")
-        if isinstance(par, dict):
-            scalars["effl_mm"] = _number(par.get("efl") if "efl" in par else par.get("effl_mm"))
-            scalars["bfl_mm"] = _number(par.get("bfl") if "bfl" in par else par.get("bfl_mm"))
-            scalars["working_fno"] = _number(par.get("working_fno") if "working_fno" in par else par.get("fno"))
-        if isinstance(spot, dict):
-            scalars["rms_spot_um"] = _number(spot.get("rms_radius_um") if "rms_radius_um" in spot else spot.get("rms_spot_um"))
-            scalars["geo_spot_um"] = _number(spot.get("geo_radius_um") if "geo_radius_um" in spot else spot.get("geo_spot_um"))
-        if isinstance(wf, dict):
-            scalars["opd_rms_waves"] = _number(wf.get("rms_waves") if "rms_waves" in wf else wf.get("opd_rms_waves"))
-            scalars["opd_pv_waves"] = _number(wf.get("pv_waves") if "pv_waves" in wf else wf.get("opd_pv_waves"))
-            scalars["strehl"] = _number(wf.get("strehl"))
-        for key in ("effl_mm", "bfl_mm", "working_fno", "rms_spot_um", "geo_spot_um", "opd_rms_waves", "opd_pv_waves", "strehl"):
-            if scalars.get(key) is None and key in analysis:
-                scalars[key] = _number(analysis.get(key))
-        # Metric pack results (e.g., bessel_pack or other loaded packs)
-        for m in (analysis.get("metric_results") or []):
-            if not isinstance(m, dict):
-                continue
-            mid = _slugify_metric_key(str(m.get("id") or m.get("metric_id") or ""))
+        scalars = extract_lensbench_imaging_scalars(analysis, analysis.get("field_index", 0))
+        for m in successful_metrics(analysis):
+            mid = _slugify_metric_key(str(m.get("metric_id") or m.get("id") or ""))
             val = _number(m.get("value"))
             if not mid or val is None:
                 continue

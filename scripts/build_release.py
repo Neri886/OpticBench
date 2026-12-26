@@ -15,13 +15,17 @@ Set OPTICBENCH_RELEASE_SIGNING_KEY to a 32-byte Ed25519 seed in hex to sign late
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import date
+from importlib.util import resolve_name
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +35,72 @@ DIST_DIR = ROOT / "dist"
 
 
 def _git_tracked_files() -> list[str]:
-    out = subprocess.check_output(["git", "ls-files"], cwd=str(ROOT), text=True, encoding="utf-8")
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return _git_paths("--cached")
+
+
+def _git_paths(*args: str) -> list[str]:
+    out = subprocess.check_output(["git", "ls-files", "-z", *args], cwd=ROOT)
+    return list(filter(None, out.decode("utf-8").split("\0")))
+
+
+def _forbidden(rel: str) -> bool:
+    path = Path(rel.replace("\\", "/").lower())
+    return (path.is_absolute() or bool(path.drive) or ".." in path.parts
+            or (path.parts[:1] == ("data",) and path.as_posix() != "data/catalog.sqlite")
+            or path.match("agy-architecture-*.md") or path.name == "opticbench-research-architecture.md")
+
+
+def verify_archive_completeness(archive_or_paths, repo_root: Path) -> None:
+    if isinstance(archive_or_paths, (str, Path)):
+        with zipfile.ZipFile(archive_or_paths) as archive:
+            return verify_archive_completeness(archive, repo_root)
+    paths = archive_or_paths.namelist() if isinstance(archive_or_paths, zipfile.ZipFile) else archive_or_paths
+    names = {Path(str(p).replace("\\", "/")).as_posix() for p in paths}
+    forbidden = sorted(filter(_forbidden, names))
+    if forbidden:
+        raise ValueError(f"Forbidden release paths: {forbidden}")
+
+    required = set()
+    if (repo_root / "opticbench/version.json").is_file():
+        required.add("opticbench/version.json")
+    index = repo_root / "web/index.html"
+    if index.parent.exists() or (repo_root / "opticbench/server.py").exists():
+        required.add("web/index.html")
+        html = index.read_text(encoding="utf-8")
+        required.update("web/" + asset for asset in re.findall(r"""(?<![\w:/])/static/([^?#'"\s<>)]+)""", html))
+
+    package = repo_root / "opticbench"
+    sources = list(package.rglob("*.py"))
+    # Also require dynamically loaded workers and plugins.
+    required.update(p.relative_to(repo_root).as_posix() for p in sources)
+    for source in sources:
+        parent = ".".join(source.parent.relative_to(repo_root).parts)
+        tree = ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                modules = [resolve_name("." * node.level + (node.module or ""), parent)]
+            else:
+                continue
+            for module in modules:
+                if module.split(".")[0] != "opticbench":
+                    continue
+                base = module.replace(".", "/")
+                required.add(base + ("/__init__.py" if (repo_root / base).is_dir() else ".py"))
+    missing = sorted(required - names)
+    if missing:
+        raise RuntimeError(f"Missing release files (check Git or use --include-working-tree): {missing}")
+
+
+def _verify_extract(archive: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(directory)
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import sys; sys.path.insert(0, '.'); import opticbench.server; "
+                        "from pathlib import Path; assert Path(opticbench.server.__file__).resolve().is_relative_to(Path.cwd())"],
+                       cwd=directory, check=True)
 
 
 def _recent_changelog(limit: int = 8) -> list[dict[str, str]]:
@@ -54,13 +122,16 @@ def _recent_changelog(limit: int = 8) -> list[dict[str, str]]:
 
 
 def _write_zip(dest: Path, rel_files: list[str]) -> tuple[str, int]:
+    verify_archive_completeness(rel_files, ROOT)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel in rel_files:
             src = ROOT / rel
-            if src.is_file():
-                zf.write(src, rel)
+            if src.resolve() != src.absolute():
+                raise ValueError(f"Refusing linked release file: {rel}")
+            zf.write(src, rel)
     with zipfile.ZipFile(dest, "r") as zf:
+        verify_archive_completeness(zf, ROOT)
         bad = zf.testzip()
         if bad is not None:
             raise RuntimeError(f"ZIP CRC failed at {bad}")
@@ -94,6 +165,8 @@ def main() -> None:
         "--sign-key-hex", default=os.environ.get("OPTICBENCH_RELEASE_SIGNING_KEY", ""),
         help="32-byte Ed25519 seed in hex (prefer OPTICBENCH_RELEASE_SIGNING_KEY to avoid shell history)",
     )
+    parser.add_argument("--verify-extract", action="store_true", help="Smoke-test imports from extracted ZIPs")
+    parser.add_argument("--include-working-tree", action="store_true", help="Include non-ignored source and test additions")
     args = parser.parse_args()
     seed = None
     if args.sign_key_hex:
@@ -106,11 +179,14 @@ def main() -> None:
 
     vfile = ROOT / "opticbench" / "version.json"
     vmeta = json.loads(vfile.read_text(encoding="utf-8")) if vfile.is_file() else {}
-    version = str(vmeta.get("version") or "0.3.0").strip()
+    version = str(vmeta["version"]).strip()
     released_at = str(vmeta.get("released_at") or date.today().isoformat()).strip()
     notes = str(vmeta.get("notes") or "").strip()
 
     tracked = _git_tracked_files()
+    if args.include_working_tree:
+        tracked += _git_paths("--others", "--exclude-standard", "--", "opticbench", "web", "tests")
+    tracked = [rel for rel in tracked if not _forbidden(rel) and rel.lower() != "data/catalog.sqlite"]
 
     # 1. Lightweight code-only update package (never includes `data/` or `.git/`)
     update_name = f"OpticBench-update-v{version}.zip"
@@ -124,6 +200,10 @@ def main() -> None:
         full_files.append(catalog_rel)
     full_zip = DIST_DIR / "OpticBench.zip"
     full_sha, full_size = _write_zip(full_zip, full_files)
+
+    if args.verify_extract:
+        for archive in (update_zip, full_zip):
+            _verify_extract(archive)
 
     # 3. Standard static update manifest (`latest.json`)
     base_url = args.base_url.strip()

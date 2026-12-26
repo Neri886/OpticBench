@@ -1,6 +1,7 @@
 """One SQLite file per knowledge scope. No prompt construction here."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -169,13 +170,15 @@ class KnowledgeStore:
                 if not match or (match["source"] == "compaction" and match["content"] != fact):
                     self._save(db, data, match)
 
-    def upsert(self, *, source="user", legacy=False, **fields):
+    def upsert(self, *, source="user", legacy=False, preserve_existing=False, **fields):
         data = KnowledgeEntry.model_validate(fields).model_dump()
         data["source"] = source
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             match = self._match(db, data)
             if match:
+                if preserve_existing:
+                    return _entry(match)
                 data["key"] = data["key"] or match["key"]
                 if legacy:
                     data["tags"] = json.loads(match["tags_json"])
@@ -192,9 +195,7 @@ class KnowledgeStore:
     @staticmethod
     def _match(db, data):
         if data["key"]:
-            row = db.execute("SELECT * FROM kb_entries WHERE key=?", (data["key"].strip(),)).fetchone()
-            if row:
-                return row
+            return db.execute("SELECT * FROM kb_entries WHERE key=?", (data["key"].strip(),)).fetchone()
         db.create_function("norm", 1, _norm)
         return db.execute("SELECT * FROM kb_entries WHERE category=? AND norm(title)=?",
                           (data["category"], _norm(data["title"]))).fetchone()
@@ -238,6 +239,25 @@ class KnowledgeStore:
 
     def import_file(self, filename, raw):
         file = Path(filename)
-        if file.suffix.lower() not in (".md", ".txt"):
-            raise ValueError("只支持 .md / .txt")
+        ext = file.suffix.lower()
+        if ext == ".pdf":
+            if not raw or not raw.lstrip()[:8].startswith(b"%PDF-"):
+                raise ValueError("无效 PDF 文件头")
+            from .web_catalog import _extract_pdf_text
+            text, engine = _extract_pdf_text(raw, max_chars=250_000, max_pages=40)
+            if not text.strip():
+                raise ValueError("未能从该 PDF 中提取到可读文本（可能为纯扫描图片版，建议作为聊天附件上传给 AI 或先做 OCR）")
+            title = file.stem.strip()[:200] or "导入文献"
+            body = f"来源文件：{file.name}（提取引擎：{engine}）\n\n{text.strip()}"
+            return self.upsert(
+                key="lit:pdf:" + hashlib.sha256(raw).hexdigest()[:16],
+                preserve_existing=True,
+                title=title,
+                content=body,
+                category="literature",
+                tags=["literature", "pdf"],
+                source="import",
+            )
+        if ext not in (".md", ".txt"):
+            raise ValueError("只支持 .pdf / .md / .txt")
         return self.upsert(title=file.stem, content=raw.decode("utf-8-sig"), source="import")

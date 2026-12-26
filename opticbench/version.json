@@ -1,8 +1,8 @@
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "channel": "stable",
-  "released_at": "2026-12-20",
+  "released_at": "2026-12-23",
   "release_repo": "Neri886/OpticBench",
   "release_public_key": "",
-  "notes": "统一三栏桌面与多项目管理，支持离线报告、项目包迁移、双层知识库和多模态 AI 工具；新增实拍光斑诊断与轴锥 PSF 采样保护。"
+  "notes": "新增科研闭环模式与三档审批权限、学术文献调研入库、主面板科研实证与自定义 Python 可视化持久化、以及方案快照一键载入切换（载入 A/B）；修复沙箱 NumPy 导入拦截、LensBench 居中网格与流式重排卡顿。"
 }

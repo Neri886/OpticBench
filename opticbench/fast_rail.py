@@ -469,7 +469,6 @@ def fast_trace_bench(
         if el.bypassed:
             notes.add(f"已旁路 {sum(1 for e in spec.elements if e.bypassed)} 个元件")
             continue
-        last = segments[-1]
         is_axicon = el.kind == "axicon" or any(
             s.surf_type == "oddasph" and (s.asphere_coeffs.get("a1") or s.asphere_coeffs.get("1"))
             for s in segments

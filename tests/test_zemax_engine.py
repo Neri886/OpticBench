@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -116,9 +117,9 @@ def main() -> None:
             f"min_fwhm={pres['summary']['min_fwhm_um']}um max_peak={pres['summary']['max_peak']}"
         )
 
-        # 5. Load real local ax00831(1).zmx (tests auto CDGM/SCHOTT catalog fix + Bessel POP Z-scan)
-        ax_path = Path(r"F:\work\zm\ax00831(1).zmx")
-        if ax_path.exists():
+        # Optional axicon POP Z-scan
+        ax_path = Path(os.environ.get("OPTICBENCH_TEST_AXICON_ZMX", ""))
+        if ax_path.is_file():
             up_info = zsvc.load_uploaded_file(ax_path.name, ax_path.read_bytes())
             print(f"[PASS] Loaded {ax_path.name} ({up_info['system']['num_surfaces']} surfaces)")
             ax_core = zsvc.run_core_analysis(
@@ -133,7 +134,7 @@ def main() -> None:
                 )
             )
             print(
-                f"[PASS] ax00831 Core: RMS={ax_core['summary']['rms_spot_um']}um "
+                f"[PASS] Axicon Core: RMS={ax_core['summary']['rms_spot_um']}um "
                 f"HuygensFWHM={ax_core['summary']['huygens_fwhm_um']}um"
             )
             ax_pop = zsvc.start_pop_job(
@@ -156,10 +157,12 @@ def main() -> None:
                 time.sleep(0.3)
             assert st2["status"] == "done" and st2["result"]["summary"]["planes_ok"] == 3
             print(
-                f"[PASS] ax00831 3-plane POP ({st2['elapsed_s']}s): "
+                f"[PASS] Axicon 3-plane POP ({st2['elapsed_s']}s): "
                 f"min_fwhm={st2['result']['summary']['min_fwhm_um']}um "
                 f"rings={st2['result']['summary']['max_ring_count']}"
             )
+        else:
+            print("[SKIP] Set OPTICBENCH_TEST_AXICON_ZMX for the axicon POP scan")
     finally:
         zsvc.disconnect()
         worker.close()

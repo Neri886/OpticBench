@@ -23,23 +23,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build lightweight update package & latest.json
-        run: |
-          python scripts/build_release.py --no-catalog
-
       - name: Resolve release tag & version
         id: meta
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, pathlib
           v = json.loads(pathlib.Path("opticbench/version.json").read_text(encoding="utf-8"))
-          ver = str(v.get("version") or "0.3.0").strip()
+          ver = str(v["version"]).strip()
           ref = os.environ.get("GITHUB_REF_NAME", "")
-          tag = ref if ref.startswith("v") else f"v{ver}"
+          tag = f"v{ver}"
+          if os.environ.get("GITHUB_REF_TYPE") == "tag" and ref != tag:
+              raise SystemExit(f"Tag {ref} does not match opticbench/version.json ({tag})")
           print(f"version={ver}")
           print(f"tag={tag}")
           print(f"update_zip=dist/OpticBench-update-v{ver}.zip")
           PY
+
+      - name: Build and smoke-test extracted releases
+        run: |
+          python -m pip install -r requirements.txt
+          python scripts/build_release.py --no-catalog --verify-extract
 
       - name: Publish GitHub Release (latest.json + update ZIP)
         uses: softprops/action-gh-release@v2

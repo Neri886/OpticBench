@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -10,15 +11,48 @@ from uuid import uuid4
 import httpx
 
 
-def infer_context_window(model_name: str, configured: int | None = None) -> int:
+def extract_model_context_window(entry: dict) -> int | None:
+    for path in ("context_length", "context_window", "max_model_len", "max_context_length",
+                 "loaded_context_length", "input_token_limit", "max_input_tokens",
+                 "top_provider.context_length", "limits.context", "limits.max_context_tokens",
+                 "architecture.context_length", "meta.context_length"):
+        value = entry
+        for key in path.split("."):
+            value = value.get(key) if isinstance(value, dict) else None
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value.strip()):
+            value = int(value)
+        if type(value) is int and 1024 <= value <= 10_000_000:
+            return value
+    return None
+
+
+# Keep in sync with inferModelContextWindowClient.
+_MODEL_WINDOWS = (
+    (r"gemini-(?:1\.5|[23])|gpt-4\.1|llama-?4|qwen(?:-long|-?2\.5-1m)", 1_000_000),
+    (r"gemini|qwen-?3|kimi-k2\.5|grok-4", 256_000),
+    (r"gpt-[56]", 400_000),
+    (r"claude|\bo[134]\b", 200_000),
+    (r"moonshot-v1-32k", 32_000),
+    (r"moonshot-v1-8k", 8_192),
+    (r"deepseek|gpt-4o|gpt-4-turbo|qwen|glm-4|kimi|moonshot-v1-128k|grok-3|llama-?3", 128_000),
+)
+
+
+def resolve_context_window_info(model_name: str, configured: int | None = None,
+                                discovered: int | None = None) -> dict:
     if configured and configured > 0:
-        return configured
+        return dict(context_window=configured, source="manual", source_label="手动设置")
+    if discovered and discovered > 0:
+        return dict(context_window=discovered, source="api_metadata", source_label="接口返回")
     name = (model_name or "").lower()
-    if "gemini" in name:
-        return 256000
-    if re.search(r"gpt-[56]|claude|\bo[34]\b", name):
-        return 200000
-    return 128000
+    for pattern, window in _MODEL_WINDOWS:
+        if re.search(pattern, name):
+            return dict(context_window=window, source="model_rule", source_label="按模型识别")
+    return dict(context_window=128_000, source="default", source_label="默认兜底")
+
+
+def infer_context_window(model_name: str, configured: int | None = None, discovered: int | None = None) -> int:
+    return resolve_context_window_info(model_name, configured, discovered)["context_window"]
 
 
 def estimate_tokens(text_or_messages) -> int:
@@ -35,9 +69,10 @@ def estimate_tokens(text_or_messages) -> int:
 
 def is_context_overflow(exc):
     if isinstance(exc, httpx.HTTPStatusError):
-        if exc.response.status_code not in (400, 413, 422):
-            return False
-        text = exc.response.text
+        try:
+            text = exc.response.text
+        except httpx.ResponseNotRead:
+            text = str(exc)
     else:
         text = str(exc)
     return any(k in text.lower() for k in (
@@ -47,17 +82,35 @@ def is_context_overflow(exc):
 
 
 class ToolSpool:
-    def __init__(self, directory):
+    _lock = threading.Lock()
+
+    def __init__(self, directory, max_files=60):
+        self.max_files = max(1, max_files)
         self.directory = Path(directory).absolute()
         if self.directory.resolve() != self.directory.absolute():
             raise ValueError("Invalid spool path")
 
+    def save(self, text: str) -> str:
+        spool_id = uuid4().hex
+        self.directory.mkdir(exist_ok=True, parents=True)
+        with self._lock:
+            target = self.directory / (spool_id + ".json")
+            temp = target.with_suffix(".tmp")
+            try:
+                temp.write_text(text, encoding="utf8")
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+            older = [p for p in self.directory.glob("*.json")
+                     if p != target and re.fullmatch("[0-9a-f]{32}", p.stem) and p.is_file()]
+            for path in sorted(older, key=lambda p: p.stat().st_mtime_ns)[:max(0, len(older) + 1 - self.max_files)]:
+                path.unlink(missing_ok=True)
+        return spool_id
+
     def preview(self, text, size=4000):
         if len(text) <= size:
             return text
-        spool_id = uuid4().hex
-        self.directory.mkdir(exist_ok=True, parents=True)
-        (self.directory / (spool_id + ".json")).write_text(text, encoding="utf8")
+        spool_id = self.save(text)
         return json.dumps(dict(_spooled=True, spool_id=spool_id, total_chars=len(text),
                                preview=text[:min(size, 1400)], hint="可用 read_spool 按需读取完整片段"),
                           ensure_ascii=False)
@@ -67,7 +120,10 @@ class ToolSpool:
         if len(text) <= 350:
             return
         data = json.loads(text)
-        if isinstance(data, dict) and data.get("_spooled") and data.get("spool_id"):
+        if isinstance(data, dict) and data.get("spool_id") and "content_preview" in data:
+            message["content"] = json.dumps(dict(_spooled=True, spool_id=data["spool_id"],
+                                                  preview=data["content_preview"][:350]), ensure_ascii=False)
+        elif isinstance(data, dict) and data.get("_spooled") and data.get("spool_id"):
             data["preview"] = data.get("preview", "")[:350]
             message["content"] = json.dumps(data, ensure_ascii=False)
         else:
@@ -136,3 +192,75 @@ def roll_summary(previous, turns, summary_text=None):
             body = body[:budget // 3] + "\n…\n" + body[-(budget * 2 // 3):]
         parts.append(f"### {name}\n{body}")
     return "\n".join(parts)[:8000], list(facts)
+
+
+def transaction_units(messages):
+    """Only compact a fully balanced flight. A malformed tail must never be sliced."""
+    units = []
+    pending = set()
+    for msg in messages:
+        if pending:
+            if msg["role"] != "tool" or msg.get("tool_call_id") not in pending:
+                return []
+            pending.remove(msg["tool_call_id"])
+            units[-1].append(msg)
+        elif msg["role"] == "tool":
+            return []
+        else:
+            units.append([msg])
+            calls = msg.get("tool_calls") or []
+            pending = {call.get("id") for call in calls}
+            if None in pending or len(pending) != len(calls):
+                return []
+    return [] if pending else units
+
+
+def semantic_note(middle, previous, summarizer):
+    turns = []
+    for msg in middle:
+        turn = dict(user="", reply="", tools="")
+        field = {"assistant": "reply", "tool": "tools"}.get(msg["role"], "user")
+        turn[field] = str(msg.get("content") or msg.get("tool_calls") or "")[:1200]
+        turns.append(turn)
+    fallback = roll_summary(previous, turns)[0]
+    if summarizer:
+        # Only bounded text crosses the callback boundary, never the live state or tools.
+        result = []
+
+        def summarize():
+            try:
+                text = summarizer(fallback[:6000])
+                if isinstance(text, str) and text.strip():
+                    result.append(text[:900])
+            except Exception:
+                pass
+
+        worker = threading.Thread(target=summarize, daemon=True)
+        worker.start()
+        worker.join(timeout=2)
+        if result:
+            return result[0]
+    return fallback if len(fallback) <= 900 else fallback[:450] + "…" + fallback[-449:]
+
+
+def deterministic_state(ctx, checkpoint, refs, spools, failures):
+    from .doom_loop import state_revision
+    info = ctx.ui_sync.get("research") or {}
+    pending = info.get("pending") or {}
+    pending_id = pending.get("request_id") if isinstance(pending, dict) else str(pending)
+    objections = [*failures.values(), info.get("error"), info.get("unresolved_objections")]
+    visuals = [v.get("id") or v.get("visual_id") for v in ctx.ui_sync.get("custom_visuals", [])]
+    return dict(
+        current_phase=info.get("phase") or ctx.phase,
+        snapshot_digest=dict(bench=state_revision(ctx, 0)[0], baseline=info.get("baseline"),
+                             revision=info.get("revision")),
+        completed_operation_ids=checkpoint.completed,
+        pending_operation_ids=list(checkpoint.uncertain) + ([pending_id] if pending_id else []),
+        uncertain_operation_ids=list(checkpoint.uncertain) + ([pending_id] if pending_id else []),
+        active_plan=ctx.plan,
+        exposure_ledger_ref=dict(experiment_id=info.get("id"), revision=info.get("revision"),
+                                 exposure_id=(info.get("job") or {}).get("request_id")) if info else None,
+        unresolved_objections=[x for x in objections if x],
+        invalidated_claim_ids=info.get("invalidated_claim_ids", []),
+        artifact_refs=sorted(refs.union(filter(None, visuals))), spool_ids=sorted(spools),
+    )

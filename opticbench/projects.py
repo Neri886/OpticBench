@@ -26,7 +26,17 @@ from .knowledge import KnowledgeStore
 from .models import BenchSpec, WorkspaceSaveRequest
 
 _ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
-_EMPTY = dict(bench_spec=None, last_analysis=None, last_zemax_core=None, last_fast_rail=None, ui_state={})
+_EMPTY = dict(
+    bench_spec=None,
+    last_analysis=None,
+    last_zemax_core=None,
+    last_zemax_huygens=None,
+    last_zemax_pop=None,
+    last_fast_rail=None,
+    last_scheme_comparison=None,
+    custom_visuals=[],
+    ui_state={},
+)
 
 
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024
@@ -234,6 +244,44 @@ class ProjectStore:
             raise ValueError("Invalid project path")
         return path
 
+    def save_claims(self, pid, graph):
+        from .research.claims import ClaimEvidenceGraph, evaluate_claim_status
+        with self._lock:
+            if isinstance(graph, ClaimEvidenceGraph):
+                graph = graph.model_dump()
+            graph = ClaimEvidenceGraph.model_validate(graph)
+            for claim in graph.claims.values():
+                claim.experiment_id = claim.verification_record_id = None
+                claim.status = evaluate_claim_status(claim, graph.evidence_registry, graph.claims, mode="general")
+            atomic_json(self._dir(pid) / "claims.json", graph.model_dump())
+
+    def build_claims_index(self, pid):
+        from .research import store
+        from .research.claims import ClaimEvidenceGraph
+        root = self._dir(pid)
+        index = {"claims": [], "evidence_registry": {}}
+
+        def include(state, experiment_id):
+            graph = ClaimEvidenceGraph.model_validate(state)
+            for claim in graph.claims.values():
+                if experiment_id is None and claim.status == "VERIFIED":
+                    raise ValueError("General claims cannot be verified")
+                index["claims"].append(dict(claim.model_dump(), experiment_id=experiment_id))
+            for key, ref in graph.evidence_registry.items():
+                if key in index["evidence_registry"] and index["evidence_registry"][key] != ref.model_dump():
+                    raise ValueError("Conflicting evidence IDs")
+                index["evidence_registry"][key] = ref.model_dump()
+
+        path = root / "claims.json"
+        if path.resolve() != path:
+            raise ValueError("Invalid claims path")
+        if path.exists():
+            include(json.loads(path.read_text("utf8")), None)
+        for path in sorted((root / "research").glob("*/manifest.json")):
+            eid = path.parent.name
+            include(store.load(store.directory(self, pid, eid)), eid)
+        return index
+
     def _save_registry(self):
         atomic_json(self._registry, {"active_project_id": self._active, "order": self._ids})
 
@@ -370,7 +418,10 @@ class ProjectStore:
                         dst.write(chunk)
                 hashes[key] = digest.hexdigest()
             manifest = dict(format="opticbench-project", version=1, exported_at=time.time(),
-                            project_name=name, files=hashes)
+                            project_name=name, files=hashes, includes_research=False,
+                            excluded_paths=["research/", "claims.json"],
+                            export_notice="Export research raw wave shards and claim manifests separately "
+                                          "via Research Log evidence packages.")
             encoded = json.dumps(manifest, ensure_ascii=False).encode()
             if expanded + len(encoded) > _MAX_EXPANDED:
                 raise ValueError("解压后项目包超过 120 MB")
@@ -442,9 +493,19 @@ class ProjectStore:
     @_locked
     def save_workspace(self, project_id, workspace_patch):
         path = self._dir(project_id) / "workspace.json"
-        workspace = _read(path)
+        workspace = {**_EMPTY, **_read(path)}
         for k, v in workspace_patch.items():
-            if k not in _EMPTY or (not isinstance(v, dict) and (v is not None or k == "ui_state")):
+            if k not in _EMPTY:
+                raise ValueError(f"Invalid workspace field: {k}")
+            if k == "custom_visuals":
+                if not isinstance(v, list) or any(not isinstance(item, dict) for item in v):
+                    raise ValueError(f"Invalid workspace field: {k}")
+                trimmed = [_thin(item, 4096) for item in v[-12:]]
+                while len(trimmed) > 1 and _size(trimmed) > 1536 * 1024:
+                    trimmed.pop(0)
+                workspace[k] = trimmed
+                continue
+            if not isinstance(v, dict) and (v is not None or k == "ui_state"):
                 raise ValueError(f"Invalid workspace field: {k}")
             if k == "ui_state":
                 workspace[k].update(v)

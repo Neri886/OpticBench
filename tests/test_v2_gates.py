@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -43,6 +44,10 @@ def test_gate5_recipe_security() -> None:
 
 
 def test_live_all_gates() -> None:
+    ax_path = Path(os.environ.get("OPTICBENCH_TEST_AXICON_ZMX", ""))
+    if not ax_path.is_file():
+        print("[SKIP] Set OPTICBENCH_TEST_AXICON_ZMX for live axicon gates")
+        return
     worker = LensBenchMcpWorker(workspace_root=DATA_DIR)
     worker.warmup()
     db = CatalogDB(DATA_DIR / "catalog.sqlite")
@@ -50,9 +55,8 @@ def test_live_all_gates() -> None:
     reg = MetricRegistry(data_dir=tmp_dir)
 
     try:
-        # Load real ax00831(1).zmx (3-element cemented axicon + 4f relay)
-        ax_txt = read_zmx_text_file(Path(r"F:\work\zm\ax00831(1).zmx"))
-        ax_spec = BenchSpec(**parse_zmx_as_system(ax_txt, "ax00831(1).zmx")["spec"])
+        ax_txt = read_zmx_text_file(ax_path)
+        ax_spec = BenchSpec(**parse_zmx_as_system(ax_txt, ax_path.name)["spec"])
         ax_comp = compile_bench(ax_spec)
 
         # Gate 2: Native 2D Layout (coaxial yz_planar=True vs out-of-plane tilt yz_planar=False)
@@ -111,7 +115,7 @@ def test_live_all_gates() -> None:
         assert ax_res["bessel_geo_span_mm"].status == "ok" and ax_res["bessel_geo_span_mm"].value > 0
         assert ax_res["bessel_cone_angle_deg"].status == "ok" and ax_res["bessel_cone_angle_deg"].value > 0
         assert ax_res["bessel_wave_fwhm_um"].status == "ok" and ax_res["bessel_wave_fwhm_um"].value > 0
-        print("[PASS] Gate 4: Bessel Geometric + Multi-Z Wave Layer verified on ax00831(1).zmx")
+        print("[PASS] Gate 4: Bessel Geometric + Multi-Z Wave Layer verified on supplied axicon")
 
         # Gate 5b: Trial-save custom recipe -> Convert to .obpack.json & .py plugin -> Re-import!
         good_rec = CustomMetricRecipe(
@@ -140,4 +144,4 @@ def test_live_all_gates() -> None:
 if __name__ == "__main__":
     test_gate5_recipe_security()
     test_live_all_gates()
-    print("\nALL 5 REGRESSION GATES PASSED!")
+    print("\nRegression run complete.")

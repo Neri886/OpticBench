@@ -11,7 +11,7 @@ from threading import RLock
 from uuid import uuid4
 
 from .compare import atomic_json
-from .web_catalog import _extract_pdf_text_fallback
+from .web_catalog import _extract_pdf_text
 
 MAX_BYTES = 15 * 1024 * 1024
 INLINE_BYTES = 8 * 1024 * 1024
@@ -41,7 +41,7 @@ def _decode(data):
 
 def _preview(data, ext, kind):
     if kind == "pdf":
-        return _extract_pdf_text_fallback(data, max_chars=4000)
+        return _extract_pdf_text(data, max_chars=4000, max_pages=8)[0]
     if kind == "image":
         return ""
     text = _decode(data)
@@ -93,6 +93,8 @@ class AttachmentStore:
             _validate_image(data, mime)
             kind = "image"
         else:
+            if ext == ".pdf" and not data.lstrip().startswith(b"%PDF-"):
+                raise ValueError("无效 PDF 文件头")
             kind = {".csv": "csv", ".tsv": "csv", ".zmx": "zmx", ".pdf": "pdf"}.get(ext, "text")
         return dict(name=name, media_type=mime, kind=kind, size_bytes=len(data),
                     sha256=hashlib.sha256(data).hexdigest(), preview_text=_preview(data, ext, kind))
@@ -146,7 +148,7 @@ class AttachmentStore:
         if item["kind"] == "image":
             raise ValueError("图片不支持文本读取")
         if item["kind"] == "pdf":
-            return _extract_pdf_text_fallback(data, max_chars=1_000_000)
+            return _extract_pdf_text(data, max_chars=1_000_000, max_pages=40)[0]
         return _decode(data)
 
     def delete(self, project_id, att_id):

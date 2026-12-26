@@ -315,7 +315,11 @@ class WorkspaceSaveRequest(BaseModel):
     bench_spec: dict[str, Any] | None = None
     last_analysis: dict[str, Any] | None = None
     last_zemax_core: dict[str, Any] | None = None
+    last_zemax_huygens: dict[str, Any] | None = None
+    last_zemax_pop: dict[str, Any] | None = None
     last_fast_rail: dict[str, Any] | None = None
+    last_scheme_comparison: dict[str, Any] | None = None
+    custom_visuals: list[dict[str, Any]] = Field(default_factory=list)
     ui_state: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -345,7 +349,7 @@ class SessionCompactRequest(BaseModel):
 
 class ContextSettings(BaseModel):
     context_window_tokens: int = Field(default=0, ge=0)
-    compact_trigger_ratio: float = Field(default=0.78, allow_inf_nan=False)
+    compact_trigger_ratio: float = Field(default=0.70, allow_inf_nan=False)
 
     @field_validator("compact_trigger_ratio")
     @classmethod
@@ -353,7 +357,7 @@ class ContextSettings(BaseModel):
         return min(0.92, max(0.50, v))
 
 
-ApprovalMode = Literal["auto", "ask_write", "ask_all"]
+ApprovalMode = Literal["auto", "auto_review", "ask_write", "ask_all"]
 
 
 class ApprovalDecision(BaseModel):
@@ -373,6 +377,7 @@ class UISettingsRequest(ContextSettings):
 
 
 class AiChatRequest(ContextSettings):
+    research_mode: bool = False
     approval_mode: ApprovalMode | None = None
     attachment_ids: list[str] = Field(default_factory=list, max_length=60)
     project_id: str | None = None
@@ -381,6 +386,7 @@ class AiChatRequest(ContextSettings):
     api_base: str | None = None
     api_key: str | None = None
     model: str | None = None
+    model_context_window: int = Field(default=0, ge=0, le=10_000_000)
     reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
     allow_auto_apply: bool = True
     session_id: str | None = None
@@ -425,7 +431,13 @@ class AiTestRequest(BaseModel):
     reasoning_effort: Literal["auto", "none", "low", "medium", "high", "xhigh"] = "auto"
 
 
+class AiModelsRequest(BaseModel):
+    api_base: str | None = None
+    api_key: str | None = None
+
+
 class AiConfigSaveRequest(BaseModel):
+    model_context_window: int = Field(default=0, ge=0, le=10_000_000)
     api_base: str = ""
     api_key: str | None = None
     keep_existing_key: bool = True

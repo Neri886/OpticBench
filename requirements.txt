@@ -7,3 +7,5 @@ python-multipart>=0.0.12
 pywebview>=5.0.0
 # Optional: required only for the Zemax OpticStudio ZOS-API Deep Simulation panel
 pythonnet>=3.0.0
+# Process limits for research probes on Windows
+pywin32>=306; sys_platform == "win32"

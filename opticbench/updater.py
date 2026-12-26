@@ -29,6 +29,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -347,6 +348,49 @@ def _extract_safe_zip_entries(zip_bytes: bytes) -> list[tuple[str, bytes]]:
             continue
         safe_items.append((rel, data))
     return safe_items
+
+
+def _install_transaction(root: Path, entries: list[tuple[str, bytes]]) -> list[str]:
+    root = root.resolve()
+    staging = Path(tempfile.mkdtemp(prefix=".ob-update-", dir=root))
+    pending = []
+    applied = []
+    failed = []
+    try:
+        for i, (rel, data) in enumerate(entries):
+            dest = (root / rel).resolve()
+            if not dest.is_relative_to(root) or dest.is_relative_to(staging):
+                raise ValueError(f"拒绝越界写入：{rel}")
+            backup = None
+            if dest.exists():
+                if dest.read_bytes() == data:
+                    continue
+                backup = staging / f"{i}.old"
+                shutil.copy2(dest, backup)
+            replacement = staging / f"{i}.new"
+            replacement.write_bytes(data)
+            pending.append((rel, dest, replacement, backup))
+
+        for rel, dest, replacement, backup in pending:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            replacement.replace(dest)
+            applied.append((dest, backup))
+        return [item[0] for item in pending]
+    except Exception:
+        for dest, backup in reversed(applied):
+            try:
+                if backup is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, dest)
+            except OSError:
+                failed.append(str(dest))
+        if failed:
+            raise RuntimeError(f"Rollback incomplete for {failed}; backups retained in {staging}")
+        raise
+    finally:
+        if not failed:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 class UpdateManager:
@@ -746,26 +790,7 @@ class UpdateManager:
         old_ver = str(old_local.get("app_version") or "0.0.0")
         entries = _extract_safe_zip_entries(zip_bytes)
 
-        changed_files: list[str] = []
-        root_resolved = self.root_dir.resolve()
-        for rel, data in entries:
-            dest = (root_resolved / rel).resolve()
-            # Final defense-in-depth containment check
-            try:
-                dest.relative_to(root_resolved)
-            except ValueError as exc:
-                raise ValueError(f"拒绝越界写入：{rel}") from exc
-            if dest.is_file():
-                try:
-                    if dest.read_bytes() == data:
-                        continue
-                except OSError:
-                    pass
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(dest.name + ".ob_upd_tmp")
-            tmp.write_bytes(data)
-            tmp.replace(dest)
-            changed_files.append(rel)
+        changed_files = _install_transaction(self.root_dir, entries)
 
         updated = len(changed_files) > 0
         deps_updated = False
