@@ -35,13 +35,32 @@ class ApprovalManager:
         self._lock = threading.Lock()
         self._pending = {}
 
+    _AUTO_REVIEW_SAFE_TOOLS = frozenset({
+        "research_protocol",
+        "collect_optical_dataset",
+        "run_python_calc",
+        "update_plan",
+    })
+
     @staticmethod
     def evaluate(tool_def, args, mode, run_approvals):
-        if mode == "auto" or tool_def.name in run_approvals:
+        if mode == "auto":
+            return "allow"
+        if mode == "auto_review":
+            if tool_def.name in run_approvals:
+                return "allow"
+            if tool_def.name in ApprovalManager._AUTO_REVIEW_SAFE_TOOLS:
+                return "allow"
+            if tool_def.for_args(args).read_only and tool_def.policy.risk_level == "low":
+                return "allow"
+            return "ask"
+        if tool_def.name == "run_python_calc" and "dataset_ids" in args and args.get("code"):
+            return "ask"
+        if tool_def.name in run_approvals:
             return "allow"
         if mode == "ask_all":
             return "allow" if tool_def.name == "update_plan" else "ask"
-        if mode == "ask_write" and tool_def.for_args(args).read_only and tool_def.risk_level == "low":
+        if mode == "ask_write" and tool_def.for_args(args).read_only and tool_def.policy.risk_level == "low":
             return "allow"
         return "ask"
 
@@ -61,8 +80,9 @@ class ApprovalManager:
     def request_approval(self, run_id, tool_name, label, risk_level, args, cancel_event,
                          on_event, timeout_s=180.0):
         preview = json.dumps(_redact(args), ensure_ascii=False, indent=2, default=str)
+        limit = 24000 if tool_name == "run_python_calc" and "dataset_ids" in args else 3000
         record = ApprovalRecord(uuid.uuid4().hex, run_id, tool_name, label, risk_level,
-                                preview[:3000] + ("…" if len(preview) > 3000 else ""))
+                                preview[:limit] + ("…" if len(preview) > limit else ""))
         ready = threading.Event()
         deadline = time.monotonic() + timeout_s
         with self._lock:

@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..credentials import AiCredentialStore
+from ..credentials import AiCredentialStore, _normalize_api_base
 from ..models import AiChatRequest, BenchSpec, UISettingsRequest
 from ..settings import AppSettingsStore
 
@@ -40,12 +40,14 @@ class BufferedChannel(AgentChannel):
     def __init__(self):
         super().__init__()
         self.events: list[ChannelEvent] = []
+        self.telemetry: list[ChannelEvent] = []
         self._lock = threading.Lock()
 
     def emit(self, event_type, data):
         with self._lock:
             if not self.is_closed():
-                self.events.append(ChannelEvent(event_type, data))
+                target = self.telemetry if event_type in ("telemetry_step", "run_telemetry") else self.events
+                target.append(ChannelEvent(event_type, data))
 
 
 class SSEChannel(AgentChannel):
@@ -57,6 +59,9 @@ class SSEChannel(AgentChannel):
         self.keepalive_s = keepalive_s
 
     def emit(self, event_type, data):
+        # Keep the legacy SSE vocabulary stable; done carries the run totals.
+        if event_type in ("telemetry_step", "run_telemetry"):
+            return
         if not event_type.isidentifier():
             raise ValueError("Invalid SSE event name")
         payload = json.dumps(data, ensure_ascii=False, default=str)
@@ -114,12 +119,20 @@ class HeadlessAgentRunner:
                 base, key, model = self.credentials.resolve_runtime_credentials(
                     options.get("api_base"), options.get("api_key"), options.get("model"))
                 options.update(api_base=base or None, api_key=key or None, model=model or None)
-            options.update(context_window_tokens=ui["context_window_tokens"],
+                if (options.get("model_context_window") or 0) <= 0:
+                    stored = self.credentials.get_public_config()
+                    if (model and model == stored.get("model")
+                            and _normalize_api_base(base) == _normalize_api_base(stored.get("api_base"))):
+                        options["model_context_window"] = stored.get("model_context_window", 0)
+            options.update(context_window_tokens=options.get("context_window_tokens") or ui["context_window_tokens"],
                            compact_trigger_ratio=ui["compact_trigger_ratio"])
             req = AiChatRequest(project_id=project_id, message=message, spec=spec or BenchSpec(),
                                 attachment_ids=attachment_ids or [],
                                 approval_mode=approval_mode or ui.get("approval_mode", "auto"), **options)
-            result = self.loop.run_turn(req, on_event=channel.emit, stream_model=channel.stream_model)
+            if req.research_mode and req.approval_mode == "auto":
+                req.approval_mode = "ask_write"
+            result = self.loop.run_turn(req, on_event=channel.emit, stream_model=channel.stream_model,
+                                        session_label=req.spec.title if isinstance(channel, BufferedChannel) else "")
             channel.emit("done", result)
             return result
         except Exception as exc:

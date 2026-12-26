@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import threading
@@ -12,6 +13,17 @@ from typing import Any
 
 
 _SAFE_SID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _records(path: Path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict):
+                yield record
 
 
 class SessionStore:
@@ -60,10 +72,7 @@ class SessionStore:
             first_user_msg = ""
             last_iso = ""
             try:
-                for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not raw.strip():
-                        continue
-                    rec = json.loads(raw)
+                for rec in _records(p):
                     last_iso = rec.get("iso", last_iso)
                     et = rec.get("type")
                     if et == "turn_start":
@@ -90,15 +99,7 @@ class SessionStore:
         p = self._path(session_id)
         if not p.exists():
             return []
-        events: list[dict[str, Any]] = []
-        for raw in p.read_text(encoding="utf-8", errors="replace").splitlines()[-max_events:]:
-            if not raw.strip():
-                continue
-            try:
-                events.append(json.loads(raw))
-            except Exception:
-                continue
-        return events
+        return list(deque(_records(p), maxlen=max(0, max_events)))
 
     def delete_session(self, session_id: str) -> bool:
         p = self._path(session_id)

@@ -11,20 +11,23 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urljoin, urlparse
 
-import httpx
+if __name__ != "__main__":
+    import httpx
 
-from .catalog import CatalogDB
-from .models import SurfaceSegment
-from .zmf_parser import ParsedLensRecord, _classify_category, _estimate_paraxial_efl_bfl
+    from .catalog import CatalogDB
+    from .models import SurfaceSegment
+    from .zmf_parser import ParsedLensRecord, _classify_category, _estimate_paraxial_efl_bfl
 
 
 _DEFAULT_HEADERS = {
@@ -90,6 +93,8 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, a
 def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
     """Validate URL scheme/host and resolve DNS once, returning (url, host, port, pinned_public_ip)."""
     u = (url or "").strip()
+    if len(u) > 8192 or re.search(r"[\x00-\x20\x7f]", u):
+        raise ValueError("无效 URL")
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"仅允许公开的 http/https 链接，收到: {url}")
@@ -99,6 +104,8 @@ def _resolve_and_validate_public_url(url: str) -> tuple[str, str, int, str]:
     if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError("出于安全策略，禁止抓取本机或内网地址。")
     default_port = 443 if parsed.scheme == "https" else 80
+    if parsed.port == 0 or "%" in host or parsed.netloc.endswith(":"):
+        raise ValueError("无效 URL")
     port = parsed.port or default_port
 
     try:
@@ -153,9 +160,29 @@ def _build_pinned_request(url: str, host: str, port: int, pinned_ip: str) -> tup
     return pinned_url, req_headers, extensions
 
 
-def _safe_stream_get(
+_network_pool = ThreadPoolExecutor(max_workers=12)
+_network_slots = threading.BoundedSemaphore(12)
+
+
+def _safe_stream_get(url: str, *, max_bytes: int, timeout_s: float = 20.0,
+                     max_redirects: int = 5, client=None):
+    # Also bound caller wait during DNS and blocking socket reads.
+    deadline = time.monotonic() + timeout_s
+    if timeout_s <= 0 or not _network_slots.acquire(timeout=timeout_s):
+        raise httpx.TimeoutException("网络请求繁忙")
+    future = _network_pool.submit(_stream_until, url, deadline=deadline, max_bytes=max_bytes,
+                                  timeout_s=timeout_s, max_redirects=max_redirects, client=client)
+    future.add_done_callback(lambda _: _network_slots.release())
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except (FutureTimeout, TimeoutError) as exc:
+        raise httpx.TimeoutException("网络请求超过总时限") from exc
+
+
+def _stream_until(
     url: str,
     *,
+    deadline: float,
     max_bytes: int,
     timeout_s: float = 20.0,
     max_redirects: int = 5,
@@ -167,6 +194,8 @@ def _safe_stream_get(
     cli = client or httpx.Client(timeout=timeout_s, headers=_DEFAULT_HEADERS, follow_redirects=False)
     try:
         for _ in range(max_redirects + 1):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("请求超时")
             current, host, port, pinned_ip = _resolve_and_validate_public_url(current)
             if _is_fake_ip(ipaddress.ip_address(pinned_ip)):
                 # A TUN synthetic address is a routing token, not the TLS endpoint.
@@ -174,6 +203,11 @@ def _safe_stream_get(
             else:
                 pinned_url, req_headers, extensions = _build_pinned_request(current, host, port, pinned_ip)
                 req = cli.build_request("GET", pinned_url, headers=req_headers, extensions=extensions)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("请求超时")
+            req.headers["Accept-Encoding"] = "identity"
+            req.extensions["timeout"] = httpx.Timeout(remaining).as_dict()
             r = cli.send(req, stream=True, follow_redirects=False)
             try:
                 if r.status_code in (301, 302, 303, 307, 308):
@@ -183,17 +217,22 @@ def _safe_stream_get(
                     current = urljoin(current, loc.strip())
                     continue
                 r.raise_for_status()
+                ct = (r.headers.get("content-type") or "").lower()
+                if ct.split(";")[0].strip() in ("text/html", "application/xhtml+xml"):
+                    max_bytes = min(max_bytes, 2 * 1024 * 1024)
+                if r.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("不接受压缩响应")
                 cl = r.headers.get("content-length")
                 if cl and cl.isdigit() and int(cl) > max_bytes:
                     raise ValueError(f"远程文件声明体积超过上限（{max_bytes // (1024 * 1024)} MB），已拒绝下载。")
                 buf = bytearray()
-                for chunk in r.iter_bytes(chunk_size=65536):
-                    if not chunk:
-                        continue
+                chunks = (r.content,) if r.is_stream_consumed else r.iter_raw()
+                for chunk in chunks:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("请求超时")
+                    if len(chunk) > max_bytes - len(buf):
+                        raise ValueError("远程文件流式读取超过上限")
                     buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise ValueError(f"远程文件流式读取超过上限（{max_bytes // (1024 * 1024)} MB），已中止。")
-                ct = (r.headers.get("content-type") or "").lower()
                 enc = r.encoding or "utf-8"
                 return current, ct, enc, bytes(buf)
             finally:
@@ -421,7 +460,7 @@ def _extract_optical_hints(text: str) -> dict[str, Any]:
     return hints
 
 
-def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000) -> str:
+def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000, max_pages: int = 12, stats=None) -> str:
     """Zero-dependency pure-Python best-effort PDF text extractor (supports uncompressed & FlateDecode streams)."""
     chunks: list[str] = []
 
@@ -447,31 +486,55 @@ def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000) -> str:
             i += 1
         return out.decode("latin-1", errors="ignore")
 
+    left = max_chars
+
+    def append(text):
+        nonlocal left
+        chunks.append(text[:left])
+        left -= len(text) + 1
+        return left <= 0
+
     def _scan_content(content: bytes) -> None:
         # Match literal text operators: (text) Tj or [(text) -20 (text2)] TJ
         for m in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", content):
             txt = _decode_pdf_str(m.group(1)).strip()
-            if txt:
-                chunks.append(txt)
+            if txt and append(txt):
+                return
         for m in re.finditer(rb"\[(.*?)\]\s*TJ", content, flags=re.DOTALL):
             parts = [_decode_pdf_str(sm.group(1)) for sm in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", m.group(1))]
             joined = "".join(parts).strip()
-            if joined:
-                chunks.append(joined)
+            if joined and append(joined):
+                return
 
-    for sm in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_pdf, flags=re.DOTALL):
-        body = sm.group(1)
-        if len(body) > 4 * 1024 * 1024:
-            continue
-        decoded = body
-        try:
-            decoded = zlib.decompressobj().decompress(body, 4 * 1024 * 1024)
-        except Exception:
-            pass
-        if b"Tj" in decoded or b"TJ" in decoded:
-            _scan_content(decoded)
-        if sum(len(c) for c in chunks) >= max_chars:
+    budget = 8 * 1024 * 1024
+    # Without a page tree, conservatively count each stream against the page budget.
+    count = 0
+    limited = False
+    pos = 0
+    stream_start = re.compile(rb"\bstream\r?\n")
+    while sm := stream_start.search(raw_pdf, pos):
+        if count >= max_pages or budget <= 0 or left <= 0:
+            limited = True
             break
+        count += 1
+        pos = raw_pdf.find(b"endstream", sm.end())
+        if pos < 0:
+            limited = True
+            break
+        body = raw_pdf[sm.end():pos]
+        pos += len(b"endstream")
+        try:
+            decoder = zlib.decompressobj()
+            decoded = decoder.decompress(body, budget)
+            limited |= not decoder.eof
+        except zlib.error:
+            decoded = body[:budget]
+            limited |= len(body) > budget
+        budget -= len(decoded)
+        _scan_content(decoded)
+    if stats is not None:
+        # Stream count is not a page count; do not claim unknown coverage.
+        stats.update(pages_extracted=None, total_pages=None, extraction_truncated=limited or left <= 0)
 
     text = "\n".join(chunks)
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
@@ -479,53 +542,75 @@ def _extract_pdf_text_fallback(raw_pdf: bytes, max_chars: int = 12000) -> str:
     return text.strip()[:max_chars]
 
 
-def _extract_pdf_text(raw_pdf: bytes, max_chars: int = 12000) -> tuple[str, str]:
-    """Extract text from PDF bytes using best available installed library with zero-dep fallback."""
-    # 1. pypdf / PyPDF2
-    for mod_name in ("pypdf", "PyPDF2"):
-        try:
-            mod = __import__(mod_name)
-            reader = mod.PdfReader(io.BytesIO(raw_pdf))
-            pages = [(p.extract_text() or "") for p in reader.pages[:12]]
-            txt = "\n".join(p for p in pages if p.strip()).strip()
-            if txt:
-                return txt[:max_chars], mod_name
-        except Exception:
-            pass
+def _pdf_worker(raw, cap, limit):
+    def read(engine, total, extract):
+        text = ""
+        for i in range(min(total, limit)):
+            try:
+                page = (extract(i) or "").strip()
+            except Exception:
+                if not text:
+                    raise
+                return text, engine, dict(pages_extracted=i, total_pages=total, extraction_truncated=True)
+            if page:
+                text += ("\n" if text else "") + page[:cap + 1 - len(text)]
+                if len(text) >= cap:
+                    break
+        if text:
+            return text[:cap], engine, dict(pages_extracted=i + 1, total_pages=total,
+                                            extraction_truncated=i + 1 < total or len(text) > cap)
 
-    # 2. PyMuPDF (fitz)
+    if b"/Page" in raw or b"/ObjStm" in raw:
+        for engine in ("pypdf", "PyPDF2", "fitz", "pdfplumber"):
+            try:
+                mod = __import__(engine)
+                if engine == "fitz":
+                    with mod.open(stream=raw, filetype="pdf") as doc:
+                        result = read("pymupdf", len(doc), lambda i: doc[i].get_text("text"))
+                elif engine == "pdfplumber":
+                    with mod.open(io.BytesIO(raw)) as doc:
+                        result = read(engine, len(doc.pages), lambda i: doc.pages[i].extract_text())
+                else:
+                    pages = mod.PdfReader(io.BytesIO(raw)).pages
+                    result = read(engine, len(pages), lambda i: pages[i].extract_text())
+                if result:
+                    return result
+            except Exception:
+                continue
+    stats = {}
+    text = _extract_pdf_text_fallback(raw, cap, limit, stats)
+    return text, "builtin_fallback", stats
+
+
+_pdf_slots = threading.BoundedSemaphore(2)
+
+
+def _extract_pdf_text(raw_pdf: bytes, max_chars: int = 12000, max_pages: int = 12, *, stats=None):
+    if len(raw_pdf) > 16 * 1024 * 1024 or not raw_pdf.lstrip().startswith(b"%PDF-"):
+        raise ValueError("无效或过大的 PDF")
+    if getattr(sys, "frozen", False):
+        raise ValueError("当前打包环境无法启动独立 PDF 提取进程")
+    if not _pdf_slots.acquire(timeout=8):
+        raise ValueError("PDF 处理繁忙")
     try:
-        import fitz  # type: ignore[import-not-found]
-        with fitz.open(stream=raw_pdf, filetype="pdf") as doc:
-            pages = [doc[i].get_text("text") for i in range(min(len(doc), 12))]
-            txt = "\n".join(p for p in pages if p.strip()).strip()
-            if txt:
-                return txt[:max_chars], "pymupdf"
-    except Exception:
-        pass
+        proc = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).resolve()), str(max(1, min(max_chars, 1_000_000))),
+             str(max(1, min(max_pages, 120)))], input=raw_pdf, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=8, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text, engine, info = json.loads(proc.stdout)
+        if stats is not None:
+            stats.update(info)
+        return text, engine
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise ValueError("PDF 提取超时或失败") from exc
+    finally:
+        _pdf_slots.release()
 
-    # 3. pdfplumber
-    try:
-        import pdfplumber  # type: ignore[import-not-found]
-        with pdfplumber.open(io.BytesIO(raw_pdf)) as pdf:
-            pages = [(p.extract_text() or "") for p in pdf.pages[:12]]
-            txt = "\n".join(p for p in pages if p.strip()).strip()
-            if txt:
-                return txt[:max_chars], "pdfplumber"
-    except Exception:
-        pass
 
-    # 4. pdfminer.six
-    try:
-        from pdfminer.high_level import extract_text as pdfminer_extract  # type: ignore[import-not-found]
-        txt = (pdfminer_extract(io.BytesIO(raw_pdf), maxpages=12) or "").strip()
-        if txt:
-            return txt[:max_chars], "pdfminer"
-    except Exception:
-        pass
-
-    # 5. Pure-Python fallback
-    return _extract_pdf_text_fallback(raw_pdf, max_chars=max_chars), "builtin_fallback"
+if __name__ == "__main__":
+    print(json.dumps(_pdf_worker(sys.stdin.buffer.read(), int(sys.argv[1]), int(sys.argv[2]))))
+    sys.exit()
 
 
 def _detect_empty_or_js_shell(clean_text: str, raw_html: str, embedded_specs: list[str], model_links: list[str]) -> tuple[bool, bool]:
@@ -1039,7 +1124,10 @@ def web_fetch_page(
     # Case B: Static PDF datasheet / engineering drawing
     if not is_html and (final_url.lower().endswith(".pdf") or "application/pdf" in ct or raw_bytes[:5] == b"%PDF-"):
         lim = max(500, min(int(max_chars), 12000))
-        pdf_text, extractor = _extract_pdf_text(raw_bytes, max_chars=lim)
+        try:
+            pdf_text, extractor = _extract_pdf_text(raw_bytes, max_chars=lim)
+        except ValueError as exc:
+            return {"ok": False, "url": final_url, "error": str(exc)}
         opt_hints = _extract_optical_hints(pdf_text)
         out_pdf: dict[str, Any] = {
             "ok": True,

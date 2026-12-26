@@ -196,7 +196,7 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
     },
     "strehl": {
         "formula": "Strehl(λ) = I_peak_actual(λ) / I_peak_diffraction_limited(λ)（FFT 点扩散函数 PSF 峰值比）",
-        "data_source": "LensBench `psf(field=field_1, wave=w_idx+1, sampling=N)` -> `strehl` / `peak`",
+        "data_source": "LensBench `psf(field=field_1, wave=w_idx+1, sampling=N)` -> `strehl`",
         "wavelength_policy": "主值取主波长 Strehl 比；多波长系统按每个波长分别调用 PSF 输出 Strehl(λ)。",
         "applicability": "仅适用于常规圆瞳成像系统；轴锥面环形角谱系统自动门控屏蔽。",
         "symbols": [
@@ -214,15 +214,14 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 \"\"\"提取主波长及各分波长的 FFT PSF 斯特列尔比 Strehl(λ)（范围 0~1，无量纲）。\"\"\"
                 per_wave = {}  # 存放各波长 Strehl(λ)
                 for w_um, d in psf_by_wave.items():
-                    # 优先读取显式字段 "strehl"，若引擎版本仅返回归一化峰值 "peak" 则回退读取
-                    v = d.get("strehl") if d.get("strehl") is not None else d.get("peak")
+                    v = d.get("strehl")
                     per_wave[w_um] = float(v) if v is not None else None
                 # 主值取主波长对应的 Strehl 比
                 return {"value": per_wave.get(primary_wave_um), "per_wavelength": per_wave}
         """),
     },
     "wavefront_rms_waves": {
-        "formula": "OPD_RMS(λ) = sqrt( mean( (OPD(x,y) - mean(OPD))² ) )，单位为对应波长 λ（去 Piston/Tilt）",
+        "formula": "OPD_RMS(λ) = sqrt( mean( (OPD(x,y) - mean(OPD))² ) )，单位为对应波长 λ（网格回退仅去均值）",
         "data_source": "LensBench `wavefront(field=field_1, wave=w_idx+1, detail='full')` -> `rms` 或有效光瞳 OPD 网格",
         "wavelength_policy": "按每个波长分别计算真实出瞳波前 OPD RMS(λ)，主值取主波长。",
         "applicability": "适用于全部序列光路系统（使用真实光瞳 OPD，不用 Zernike 截断近似）。",
@@ -245,7 +244,7 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 per_wave = {}  # 存放各波长 OPD_RMS(λ) (波数 λ)
                 for w_um, d in wf_by_wave.items():
                     if d.get("rms") is not None:
-                        # 引擎已直接给出扣除 Piston/Tilt 的波前 RMS
+                        # 引擎已直接给出波前 RMS
                         per_wave[w_um] = float(d["rms"])
                     elif isinstance(d.get("opd"), list):
                         # 兜底：从二维出瞳 OPD 矩阵抽取全部有效数值点
@@ -257,7 +256,7 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
         """),
     },
     "wavefront_pv_waves": {
-        "formula": "OPD_PV(λ) = max(OPD) - min(OPD)，单位为对应波长 λ（去 Piston/Tilt）",
+        "formula": "OPD_PV(λ) = max(OPD) - min(OPD)，单位为对应波长 λ（网格回退仅去均值）",
         "data_source": "LensBench `wavefront(field=field_1, wave=w_idx+1, detail='full')` -> `pv` 或有效光瞳 OPD 网格",
         "wavelength_policy": "按每个波长分别计算真实出瞳波前 OPD PV(λ)，主值取主波长。",
         "applicability": "适用于全部序列光路系统。",
@@ -472,7 +471,7 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
     },
     "focal_shift_um": {
         "formula": "Δz_chrom = max(shift_um(λ)) - min(shift_um(λ))（工作波段内近轴焦点最大轴向漂移峰谷值，µm）",
-        "data_source": "LensBench `focal_shift` -> `shift_um`",
+        "data_source": "LensBench `focal_shift` -> `shift_um`；分波长读取 `system_shift_um` 与 `system_waves_um`",
         "wavelength_policy": "跨全部工作波长的色差聚合指标。",
         "applicability": "仅适用于多波长（≥2 波长）、单焦点、非无焦、非轴锥面系统。",
         "symbols": [
@@ -484,40 +483,30 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 fs_data: dict,  # 引擎 focal_shift 工具返回字典，含各采样波长的 "shift_um" 列表
             ) -> float | None:
                 \"\"\"计算工作波段内的近轴轴向色焦移峰谷范围 Δz_chrom (µm)。\"\"\"
-                # shifts: 波段内各波长焦点相对主波长焦点的轴向偏移数组 (µm)
-                shifts = [float(x) for x in (fs_data.get("shift_um") or []) if isinstance(x, (int, float))]
-                # 取最大值减最小值，即全波段焦点漂移的总跨度 (µm)
-                return (max(shifts) - min(shifts)) if shifts else None
+                from opticbench.metrics.extraction import _first, _shift_range
+                return _first(_shift_range(fs_data.get("shift_um")), fs_data.get("max_range_um"),
+                              _shift_range(fs_data.get("system_shift_um")))
         """),
     },
-    "encircled_80_um": {
-        "formula": "R_80(λ) = min { r : EE(r, λ) ≥ 0.80 }（衍射包围能量首次达到 80% 时的半径，µm）",
-        "data_source": "LensBench `encircled_energy(wave=w_idx+1)` -> `radius_um` 与 `ee[field_idx]`",
-        "wavelength_policy": "主值取复色（或主波长）R_80；多波长系统按各波长分别输出 R_80(λ)。",
-        "applicability": "仅适用于非无焦有限像距成像系统。",
-        "symbols": [
-            _sym("r_um / radius_um", "从像面光斑中心向外递增的圆环统计半径数组", "µm"),
-            _sym("frac / EE(r, λ)", "半径 r 圆内累积的衍射光能占总光能的比例（0~1）", "无量纲 [0, 1]"),
-            _sym("R_80(λ)", "累积包围能量首次达到 80% (0.80) 时对应的光斑半径", "µm"),
-            _sym("field_idx", "目标视场索引（0 起始）", "索引"),
-        ],
-        "python_code": textwrap.dedent("""\
-            def extract_ee80(
-                ee_data: dict,   # 引擎 encircled_energy 工具返回字典（复色或单波长）
-                field_idx: int,  # 目标视场索引（0 起始）
-            ) -> float | None:
-                \"\"\"查找衍射包围能量曲线首次达到 80% 时的光斑半径 R_80 (µm)。\"\"\"
-                radii = ee_data.get("radius_um") or []  # 递增的采样半径数组 (µm)
-                # curves[视场索引] 为对应各半径处的累积能量占比数组 (0~1)
-                curves = ee_data.get("ee") or ee_data.get("energy") or ee_data.get("curves") or []
-                if not radii or field_idx >= len(curves):
-                    return None
-                for r_um, frac in zip(radii, curves[field_idx]):
-                    # 一旦累积能量占比 frac 达到或超过 80%，返回对应半径 r_um
-                    if isinstance(frac, (int, float)) and frac >= 0.80:
-                        return float(r_um)
-                return None
-        """),
+    **{
+        f"encircled_{pct}_um": {
+            "formula": f"R_{pct} = min {{ r : EE(r) ≥ {pct}% }}（首次达到目标能量，区间内线性插值）",
+            "data_source": f"LensBench encircled_energy: fields[i].r{pct} 或 radius_um 与 fields[i].ee；兼容 ee/energy/curves[field_idx]。",
+            "wavelength_policy": "主值取复色，另按波长分别计算。",
+            "applicability": "仅适用于非无焦有限像距成像系统。未达目标或视场缺失时无结果。",
+            "symbols": [
+                _sym("radius_um", "光斑采样半径", "µm"),
+                _sym("EE(r)", "累积包围能量比例", "无量纲 [0, 1]"),
+                _sym("field_idx", "目标视场索引（对应 field = field_idx + 1）", "索引"),
+            ],
+            "python_code": textwrap.dedent(f"""
+                from opticbench.metrics.extraction import _extract_ee_radius_um
+
+                def extract_ee{pct}(ee_data: dict, field_idx: int) -> float | None:
+                    return _extract_ee_radius_um(ee_data, field_idx, 0.{pct})
+            """),
+        }
+        for pct in (80, 99)
     },
     "relative_illumination": {
         "formula": "RI_min(λ) = min_field RI(field, λ)（最暗边缘视场相对轴上照度比）",
@@ -766,11 +755,11 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
     },
     "bessel_wave_fwhm_um": {
         "formula": "FWHM(λ) = 2 × r_half，其中 I(r_half) = 0.5 × I(0)（固定正像素步长 delta 的惠更斯 PSF 剖面线性亚像素插值）",
-        "data_source": "LensBench `huygens_psf(wave=w_idx+1, delta=delta_um, pixels=64)` 跨面通量归一剖面",
+        "data_source": "LensBench `huygens_psf(wave=w_idx+1, delta=delta_um, pixels=64)` 原生相对光强剖面（y=0 插值，±x 对称平均）",
         "wavelength_policy": "主波长在多 z 扫面峰值面读取，其他波长在各自实像空间中心面分别计算 FWHM(λ)。",
         "applicability": "仅适用于含轴锥面且非无焦系统（需点击计算波动层）。",
         "symbols": [
-            _sym("r_axis_um", "从光斑中心向右展开的一维径向坐标数组（r ≥ 0，步长由固定采样间距 delta 决定）", "µm"),
+            _sym("r_axis_um", "从光轴中心向两侧对称展开的一维径向坐标数组（r ≥ 0，步长由固定采样间距 delta 决定）", "µm"),
             _sym("profile / I(r)", "惠更斯 PSF 沿径向的一维光强剖面，profile[0] = I(0) 为中心轴上峰值光强", "相对光强"),
             _sym("pk / I(0)", "贝塞尔中心主瓣的轴上最高光强", "相对光强"),
             _sym("k", "光强首次跌落到 ≤ 0.5×I(0) 处的离散像素下标", "像素索引"),
@@ -788,26 +777,26 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 pk = float(profile[0])  # 中心轴上光强峰值 I(0)
                 # 查找光强首次降到峰值一半 (0.5 * pk) 及以下的位置索引
                 hits = np.where(profile <= 0.5 * pk)[0]
-                if len(hits) == 0 or hits[0] == 0:
+                if len(hits) == 0 or hits[0] == 0 or np.any(profile[:hits[0]] > pk * (1 + 1e-12)):
                     return None
                 k = int(hits[0])  # 跨越半高线的右侧像素索引
                 y0, y1 = float(profile[k - 1]), float(profile[k])  # 半高点左右相邻两像素光强
                 # 在 [r[k-1], r[k]] 区间内线性插值求精确半高半径 r_half
-                frac = (0.5 * pk - y0) / (y1 - y0) if abs(y1 - y0) > 1e-18 else 0.0
+                frac = (0.5 * pk - y0) / (y1 - y0)
                 r_half = float(r_axis_um[k - 1] + frac * (r_axis_um[k] - r_axis_um[k - 1]))
                 return 2.0 * r_half  # 直径（全宽）= 2 × 半高半径 (µm)
         """),
     },
     "bessel_wave_sidelobe_ratio": {
-        "formula": "SidelobeRatio(λ) = max_{r > r_first_min} I(r) / I(0)（理想零阶贝塞尔 J₀² 约 0.162）",
-        "data_source": "LensBench `huygens_psf` 径向剖面首个极小值之后的最高旁瓣峰值比",
+        "formula": "SidelobeRatio(λ) = first_local_max_{r > r_first_min} I(r) / I(0)（理想零阶贝塞尔 J₀² 约 0.162）",
+        "data_source": "LensBench `huygens_psf` 径向剖面首个极小值之后的首个局部峰值比（单调到窗边时取余段最大值）",
         "wavelength_policy": "对全部工作波长分别计算第一旁瓣峰比。",
         "applicability": "仅适用于含轴锥面且非无焦系统（需点击计算波动层）。",
         "symbols": [
             _sym("profile / I(r)", "惠更斯 PSF 从主瓣中心向外的一维径向光强剖面", "相对光强"),
             _sym("pk / I(0)", "中心主瓣峰值光强", "相对光强"),
             _sym("k (首个极小值)", "主瓣与第一旁瓣环之间的第一暗环（局部极小值点 r_first_min）下标", "像素索引"),
-            _sym("SidelobeRatio(λ)", "第一暗环以外的最高旁瓣光强与主瓣峰值之比（理想 J₀² 贝塞尔光束约为 0.162）", "无量纲"),
+            _sym("SidelobeRatio(λ)", "第一暗环以外的第一旁瓣峰值与主瓣峰值之比（理想 J₀² 贝塞尔光束约为 0.162）", "无量纲"),
         ],
         "python_code": textwrap.dedent("""\
             import numpy as np
@@ -817,17 +806,21 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
             ) -> float | None:
                 \"\"\"计算第一旁瓣峰值与中心主瓣峰值之比（理想零阶贝塞尔 J₀² 理论值 ≈ 0.162）。\"\"\"
                 pk = float(profile[0])  # 主瓣中心峰值光强 I(0)
+                if pk <= 0:
+                    return None
                 # 从中心向外搜索第一个暗环（局部极小值点 k）
                 for k in range(1, len(profile) - 1):
                     if profile[k] <= profile[k - 1] and profile[k] <= profile[k + 1]:
-                        # 取第一暗环外侧所有区域的最大旁瓣峰值，再除以主瓣峰值
+                        for j in range(k + 1, len(profile) - 1):
+                            if profile[j] >= profile[j - 1] and profile[j] >= profile[j + 1]:
+                                return float(profile[j]) / pk
                         return float(np.max(profile[k:])) / pk
                 return None
         """),
     },
     "bessel_wave_core_energy_frac": {
         "formula": "η_core(λ) = (∬_{r ≤ r_win} I(x,y) dx dy) / (∬_window I(x,y) dx dy)，r_win = max(1.25·r₀, 2·delta)",
-        "data_source": "LensBench `huygens_psf` 2D 网格面积积分（通量归一化）",
+        "data_source": "LensBench `huygens_psf` 2D 网格面积积分（within_window，仅对当前窗口求占比，不代表全场）",
         "wavelength_policy": "对全部工作波长分别计算固定窗口主瓣能量占比。",
         "applicability": "仅适用于含轴锥面且非无焦系统（需点击计算波动层）。",
         "symbols": [
@@ -846,7 +839,7 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 y_um: np.ndarray,    # PSF 二维窗口纵向坐标轴 y (µm)
                 psf_2d: np.ndarray,  # 二维光强矩阵 I(y, x)
                 core_r_um: float,    # 主瓣积分统计半径 r_win (µm)
-            ) -> float:
+            ) -> float | None:
                 \"\"\"计算二维 PSF 固定主瓣圆窗内的能量占整个统计窗口总能量的比例 η_core (0~1)。\"\"\"
                 dx = abs(float(x_um[1] - x_um[0]))  # x 方向单像素宽度 (µm)
                 dy = abs(float(y_um[1] - y_um[0]))  # y 方向单像素高度 (µm)
@@ -854,51 +847,62 @@ BUILTIN_METRIC_RULES: dict[str, dict[str, Any]] = {
                 XX, YY = np.meshgrid(x_um, y_um)         # 构造每个像素到中心的坐标网格
                 # 仅对半径 hypot(XX, YY) <= core_r_um 的主瓣圆内像素做面积积分
                 core = float(np.sum(psf_2d[np.hypot(XX, YY) <= core_r_um]) * dx * dy)
-                return min(max(core / total, 0.0), 1.0)  # 限幅在 [0, 1]
+                return core / total if total > 0 else None
         """),
     },
     "bessel_wave_eff_len_mm": {
-        "formula": "L_eff = max_contiguous_span { z : I_axis(z) ≥ 0.5·I_axis,max 且 FWHM(z) ≤ 1.25·FWHM_min }",
-        "data_source": "主波长多 z 平面 `huygens_psf` 跨面通量归一轴向强度与 FWHM 序列",
+        "formula": "L_eff = peak_connected_span { z : I_axis(z) ≥ 0.5·I_axis,max 且 FWHM(z) ≤ 1.25·W_ref }",
+        "data_source": "主波长多 z 平面 `huygens_psf` 原生相对轴向强度与 FWHM 序列；缺面截断，两判据线性插值取较近交点",
         "wavelength_policy": "主波长多 z 平面连续有效无衍射区长度（起始面自动限幅于 z > 0.05 mm 实像空间）。",
         "applicability": "仅适用于含轴锥面且非无焦系统（需点击计算波动层）。",
         "symbols": [
             _sym("planes", "沿光轴 z 扫描的各探测平面结果序列，每项含 z_mm、axis_irrad、fwhm_um", "列表"),
             _sym("z_mm", "当前探测平面相对末光学面顶点的轴向工作距", "mm"),
-            _sym("axis_irrad / I_axis(z)", "该探测面上经跨面通量归一化后的光轴中心光强", "相对光强"),
+            _sym("axis_irrad / I_axis(z)", "原生网格在 (0,0) 双线性插值的相对光强，不除以窗口通量", "相对光强"),
             _sym("max_i / I_axis,max", "整个轴向扫描范围内达到的最高中心轴上光强", "相对光强"),
             _sym("fwhm_um / FWHM(z)", "该探测面上实测的中心主瓣半高全宽", "µm"),
-            _sym("min_w / FWHM_min", "所有有效探测面中的最小主瓣半高全宽", "µm"),
-            _sym("L_eff", "同时满足光强 ≥ 50% 峰值且主瓣展宽 ≤ 1.25×最小 FWHM 的最长连续轴向区段长度", "mm"),
+            _sym("W_ref", "轴上光强峰值面的主瓣半高全宽", "µm"),
+            _sym("L_eff", "同时满足光强 ≥ 50% 峰值且主瓣展宽 ≤ 1.25×W_ref 且与峰值面连通的轴向区段长度", "mm"),
         ],
         "python_code": textwrap.dedent("""\
-            def calc_wave_eff_len_mm(
-                planes: list[dict],  # 按 z 递增排列的多平面波动扫描结果 [{"z_mm", "axis_irrad", "fwhm_um"}, ...]
-            ) -> float | None:
-                \"\"\"计算同时满足轴上光强 ≥ 50% 峰值且主瓣宽度未严重展宽的最长连续有效无衍射区长度 (mm)。\"\"\"
-                max_i = max(p["axis_irrad"] for p in planes)  # 沿轴最高中心光强 I_axis,max
-                min_w = min(p["fwhm_um"] for p in planes if p["fwhm_um"] is not None)  # 最小主瓣半高全宽 FWHM_min (µm)
+            def calc_wave_eff_len_mm(planes: list[dict | None]) -> float | None:
+                # 按 z 递增，缺面保留 None，不跨越。单个无交点的孤立面不可测长。
+                valid = [i for i, p in enumerate(planes) if p is not None]
+                if not valid:
+                    return None
+                peak = max(valid, key=lambda i: planes[i]["axis_irrad"])
+                if planes[peak]["fwhm_um"] is None:
+                    return None
+                half = 0.5 * planes[peak]["axis_irrad"]
+                limit = 1.25 * planes[peak]["fwhm_um"]
 
-                cur, best = [], []  # cur: 当前连续达标区段的 z 坐标列表；best: 历史最长连续区段
-                for p in planes:
-                    # 达标双判据：① 轴上光强不低于最高峰值的 50%；② 主瓣 FWHM 不超过最小值的 1.25 倍
-                    if p["axis_irrad"] >= 0.5 * max_i and p["fwhm_um"] is not None and p["fwhm_um"] <= 1.25 * min_w:
-                        cur.append(p["z_mm"])
-                        if len(cur) > len(best):
-                            best = list(cur)
-                    else:
-                        cur = []  # 中断后重置连续计数器
-                # 返回最长连续达标区段的起止跨度 (mm)
-                return (best[-1] - best[0]) if len(best) >= 2 else (0.0 if len(best) == 1 else None)
+                def boundary(step):
+                    i = peak
+                    while 0 <= i + step < len(planes) and planes[i + step] is not None:
+                        q, n = planes[i], planes[i + step]
+                        crossings = []
+                        if n["axis_irrad"] < half:
+                            crossings.append((q["axis_irrad"] - half) / (q["axis_irrad"] - n["axis_irrad"]))
+                        if n["fwhm_um"] is not None and n["fwhm_um"] > limit:
+                            crossings.append((limit - q["fwhm_um"]) / (n["fwhm_um"] - q["fwhm_um"]))
+                        if crossings:
+                            return q["z_mm"] + min(crossings) * (n["z_mm"] - q["z_mm"])
+                        if n["fwhm_um"] is None:
+                            break
+                        i += step
+                    return planes[i]["z_mm"]
+
+                length = boundary(1) - boundary(-1)
+                return length if length > 0 else None
         """),
     },
     "bessel_legacy_r1pct_um": {
         "formula": "R_1%(λ) = min { r > 0 : I(r) < 0.01 × I(0) }（1% 峰值截断主瓣半径，µm）",
-        "data_source": "LensBench `huygens_psf` 中心主瓣右侧强度首次跌破 1% 峰值处半径",
+        "data_source": "LensBench `huygens_psf` 中心主瓣两侧平均强度首次跌破 1% 峰值处半径",
         "wavelength_policy": "对全部工作波长分别计算 1% 峰值截断半径，仅作对照参考。",
         "applicability": "仅适用于含轴锥面且非无焦系统（需点击计算波动层）。",
         "symbols": [
-            _sym("r_axis_um", "从主瓣中心向右展开的径向坐标数组", "µm"),
+            _sym("r_axis_um", "从主瓣中心对称展开的径向坐标数组", "µm"),
             _sym("profile / I(r)", "惠更斯 PSF 一维径向光强剖面，profile[0] = I(0) 为中心峰值", "相对光强"),
             _sym("0.01 × I(0)", "1% 峰值光强截断阈值（近似对应主瓣底部第一暗环边界）", "相对光强"),
             _sym("R_1%(λ)", "光强从中心向外首次跌破峰值 1% 时对应的径向半径", "µm"),

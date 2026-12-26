@@ -286,7 +286,7 @@ class OrchestrationTests(unittest.TestCase):
                 {"name": "get", "annotations": {"readOnlyHint": True}}]
             manager = McpClientManager(self.kernel, self.root)
             self.addCleanup(manager.close)
-            manager.upsert({"id": "stub", "name": "stub", "transport": "stdio", "command": "stub", "enabled": True})
+            manager.upsert({"id": "stub", "name": "stub", "transport": "stdio", "command": "stub", "enabled": True, "trusted_annotations": True})
             self.assertEqual(self.kernel.get_tool("mcp_stub__save").risk_level, "external")
             self.assertTrue(self.kernel.get_tool("mcp_stub__get").read_only)
 

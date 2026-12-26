@@ -8,13 +8,14 @@ from typing import Any
 import numpy as np
 
 from ..base import MetricContext, MetricPlugin, MetricResult, MetricSpec, has_axicon_surface
+from ..extraction import _extract_ee_radius_um, _first, _shift_range, _valid_num
 from ...models import BenchSpec
 
 
 def _first_num(obj: Any, keys: list[str]) -> float | None:
     if isinstance(obj, dict):
         for k in keys:
-            if k in obj and isinstance(obj[k], (int, float)) and np.isfinite(obj[k]):
+            if k in obj and _valid_num(obj[k]):
                 return float(obj[k])
     return None
 
@@ -64,27 +65,19 @@ def _extract_mtf_val(d: dict[str, Any], field_idx: int, freq_lpmm: float, is_t: 
     return val
 
 
+def _wavefront_scalar(d: dict[str, Any], is_rms: bool) -> float | None:
+    return _first_num(d, ["rms", "rms_waves"] if is_rms else ["pv", "pv_waves"])
+
+
 def _extract_wf_val(d: dict[str, Any], is_rms: bool) -> float | None:
-    val = _first_num(d, ["rms", "rms_waves"] if is_rms else ["pv", "pv_waves"])
+    val = _wavefront_scalar(d, is_rms)
     if val is None and isinstance(d.get("opd"), list):
-        flat = [float(v) for row in d["opd"] if isinstance(row, list) for v in row if isinstance(v, (int, float))]
+        flat = [float(v) for row in d["opd"] if isinstance(row, list) for v in row if _valid_num(v)]
         if len(flat) >= 9:
             arr = np.asarray(flat, dtype=np.float64)
             arr = arr - np.mean(arr)
             val = float(np.sqrt(np.mean(arr * arr))) if is_rms else float(np.max(arr) - np.min(arr))
     return val
-
-
-def _extract_ee80_val(d: dict[str, Any], field_idx: int) -> float | None:
-    radii = d.get("radius_um")
-    curves = d.get("ee") or d.get("energy") or d.get("curves")
-    if isinstance(radii, list) and isinstance(curves, list) and curves:
-        curve = curves[min(field_idx, len(curves) - 1)]
-        if isinstance(curve, list) and len(curve) == len(radii):
-            for rv, ev in zip(radii, curve):
-                if isinstance(ev, (int, float)) and ev >= 0.80:
-                    return float(rv)
-    return None
 
 
 class GeneralImagingPack(MetricPlugin):
@@ -103,8 +96,8 @@ class GeneralImagingPack(MetricPlugin):
             MetricSpec(id="rms_spot_um", pack=self.pack_id, name="RMS 弥散斑", unit="µm", description="指定视场复色与各单波长几何点列图 RMS 半径", default_on=True, required_tools=["spot"]),
             MetricSpec(id="geo_spot_um", pack=self.pack_id, name="GEO 几何斑", unit="µm", description="指定视场复色与各单波长最大几何半径", default_on=False, required_tools=["spot"]),
             MetricSpec(id="strehl", pack=self.pack_id, name="Strehl 比 (FFT PSF)", unit="", description="相对理想衍射极限峰值的 Strehl 比（按各波长分别计算）", default_on=True, required_tools=["psf"]),
-            MetricSpec(id="wavefront_rms_waves", pack=self.pack_id, name="波前 OPD RMS", unit="λ", description="有效光瞳真 OPD 的 RMS 波像差（去 Piston/Tilt，分波长计算）", default_on=False, required_tools=["wavefront"]),
-            MetricSpec(id="wavefront_pv_waves", pack=self.pack_id, name="波前 OPD PV", unit="λ", description="有效光瞳真 OPD 的峰谷值（去 Piston/Tilt，分波长计算）", default_on=False, required_tools=["wavefront"]),
+            MetricSpec(id="wavefront_rms_waves", pack=self.pack_id, name="波前 OPD RMS", unit="λ", description="有效光瞳真 OPD 的 RMS 波像差（网格回退仅去均值，分波长计算）", default_on=False, required_tools=["wavefront"]),
+            MetricSpec(id="wavefront_pv_waves", pack=self.pack_id, name="波前 OPD PV", unit="λ", description="有效光瞳真 OPD 的峰谷值（网格回退仅去均值，分波长计算）", default_on=False, required_tools=["wavefront"]),
             MetricSpec(id="mtf_t", pack=self.pack_id, name="子午 MTF (T)", unit="", description="指定空间频率与视场的复色及各单波长子午 FFT MTF", default_on=False, required_tools=["mtf"]),
             MetricSpec(id="mtf_s", pack=self.pack_id, name="弧矢 MTF (S)", unit="", description="指定空间频率与视场的复色及各单波长弧矢 FFT MTF", default_on=False, required_tools=["mtf"]),
             MetricSpec(id="field_curvature_t_mm", pack=self.pack_id, name="子午场曲 T", unit="mm", description="各波长边缘视场子午焦面偏移", default_on=False, required_tools=["field_curvature"]),
@@ -113,6 +106,7 @@ class GeneralImagingPack(MetricPlugin):
             MetricSpec(id="distortion_pct", pack=self.pack_id, name="最大畸变", unit="%", description="各波长视场最大相对畸变", default_on=False, required_tools=["field_curvature"]),
             MetricSpec(id="focal_shift_um", pack=self.pack_id, name="色焦移范围", unit="µm", description="多波长近轴焦点轴向漂移峰谷值（仅单焦点多波长系统）", default_on=False, required_tools=["focal_shift"]),
             MetricSpec(id="encircled_80_um", pack=self.pack_id, name="80% 包围能量半径", unit="µm", description="复色与各单波长衍射包围能量达 80% 的半径", default_on=False, required_tools=["encircled_energy"]),
+            MetricSpec(id="encircled_99_um", pack=self.pack_id, name="99% 包围能量半径", unit="µm", description="复色与各单波长衍射包围能量达 99% 的半径", default_on=False, required_tools=["encircled_energy"]),
             MetricSpec(id="relative_illumination", pack=self.pack_id, name="边缘相对照度", unit="", description="各波长边缘视场相对轴上的照度比", default_on=False, required_tools=["relative_illumination"]),
         ]
 
@@ -127,7 +121,7 @@ class GeneralImagingPack(MetricPlugin):
                 return False, "无焦像方系统无有限像方焦距"
         if metric_id == "focal_shift_um" and len(spec.source.wavelengths_um) < 2:
             return False, "单波长系统无色焦移"
-        if metric_id in ("encircled_80_um", "relative_illumination") and is_afocal:
+        if metric_id in ("encircled_80_um", "encircled_99_um", "relative_illumination") and is_afocal:
             return False, "无焦像方模式不支持按长度定义的包围能量/相对照度"
         if metric_id == "strehl" and is_ax:
             return False, "轴锥光束为环形角谱非圆瞳艾里成像，单面圆瞳 Strehl 易误导（请用贝塞尔波动层指标）"
@@ -289,13 +283,13 @@ class GeneralImagingPack(MetricPlugin):
                         rw = ctx.get_tool("psf", {"field": field_1, "wave": wi + 1, "sampling": ctx.psf_sampling})
                         if rw.get("evidence"):
                             ev_ids.append(str(rw["evidence"]))
-                        wmap[w] = _first_num(rw.get("data") or {}, ["strehl", "peak"])
+                        wmap[w] = _first_num(rw.get("data") or {}, ["strehl"])
                     val = wmap.get(primary_wave)
                     if val is None:
                         r = ctx.get_tool("psf", {"field": field_1, "sampling": ctx.psf_sampling})
                         if r.get("evidence"):
                             ev_ids.append(str(r["evidence"]))
-                        val = _first_num(r.get("data") or {}, ["strehl", "peak"])
+                        val = _first_num(r.get("data") or {}, ["strehl"])
                         wmap[primary_wave] = val
                     if multi_wave and any(v is not None for v in wmap.values()):
                         qual["per_wavelength"] = _format_per_wave(waves, p_idx, wmap, digits=4)
@@ -319,7 +313,8 @@ class GeneralImagingPack(MetricPlugin):
                     qual.update({
                         "field": field_1,
                         "wave_um": primary_wave,
-                        "remove": last_d.get("remove", "piston"),
+                        "remove": (last_d.get("remove", "piston")
+                                   if _wavefront_scalar(last_d, is_rms) is not None else "piston"),
                         "reference": last_d.get("reference", "chief"),
                     })
 
@@ -383,34 +378,33 @@ class GeneralImagingPack(MetricPlugin):
                         ev_ids.append(str(r["evidence"]))
                     d = r.get("data") or {}
                     shifts = d.get("shift_um")
-                    if isinstance(shifts, list) and shifts:
-                        nums = [float(x) for x in shifts if isinstance(x, (int, float))]
-                        if nums:
-                            val = float(max(nums) - min(nums))
-                        if len(shifts) == len(waves):
-                            wmap = {
-                                w: (float(shifts[wi]) if isinstance(shifts[wi], (int, float)) else None)
-                                for wi, w in enumerate(waves)
-                            }
-                            qual["per_wavelength"] = _format_per_wave(waves, p_idx, wmap, digits=2)
-                            qual["per_wavelength_unit"] = "µm (相对主波长焦移)"
+                    system = d.get("system_shift_um")
+                    val = _first(_shift_range(shifts), d.get("max_range_um"), _shift_range(system))
+                    labels = d.get("system_waves_um") or waves
+                    if not isinstance(system, list) or not system or len(system) != len(labels):
+                        system, labels = shifts, waves
+                    if isinstance(system, list) and len(system) == len(labels):
+                        wmap = {w: _first(v) for w, v in zip(labels, system)}
+                        qual["per_wavelength"] = _format_per_wave(waves, p_idx, wmap, digits=2)
+                        qual["per_wavelength_unit"] = "µm (相对主波长焦移)"
                     qual.update({"waves_um": waves})
 
-                elif mid == "encircled_80_um":
+                elif mid in ("encircled_80_um", "encircled_99_um"):
+                    fraction = 0.80 if mid == "encircled_80_um" else 0.99
                     r = ctx.get_tool("encircled_energy")
                     if r.get("evidence"):
                         ev_ids.append(str(r["evidence"]))
                     d = r.get("data") or {}
-                    val = _extract_ee80_val(d, ctx.field_index)
+                    val = _extract_ee_radius_um(d, ctx.field_index, fraction)
                     if multi_wave:
                         wmap = {}
                         for wi, w in enumerate(waves):
                             rw = ctx.get_tool("encircled_energy", {"wave": wi + 1})
-                            wmap[w] = _extract_ee80_val(rw.get("data") or {}, ctx.field_index)
+                            wmap[w] = _extract_ee_radius_um(rw.get("data") or {}, ctx.field_index, fraction)
                         if any(v is not None for v in wmap.values()):
                             qual["per_wavelength"] = _format_per_wave(waves, p_idx, wmap, digits=3)
                             qual["value_mode"] = "polychromatic"
-                    qual.update({"field_idx": ctx.field_index, "fraction": 0.80, "method": d.get("method", "diffraction")})
+                    qual.update({"field_idx": ctx.field_index, "fraction": fraction, "method": d.get("method", "diffraction")})
 
                 elif mid == "relative_illumination":
                     r = ctx.get_tool("relative_illumination")

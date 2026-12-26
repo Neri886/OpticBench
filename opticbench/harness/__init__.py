@@ -32,7 +32,7 @@ class OpticBenchHarness:
         )
         self.kernel.set_disabled_plugins(self.plugin_loader.load_disabled_plugins())
         self.model_adapter = OpenAICompatibleAdapter()
-        self.loop = AgentLoop(kernel=self.kernel, model_adapter=self.model_adapter)
+        self.loop = AgentLoop(kernel=self.kernel, model_adapter=self.model_adapter, max_steps=45)
 
         mount_builtin_plugins(self.kernel, self.data_dir)
         self.plugin_loader.discover_and_load(self.kernel)
@@ -57,6 +57,9 @@ class OpticBenchHarness:
         meta = self.kernel.toggle_plugin(plugin_id, enabled)
         self.plugin_loader.save_disabled_plugins(self.kernel.get_disabled_plugins())
         return meta.to_dict()
+
+    def list_models(self, api_base: str, api_key: str = "") -> dict[str, Any]:
+        return self.model_adapter.list_models(api_base, api_key)
 
     def test_connection(
         self, api_base: str, api_key: str, model: str, reasoning_effort: str = "auto"

@@ -4,6 +4,7 @@ and declarative HTTP/Webhook JSON plugins (`plugins/*.plugin.json`).
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import logging
@@ -71,17 +72,25 @@ class ExternalPluginLoader:
         default_id = py_path.parent.name if py_path.name == "plugin.py" else py_path.stem
         mod_name = f"opticbench_ext_plugin_{default_id}"
         try:
-            spec = importlib.util.spec_from_file_location(mod_name, str(py_path))
-            if spec is None or spec.loader is None:
-                raise RuntimeError("无法解析模块加载规范")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
+            # Resolve metadata without importing. Compile the same bytes on explicit mount.
+            tree = ast.parse(py_path.read_bytes(), filename=str(py_path))
+            raw_meta = {}
+            for node in tree.body:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if any(isinstance(t, ast.Name) and t.id == "PLUGIN_META" for t in targets):
+                        raw_meta = ast.literal_eval(node.value)
 
-            raw_meta = getattr(mod, "PLUGIN_META", {}) or {}
-            reg_fn = getattr(mod, "register", None)
-            if not callable(reg_fn):
-                raise RuntimeError("插件缺少 `def register(ctx)` 入口函数")
+            def reg_fn(ctx):
+                spec = importlib.util.spec_from_file_location(mod_name, str(py_path))
+                if spec is None or spec.loader is None:
+                    raise RuntimeError("无法解析模块加载规范")
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                exec(compile(tree, str(py_path), "exec"), mod.__dict__)
+                if (getattr(mod, "PLUGIN_META", {}) or {}) != raw_meta:
+                    raise ValueError("PLUGIN_META must be static")
+                mod.register(ctx)
 
             pid = str(raw_meta.get("id") or default_id).strip()
             meta = PluginMeta(
@@ -94,7 +103,7 @@ class ExternalPluginLoader:
                 source_path=str(py_path),
                 enabled=bool(raw_meta.get("enabled", True)),
             )
-            kernel.register_plugin(meta, reg_fn, auto_mount=True)
+            kernel.register_plugin(meta, reg_fn, auto_mount=pid not in kernel.get_disabled_plugins())
         except Exception as exc:
             logger.warning("Failed to load external plugin %s: %s", py_path, exc)
             err_meta = PluginMeta(

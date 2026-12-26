@@ -110,9 +110,13 @@ class MilestoneTest(unittest.TestCase):
         self.assertFalse(self.local.search())
 
     def test_accounting_and_limits(self):
-        for name in ("gpt-5", "gpt-6", "o3-mini", "o4", "claude"):
+        for name in ("gpt-5", "gpt-6"):
+            self.assertEqual(infer_context_window(name), 400000)
+        for name in ("gpt-4.1", "gemini-2.5-pro"):
+            self.assertEqual(infer_context_window(name), 1000000)
+        for name in ("o1", "o3-mini", "o4", "claude"):
             self.assertEqual(infer_context_window(name), 200000)
-        for name in ("gpt-4.1", "gpt-4o", "qwen", "deepseek", "unknown"):
+        for name in ("gpt-4o", "qwen", "deepseek", "unknown"):
             self.assertEqual(infer_context_window(name), 128000)
         self.assertEqual(infer_context_window("Gemini"), 256000)
         self.assertEqual(infer_context_window("Gemini", 8192), 8192)

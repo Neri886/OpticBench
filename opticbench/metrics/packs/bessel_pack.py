@@ -9,8 +9,8 @@ Key conventions:
   * Also records symmetric comparison `2*|z(1.0)-z(0.5)|` and `z(1.0)-2*(z(1.0)-z(0.5))` per wavelength,
     plus multi-wavelength common overlap zone length `L_overlap`.
 - Layer 2 (Wave / Diffraction, per-wavelength):
-  * Multi-z Huygens PSF scan on primary wavelength (fixed positive pixel pitch `delta`, flux-normalized
-    cross-plane comparable irradiance, clamped to physical `z > 0.05 mm` planes when `d0 < 0`).
+  * Multi-z Huygens PSF scan on primary wavelength (fixed positive pixel pitch `delta`, native
+    relative irradiance without per-window normalization, clamped to physical `z > 0.05 mm` planes when `d0 < 0`).
   * Representative central-plane Huygens PSF evaluated for every secondary wavelength so FWHM, sidelobe
     ratio, and core energy fraction are distinguished per wavelength.
 """
@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ..base import MetricContext, MetricPlugin, MetricResult, MetricSpec, has_axicon_surface
 from ...compiler import compile_bench
+from ...fast_rail import analyze_axicon_huygens_guard
+
+if TYPE_CHECKING:
+    from ...models import BenchSpec
 
 
 def _extract_last_opt_surface(ctx: MetricContext) -> int:
@@ -77,6 +81,47 @@ def compute_bessel_geo_interval(
         ordered = [v for _, v in sorted(ring_crossings.items())]
         return ordered[0], ordered[-1], abs(ordered[-1] - ordered[0]), "ring_envelope_fallback"
     return None, None, None, "insufficient_rays"
+
+
+def _pupil_sampling(ctx: MetricContext) -> int:
+    requested = int(getattr(ctx, "psf_sampling", 64) or 64)
+    return next((n for n in (32, 64, 128, 256) if n >= requested), 256)
+
+
+def _peak_interval(planes, pk_idx):
+    """Return peak-connected length and any unbracketed boundaries."""
+    peak = planes[pk_idx]
+    if peak["fwhm_um"] is None:
+        return None, ["峰值面主瓣未分辨"]
+    half = 0.5 * peak["axis_irrad"]
+    limit = 1.25 * peak["fwhm_um"]
+    notes = []
+
+    def boundary(step, side):
+        q = peak
+        for i in range(pk_idx + step, len(planes) if step > 0 else -1, step):
+            n = planes[i]
+            if n is None:
+                notes.append(side + "缺测")
+                return q["z_mm"]
+            crossings = []
+            if n["axis_irrad"] < half:
+                crossings.append((q["axis_irrad"] - half) / (q["axis_irrad"] - n["axis_irrad"]))
+            width = n["fwhm_um"]
+            if width is not None and width > limit:
+                crossings.append((limit - q["fwhm_um"]) / (width - q["fwhm_um"]))
+            if crossings:
+                return q["z_mm"] + min(crossings) * (n["z_mm"] - q["z_mm"])
+            if width is None:
+                notes.append(side + "主瓣未分辨")
+                return q["z_mm"]
+            q = n
+        notes.append(side + "到达扫描边界")
+        return q["z_mm"]
+
+    left = boundary(-1, "左侧")
+    right = boundary(1, "右侧")
+    return (right - left if right > left else None), notes
 
 
 class BesselBeamPack(MetricPlugin):
@@ -135,25 +180,25 @@ class BesselBeamPack(MetricPlugin):
             MetricSpec(
                 id="bessel_wave_fwhm_um", pack=self.pack_id, name="主瓣半高全宽 FWHM", unit="µm",
                 layer="wave", default_on=False,
-                description="各波长中心 z 面惠更斯 PSF 剖面主瓣半高全宽（锁定固定正 delta，分波长计算）",
+                description="主波长轴上峰值面及其他波长中心 z 面惠更斯 PSF 剖面主瓣半高全宽（锁定固定正 delta，分波长计算）",
                 caveat="基于序列出瞳惠更斯积分，不含中间光阑 POP 自由空间传输",
             ),
             MetricSpec(
                 id="bessel_wave_sidelobe_ratio", pack=self.pack_id, name="第一旁瓣峰比", unit="",
                 layer="wave", default_on=False,
-                description="各波长惠更斯 PSF 剖面最大旁瓣峰值 / 主瓣峰值（理想 J0 贝塞尔约 0.162）",
+                description="各波长惠更斯 PSF 剖面第一旁瓣峰值 / 主瓣峰值（理想 J0 贝塞尔约 0.162）",
                 caveat="基于序列惠更斯积分",
             ),
             MetricSpec(
                 id="bessel_wave_core_energy_frac", pack=self.pack_id, name="固定窗口主瓣能量占比", unit="",
                 layer="wave", default_on=False,
-                description="按像素面积积分：固定主瓣半径内能量 / 收敛验证总窗能量（分波长）",
+                description="按像素面积积分：固定主瓣半径内能量 / 当前探测窗口总能量（非全场）（分波长）",
                 caveat="基于序列惠更斯积分",
             ),
             MetricSpec(
                 id="bessel_wave_eff_len_mm", pack=self.pack_id, name="波动连续有效区长度", unit="mm",
                 layer="wave", default_on=False,
-                description="主波长多 z 面固定 delta 扫描：满足跨面可比轴向强度 ≥ 50% 峰值且 FWHM ≤ 1.25× 最小值的连续长度",
+                description="主波长多 z 面固定 delta 扫描：满足跨面可比轴向强度 ≥ 50% 峰值且 FWHM ≤ 1.25× 峰值面 FWHM 的峰值连通长度",
                 caveat="基于多面序列惠更斯积分（非 POP），高 NA/强中间挡光场景需 Zemax POP 复核",
             ),
             MetricSpec(
@@ -426,7 +471,7 @@ class BesselBeamPack(MetricPlugin):
                 {
                     "field": 1,
                     "wave": wave_idx_1based,
-                    "sampling": min(ctx.psf_sampling, 64),
+                    "sampling": _pupil_sampling(ctx),
                     "pixels": pixels,
                     "delta": delta_um,
                     "detail": "full",
@@ -446,56 +491,61 @@ class BesselBeamPack(MetricPlugin):
         arr = np.asarray(psf_grid, dtype=np.float64)
         xarr = np.asarray(xs, dtype=np.float64)
         yarr = np.asarray(ys, dtype=np.float64)
-        if arr.ndim != 2 or arr.shape[0] != len(yarr) or arr.shape[1] != len(xarr):
+        if not xs or not ys or arr.shape != (len(yarr), len(xarr)):
             return None, ev
 
         dx = float(abs(xarr[1] - xarr[0])) if len(xarr) > 1 else delta_um
         dy = float(abs(yarr[1] - yarr[0])) if len(yarr) > 1 else delta_um
-        total_flux = float(np.sum(arr) * dx * dy)
-        if total_flux <= 1e-18:
-            return None, ev
-        irrad = arr / total_flux
-
-        cx = int(np.argmin(np.abs(xarr)))
-        cy = int(np.argmin(np.abs(yarr)))
-        axis_irrad = float(irrad[cy, cx])
-        profile = irrad[cy, cx:]
-        r_axis = np.abs(xarr[cx:] - xarr[cx])
-        pk = float(profile[0]) if len(profile) else 0.0
-        if pk <= 0:
+        if xarr[0] > xarr[-1]:
+            xarr, arr = xarr[::-1], arr[:, ::-1]
+        if yarr[0] > yarr[-1]:
+            yarr, arr = yarr[::-1], arr[::-1]
+        window_flux = float(np.sum(arr) * dx * dy)
+        if (not math.isfinite(window_flux) or window_flux <= 0
+                or not (xarr[0] <= 0 <= xarr[-1] and yarr[0] <= 0 <= yarr[-1])
+                or np.any(np.diff(xarr) <= 0) or np.any(np.diff(yarr) <= 0)):
             return None, ev
 
-        half_idx = np.where(profile <= 0.5 * pk)[0]
+        # Interpolate at y=0 then x=0, retaining the native cross-plane scale.
+        cut = np.array([np.interp(0.0, yarr, col) for col in arr.T])
+        pk = float(np.interp(0.0, xarr, cut))
+        if pk < 0:
+            return None, ev
+        radii = np.unique(np.round(np.abs(xarr), 12))  # Merge roundoff-equivalent ±x samples.
+        radii = radii[(radii > 0) & (radii <= min(-xarr[0], xarr[-1]) + 1e-12)]
+        r_axis = np.r_[0.0, radii]
+        profile = (np.interp(r_axis, xarr, cut) + np.interp(-r_axis, xarr, cut)) / 2
+        half_idx = np.flatnonzero(profile <= 0.5 * pk)
         fwhm_um = None
-        if len(half_idx) > 0 and half_idx[0] > 0:
+        if pk > 0 and half_idx.size and not np.any(profile[:half_idx[0]] > pk * (1 + 1e-12)):
             k = int(half_idx[0])
-            y0, y1 = float(profile[k - 1]), float(profile[k])
-            frac = (0.5 * pk - y0) / (y1 - y0) if abs(y1 - y0) > 1e-18 else 0.0
-            r_half = float(r_axis[k - 1] + frac * (r_axis[k] - r_axis[k - 1]))
-            fwhm_um = 2.0 * r_half
+            frac = (0.5 * pk - profile[k - 1]) / (profile[k] - profile[k - 1])
+            fwhm_um = float(2 * (r_axis[k - 1] + frac * (r_axis[k] - r_axis[k - 1])))
 
         sidelobe_ratio = None
-        first_min_k = None
         for k in range(1, len(profile) - 1):
-            if profile[k] <= profile[k - 1] and profile[k] <= profile[k + 1]:
-                first_min_k = k
+            if pk > 0 and profile[k] <= profile[k - 1] and profile[k] <= profile[k + 1]:
+                for j in range(k + 1, len(profile) - 1):
+                    if profile[j] >= profile[j - 1] and profile[j] >= profile[j + 1]:
+                        sidelobe_ratio = float(profile[j]) / pk
+                        break
+                else:
+                    sidelobe_ratio = float(np.max(profile[k:])) / pk
                 break
-        if first_min_k is not None and first_min_k + 1 < len(profile):
-            sidelobe_pk = float(np.max(profile[first_min_k:]))
-            sidelobe_ratio = sidelobe_pk / pk
 
         idx_1pct = np.where(profile < 0.01 * pk)[0]
         r1pct_um = float(r_axis[int(idx_1pct[0])]) if len(idx_1pct) > 0 else None
 
         XX, YY = np.meshgrid(xarr, yarr)
         RR = np.hypot(XX, YY)
-        core_flux = float(np.sum(irrad[RR <= core_window_um]) * dx * dy)
-        core_frac = min(max(core_flux, 0.0), 1.0)
+        core_frac = float(np.sum(arr[RR <= core_window_um]) / np.sum(arr))
 
         return (
             {
                 "z_mm": round(float(z_pos), 4),
-                "axis_irrad": axis_irrad,
+                "axis_irrad": pk,
+                "window_flux": window_flux,
+                "core_energy_scope": "within_window",
                 "fwhm_um": fwhm_um,
                 "sidelobe_ratio": sidelobe_ratio,
                 "core_energy_frac": core_frac,
@@ -538,17 +588,18 @@ class BesselBeamPack(MetricPlugin):
         else:
             z_lo = min(z_start, z_end)
             z_hi = max(z_start, z_end)
-            # Clamp physical propagation scan planes to real space (z > 0.05 mm) when cemented axicon starts < 0
-            z_lo_phys = max(0.05, z_lo)
+            # Avoid near-vertex Huygens singularity (z -> 0 on last optical face) when axicon starts near 0
+            z_floor = max(0.05, min(2.0, 0.05 * max(z_hi, 0.0)))
+            z_lo_phys = max(z_floor, z_lo)
             if z_hi <= z_lo_phys + 0.05:
-                z_positions = [max(0.05, float(z_mid_fallback))]
+                z_positions = [max(z_floor, float(z_mid_fallback))]
             else:
                 n_planes = max(3, min(ctx.wave_z_planes, 11))
                 margin = 0.08 * (z_hi - z_lo_phys)
-                z_positions = np.linspace(max(0.05, z_lo_phys - margin), z_hi + margin, n_planes).tolist()
+                z_positions = np.linspace(max(z_floor, z_lo_phys - margin), z_hi + margin, n_planes).tolist()
 
         ev_ids: list[str] = []
-        plane_records: list[dict[str, Any]] = []
+        plane_records: list[dict[str, Any] | None] = []
 
         for idx, z_pos in enumerate(z_positions):
             rec, ev = self._eval_single_psf_plane(
@@ -556,8 +607,7 @@ class BesselBeamPack(MetricPlugin):
             )
             if ev:
                 ev_ids.append(ev)
-            if rec is not None:
-                plane_records.append(rec)
+            plane_records.append(rec)
 
         fwhm_by_w: dict[float, float | None] = {w: None for w in waves}
         side_by_w: dict[float, float | None] = {w: None for w in waves}
@@ -565,8 +615,10 @@ class BesselBeamPack(MetricPlugin):
         r1_by_w: dict[float, float | None] = {w: None for w in waves}
         best_z_primary: float | None = None
 
-        if plane_records:
-            best = max(plane_records, key=lambda r: r["axis_irrad"])
+        notes = ["无有效扫描面"]
+        valid_planes = [p for p in plane_records if p is not None]
+        if valid_planes:
+            best = max(valid_planes, key=lambda r: r["axis_irrad"])
             best_z_primary = float(best["z_mm"])
             vals["bessel_wave_fwhm_um"] = best["fwhm_um"]
             vals["bessel_wave_sidelobe_ratio"] = best["sidelobe_ratio"]
@@ -579,23 +631,9 @@ class BesselBeamPack(MetricPlugin):
             r1_by_w[p_wave] = best["r1pct_um"]
 
             max_i = best["axis_irrad"]
-            valid_fwhms = [r["fwhm_um"] for r in plane_records if r["fwhm_um"] is not None]
-            min_fwhm = min(valid_fwhms) if valid_fwhms else None
-            good_z: list[float] = []
-            best_run: list[float] = []
-            for pr in plane_records:
-                ok_i = pr["axis_irrad"] >= 0.5 * max_i
-                ok_w = (min_fwhm is None) or (pr["fwhm_um"] is not None and pr["fwhm_um"] <= 1.25 * min_fwhm)
-                if ok_i and ok_w:
-                    good_z.append(pr["z_mm"])
-                    if len(good_z) > len(best_run):
-                        best_run = list(good_z)
-                else:
-                    good_z = []
-            if len(best_run) >= 2:
-                vals["bessel_wave_eff_len_mm"] = float(best_run[-1] - best_run[0])
-            elif len(best_run) == 1:
-                vals["bessel_wave_eff_len_mm"] = 0.0
+            for plane in valid_planes:
+                plane["axis_relative"] = plane["axis_irrad"] / max_i if max_i > 0 else None
+            vals["bessel_wave_eff_len_mm"], notes = _peak_interval(plane_records, plane_records.index(best))
 
         # Evaluate secondary wavelengths at each wavelength's real-space center (or common overlap center)
         start_by_w = geo_wave_aux.get("start_by_w") or {}
@@ -623,7 +661,13 @@ class BesselBeamPack(MetricPlugin):
                 core_by_w[w] = rec_w["core_energy_frac"]
                 r1_by_w[w] = rec_w["r1pct_um"]
 
-        first_rec = plane_records[0] if plane_records else {}
+        first_rec = valid_planes[0] if valid_planes else {}
+        used_sampling = _pupil_sampling(ctx)
+        guard = analyze_axicon_huygens_guard(
+            ctx.spec, pupil_sampling=used_sampling, image_sampling=64,
+            image_delta_um=first_rec.get("delta_um", 0.0), wave_index=p_idx + 1,
+        )
+        undersampled = used_sampling < guard["min_pupil_sampling"] or guard["exceeds_256"]
         base_meta = {
             "wave_um": p_wave,
             "primary_wave_nm": round(p_wave * 1000.0, 1),
@@ -632,8 +676,19 @@ class BesselBeamPack(MetricPlugin):
             "core_window_um": first_rec.get("core_window_um"),
             "r0_theory_um": first_rec.get("r0_theory_um"),
             "z_planes": plane_records,
-            "boundary_note": "基于多 z 面固定 delta 序列惠更斯积分（跨面通量归一）；多波长在各自中心实像面分别评估；不含中间口径 POP 自由空间传输。",
+            "core_energy_scope": "within_window",
+            "pupil_sampling": used_sampling,
+            "opd_cycles": guard["opd_cycles"],
+            "min_pupil_sampling": guard["min_pupil_sampling"],
+            "undersampled": undersampled,
+            "sampling_warnings": guard["warnings"],
+            "eff_len_truncated": bool(notes),
+            "eff_len_boundary_note": "；".join(notes),
+            "boundary_note": "固定步长原生相对轴上光强，不按各窗通量归一；主瓣能量仅为窗内占比。有效长度取峰值连通区（半峰强度、峰值面宽度的 1.25 倍），缺测截断。其他波长取各自中心面；非 POP。",
         }
+
+        if undersampled:
+            base_meta["caveat"] = "瞳面采样未满足 Nyquist 要求，波动指标可能混叠。"
 
         per_metric_qualifiers: dict[str, dict[str, Any]] = {
             "bessel_wave_fwhm_um": {
@@ -733,7 +788,11 @@ class BesselBeamPack(MetricPlugin):
                             qualifiers=wave_qual_map.get(mid, {}),
                             evidence_ids=wave_ev,
                             is_legacy=ms.is_legacy,
-                            caveat=ms.caveat,
+                            caveat=(
+                                f"{ms.caveat}；{wave_qual_map[mid]['caveat']}"
+                                if (ms.caveat and wave_qual_map[mid].get("caveat"))
+                                else (ms.caveat or wave_qual_map[mid].get("caveat", ""))
+                            ),
                         )
                     )
         return results

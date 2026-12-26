@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -34,9 +34,10 @@ DEFAULT_GLASS_CATALOGS = [
 
 def _find_nethelper_candidates() -> list[Path]:
     cands: list[Path] = []
-    env_dir = os.environ.get("ZEMAX_DIR", "").strip()
-    if env_dir:
-        cands.append(Path(env_dir) / "ZOSAPI_NetHelper.dll")
+    for key in ("ZEMAX_DIR", "OPTICSTUDIO_DIR"):
+        env_dir = os.environ.get(key, "").strip()
+        if env_dir:
+            cands.append(Path(env_dir) / "ZOSAPI_NetHelper.dll")
     home_docs = Path.home() / "Documents" / "Zemax" / "ZOS-API" / "Libraries" / "ZOSAPI_NetHelper.dll"
     cands.append(home_docs)
     # Registry ZemaxRoot fallback
@@ -53,18 +54,16 @@ def _find_nethelper_candidates() -> list[Path]:
                 pass
     except Exception:
         pass
-    # Common install roots
-    for root in (
-        Path(r"C:\Program Files\Ansys Zemax OpticStudio 2024 R1.00"),
-        Path(r"C:\Program Files\Zemax OpticStudio"),
-        Path(r"D:\zemax"),
-    ):
+    programs = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    roots = set(programs.glob("*OpticStudio*")) | set(programs.glob("*Zemax*"))
+    for root in sorted(roots, key=lambda p: (tuple(map(int, re.findall(r"\d+", p.name))), p.name), reverse=True):
         cands.append(root / "ZOSAPI_NetHelper.dll")
+    cands.append(Path(os.environ.get("SystemDrive", "C:") + "/Zemax/ZOSAPI_NetHelper.dll"))
     out: list[Path] = []
     seen: set[str] = set()
     for p in cands:
         key = str(p).lower()
-        if key not in seen and p.exists():
+        if key not in seen and p.is_file():
             seen.add(key)
             out.append(p)
     return out
@@ -76,6 +75,59 @@ def _safe_float(val: Any) -> float | None:
         return f if math.isfinite(f) else None
     except Exception:
         return None
+
+
+_SURFACE_PARAMS = {
+    "standard": 0, "evenasphere": 8, "evenaspheric": 8, "oddasphere": 8,
+    "extendedoddasphere": 8, "coordinatebreak": 6, "paraxial": 2,
+    "tilted": 2, "toroidal": 2, "axicon": 4,
+}
+_CONIC_EXEMPT_KINDS = frozenset({"coordinatebreak", "paraxial", "tilted"})
+
+
+def _canonical_surface_kind(sf: Any) -> str:
+    raw = getattr(sf, "Type", None)
+    name = str(raw).strip() if raw is not None else ""
+    if not name:
+        name = str(getattr(sf, "TypeName", "")).strip()
+        name = {
+            "标准面": "standard", "偶次非球面": "evenasphere", "奇次非球面": "oddasphere",
+            "坐标间断": "coordinatebreak", "近轴": "paraxial", "近轴面": "paraxial",
+            "倾斜": "tilted", "倾斜面": "tilted", "环面": "toroidal",
+        }.get(name, name)
+    canon = name.rsplit(".", 1)[-1].lower().replace(" ", "").replace("_", "")
+    return {"evenaspheric": "evenasphere"}.get(canon, canon)
+
+
+def _read_surface_parameter(sf: Any, zosapi: Any, n: int) -> float | None:
+    key = f"Par{n}"
+    if zosapi is not None and hasattr(sf, "GetSurfaceCell"):
+        try:
+            column = getattr(zosapi.Editors.LDE.SurfaceColumn, key)
+            cell = sf.GetSurfaceCell(column)
+            if not getattr(cell, "IsActive", True):
+                return None
+            integer = "int" in str(getattr(cell, "DataType", "")).lower()
+        except Exception:
+            return None
+        names = ("IntegerValue", "DoubleValue") if integer else ("DoubleValue", "IntegerValue")
+        for attr in (*names, "Value"):
+            try:
+                raw = getattr(cell, attr)
+            except Exception:
+                continue
+            if raw is not None:
+                return None if isinstance(raw, bool) else _safe_float(str(raw) if attr == "Value" else raw)
+        return None
+    for source in ("SurfaceData", None):
+        try:
+            obj = getattr(sf, source) if source else sf
+            raw = getattr(obj, key, None)
+        except Exception:
+            continue
+        if raw is not None:
+            return None if isinstance(raw, bool) else _safe_float(raw)
+    return None
 
 
 def _read_grid_numpy(grid: Any) -> tuple[np.ndarray, float, float, float, float]:
@@ -531,8 +583,8 @@ class ZemaxEngineSession:
             waves.append(
                 {
                     "index": i,
-                    "wavelength_um": round(float(wi.Wavelength), 6),
-                    "weight": round(float(wi.Weight), 4),
+                    "wavelength_um": float(wi.Wavelength),
+                    "weight": float(wi.Weight),
                     "is_primary": bool(wi.IsPrimary),
                 }
             )
@@ -543,19 +595,38 @@ class ZemaxEngineSession:
             fields.append(
                 {
                     "index": i,
-                    "x": round(float(fi.X), 5),
-                    "y": round(float(fi.Y), 5),
-                    "weight": round(float(fi.Weight), 4),
+                    "x": float(fi.X),
+                    "y": float(fi.Y),
+                    "weight": float(fi.Weight),
                 }
             )
         surfaces = []
+        complete = ns > 0
         for i in range(ns):
             sf = lde.GetSurfaceAt(i)
+            kind = _canonical_surface_kind(sf)
+            count = _SURFACE_PARAMS.get(kind, 0)
+            params = {}
+            for n in range(1, max(4, count) + 1):
+                key = f"Par{n}"
+                value = _read_surface_parameter(sf, self.zosapi, n)
+                if value is not None:
+                    params[key] = value
+                elif n <= count:
+                    complete = False
+            try:
+                conic = _safe_float(sf.Conic)
+            except Exception:
+                conic = None
+            if kind not in _SURFACE_PARAMS or (conic is None and kind not in _CONIC_EXEMPT_KINDS):
+                complete = False
             surfaces.append(
                 {
                     "index": i,
-                    "type": str(sf.TypeName),
+                    "type": kind,
                     "comment": str(sf.Comment or ""),
+                    "conic": conic,
+                    "parameters": params,
                     "radius": _safe_float(sf.Radius),
                     "thickness": _safe_float(sf.Thickness),
                     "material": str(sf.Material or ""),
@@ -565,6 +636,7 @@ class ZemaxEngineSession:
             )
         ap = sys_obj.SystemData.Aperture
         return {
+            "readback_complete": complete,
             "num_surfaces": ns,
             "aperture_type": str(ap.ApertureType),
             "aperture_value": _safe_float(ap.ApertureValue),
@@ -828,27 +900,35 @@ class ZemaxEngineSession:
         if include_wavefront:
             wf = sys_obj.Analyses.New_WavefrontMap()
             try:
+                try:
+                    settings = wf.GetSettings()
+                    settings = getattr(settings, "__implementation__", settings)
+                    settings.Field.SetFieldNumber(field_idx)
+                    settings.Wavelength.SetWavelengthNumber(wave_idx)
+                except Exception as exc:
+                    warnings.append(f"WavefrontMap 视场或波长设置未确认: {exc}")
                 wf.ApplyAndWaitForCompletion()
                 wr = wf.GetResults()
                 if wr.NumberOfDataGrids > 0:
                     arr, dx, dy, min_x, min_y = _read_grid_numpy(wr.GetDataGrid(0))
-                    # Zemax WavefrontMap marks outside-pupil cells with exact 0.0 or NaN
-                    # Keep cells inside unit pupil circle r <= 1.001
                     ny, nx = arr.shape
                     xs = min_x + np.arange(nx, dtype=np.float64) * dx
                     ys = min_y + np.arange(ny, dtype=np.float64) * dy
-                    xx, yy = np.meshgrid(xs, ys)
-                    mask = (xx * xx + yy * yy <= 1.002) & np.isfinite(arr)
+                    mask = np.isfinite(arr)
+                    # NaN already defines the pupil. Only trim zero-padded corners otherwise.
+                    if arr.size and not np.isnan(arr).any() and arr.any() and not arr[[0, -1]][:, [0, -1]].any():
+                        axis_x = np.linspace(-1, 1, nx)
+                        axis_y = np.linspace(-1, 1, ny)
+                        mask &= axis_x**2 + axis_y[:, None]**2 <= 1.0
                     valid = arr[mask]
-                    # Filter exact zero border pixels if pupil is smaller
-                    nz = valid[np.abs(valid) > 1e-12]
-                    if nz.size >= 16:
-                        opd_rms = float(np.std(nz))
-                        opd_pv = float(nz.max() - nz.min())
+                    if valid.size:
+                        opd_rms = float(np.std(valid))
+                        opd_pv = float(valid.max() - valid.min())
                         summary["opd_rms_waves"] = round(opd_rms, 5)
                         summary["opd_pv_waves"] = round(opd_pv, 5)
                         # Marechal Strehl estimate (valid when OPD RMS < ~0.25 waves)
                         if opd_rms < 0.35:
+                            summary["strehl_method"] = "marechal_approx"
                             summary["strehl"] = round(max(0.0, math.exp(-((2.0 * math.pi * opd_rms) ** 2))), 4)
                     ds_arr, step = _downsample_2d(arr, max_dim=96)
                     ds_xs = xs[::step]
@@ -858,8 +938,7 @@ class ZemaxEngineSession:
                         row_out = []
                         for c_i in range(ds_arr.shape[1]):
                             rv = float(ds_arr[r_i, c_i])
-                            in_pupil = (ds_xs[c_i] ** 2 + ds_ys[r_i] ** 2) <= 1.005
-                            row_out.append(round(rv, 5) if (in_pupil and math.isfinite(rv) and abs(rv) > 1e-12) else None)
+                            row_out.append(round(rv, 5) if mask[r_i * step, c_i * step] else None)
                         z_plot.append(row_out)
                     result["wavefront"] = {
                         "nx": int(ds_arr.shape[1]),
@@ -896,6 +975,7 @@ class ZemaxEngineSession:
                     prof = _analyze_beam_profile_um(arr, dx_um, dy_um, min_x_um, min_y_um)
                     # Peak of unnormalized Huygens PSF in Zemax IS the exact Strehl ratio (0..1)
                     if 0.0 < prof["peak"] <= 1.005:
+                        summary["strehl_method"] = "huygens_psf"
                         summary["strehl"] = round(min(1.0, prof["peak"]), 4)
                     summary["huygens_fwhm_um"] = prof["fwhm_x_um"]
                     ds_arr, step = _downsample_2d(arr, max_dim=96)
@@ -1010,6 +1090,37 @@ class ZemaxEngineSession:
 
         return result
 
+    def research_rays(self, params):
+        zos, system = self._require_system()
+        fields = system.SystemData.Fields
+        f = fields.GetField(params["field"])
+        radius = max(math.hypot(fields.GetField(i+1).X, fields.GetField(i+1).Y)
+                     for i in range(fields.NumberOfFields)) or 1.0
+        pts = params["pupils"]
+        count = int(system.LDE.NumberOfSurfaces)
+        if count > 128 or not 1 <= len(pts) <= 64 or _lens_unit_to_mm(system) != 1:
+            raise ValueError("Unsupported ray geometry or lens units")
+        rows = []
+        for surf in range(1, count):
+            tool = system.Tools.OpenBatchRayTrace()
+            try:
+                batch = tool.CreateNormUnpol(len(pts)+2, zos.Tools.RayTrace.RaysType.Real, surf)
+                for px, py in pts:
+                    batch.AddRay(params["wave"], f.X/radius, f.Y/radius, px, py,
+                                 getattr(zos.Tools.RayTrace.OPDMode, "None"))
+                tool.RunAndWaitForCompletion()
+                batch.StartReadingResults()
+                for i, (px, py) in enumerate(pts):
+                    r = batch.ReadNextResult()
+                    if not r[0] or int(r[1]) != i+1:
+                        raise ValueError("Incomplete batch trace")
+                    err, vig = int(r[2]), int(r[3])
+                    xyzlmn = [float(v) for v in r[4:10]] if not err else [None]*6
+                    rows.append([px, py, surf, *xyzlmn, err, vig, int(not err and not vig)])
+            finally:
+                tool.Close()
+        return {"rows": rows, "surfaces": count-1}
+
     def run_huygens_psf_scan(self, params: dict[str, Any], emit_progress: Any = None) -> dict[str, Any]:
         """Run a linear-intensity Huygens PSF at the image plane or at axial offsets."""
         t0 = time.perf_counter()
@@ -1076,6 +1187,19 @@ class ZemaxEngineSession:
                 }
                 if plane["ok"]:
                     arr, dx, dy, min_x, min_y = _read_grid_numpy(hr.GetDataGrid(0))
+                    if params.get("research_raw") and num_planes == 1:
+                        if not np.isfinite(arr).all():
+                            raise ValueError("Non-finite research grid")
+                        if (hps.PupilSampleSize != self._sample_enum_analysis(pupil_sampling) or
+                                hps.ImageSampleSize != self._sample_enum_analysis(image_sampling) or
+                                bool(hps.Normalize) != normalize):
+                            raise ValueError("Research PSF sampling readback mismatch")
+                        return {"config": dict(field_index=field_idx, wave_index=wave_idx,
+                                               normalize=normalize, pupil_sampling=pupil_sampling,
+                                               image_sampling=image_sampling),
+                                "planes": [{"x_um": (min_x+dx*np.arange(arr.shape[1])).tolist(),
+                                            "y_um": (min_y+dy*np.arange(arr.shape[0])).tolist(),
+                                            "z": arr.tolist(), "working_distance_mm":orig_wd_mm}]}
                     prof = _analyze_beam_profile_um(arr, dx, dy, min_x, min_y)
                     ds_arr, step = _downsample_2d(arr, max_dim=96)
                     ny, nx = arr.shape
@@ -1103,6 +1227,8 @@ class ZemaxEngineSession:
         finally:
             try:
                 adj_surf.Thickness = orig_thickness
+            except Exception as exc:
+                raise RuntimeError("Zemax restore failed") from exc
             finally:
                 hp.Close()
 
@@ -1275,6 +1401,15 @@ class ZemaxEngineSession:
                         dy_um = dy_mm * 1000.0
                         min_x_um = min_x_mm * 1000.0
                         min_y_um = min_y_mm * 1000.0
+                        if params.get("research_raw") and not z_scan:
+                            if not np.isfinite(arr).all():
+                                raise ValueError("Non-finite research POP grid")
+                            return {"config": {"field_index": field_idx, "wave_index": wave_idx,
+                                                "sampling": sampling, "data_type": data_type_str},
+                                    "planes": [{"x_um": (min_x_um+dx_um*np.arange(arr.shape[1])).tolist(),
+                                                "y_um": (min_y_um+dy_um*np.arange(arr.shape[0])).tolist(),
+                                                "z": arr.tolist(), "messages": msgs,
+                                                "working_distance_mm":orig_wd_mm}]}
                         prof = _analyze_beam_profile_um(
                             arr, dx_um, dy_um, min_x_um, min_y_um, intensity=data_type_str == "irradiance",
                         )
@@ -1323,11 +1458,11 @@ class ZemaxEngineSession:
             finally:
                 pop.Close()
         finally:
-            # Always restore thickness & PhysicalOpticsData
+            restore_error = None
             try:
                 adj_surf.Thickness = orig_thickness
-            except Exception:
-                pass
+            except Exception as exc:
+                restore_error = exc
             for i, rar, ar, asp, xsamp, ysamp, xw, yw in saved_pods:
                 try:
                     pod = lde.GetSurfaceAt(i).PhysicalOpticsData
@@ -1338,8 +1473,10 @@ class ZemaxEngineSession:
                     pod.YSampling = ysamp
                     pod.XWidth = xw
                     pod.YWidth = yw
-                except Exception:
-                    pass
+                except Exception as exc:
+                    restore_error = exc
+            if restore_error:
+                raise RuntimeError("Zemax restore failed") from restore_error
 
         # Build unified axial I(x, z) cross-section matrix on a common radial axis
         valid_planes = [p for p in planes if p.get("ok")]
@@ -1436,6 +1573,9 @@ def main() -> None:
                 _send({"id": req_id, "ok": True, "result": res})
             elif cmd == "load_zmx":
                 res = session.load_zmx(path=str(params["path"]), label=str(params.get("label", "")))
+                _send({"id": req_id, "ok": True, "result": res})
+            elif cmd == "research_rays":
+                res = session.research_rays(params)
                 _send({"id": req_id, "ok": True, "result": res})
             elif cmd == "core_analysis":
                 res = session.core_analysis(params)

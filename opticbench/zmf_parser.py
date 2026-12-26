@@ -899,51 +899,70 @@ def parse_zmx_as_system(zmx_text: str, filename: str = "imported.zmx", source_sh
     image_dist_mm = 50.0
     detected_chamber_note = ""
 
+    # Zemax DISZ follows the global axis; the bench stores propagation distances.
+    sign = 1
+    for surface in interior:
+        if surface["glas"].upper() == "MIRROR":
+            sign *= -1
+        if surface["disz"] is not None:
+            surface["disz"] *= sign
+
+    def is_wall(surface):
+        glass = surface["glas"].upper()
+        return glass and glass != "MIRROR" and glass not in LIQUID_MEDIA_SET
+
+    tx = ty = 0.0
+    if len(interior) >= 4 and interior[-1]["type"] == "COORDBRK":
+        ent, wall, liq, ret = interior[-4:]
+        a, b = ent["parms"], ret["parms"]
+        if (ent["type"] == "COORDBRK" and a.get(6, 0) == 0 and b.get(6) == 1
+                and ent["disz"] == 0 and liq["disz"] == 0
+                and is_wall(wall) and liq["glas"].upper() in LIQUID_MEDIA_SET
+                and all(abs(a.get(k, 0) + b.get(k, 0)) < 1e-9 for k in (3, 4))
+                and not any(p.get(k) for p in (a, b) for k in (1, 2, 5))):
+            tx, ty = a.get(3, 0), a.get(4, 0)
+            interior[-4:] = [wall, dict(liq, disz=ret["disz"])]
+
     if interior and interior[-1]["glas"].upper() in LIQUID_MEDIA_SET:
         liquid_name = interior[-1]["glas"].upper()
         liquid_depth = 0.0
         while interior and interior[-1]["glas"].upper() == liquid_name:
-            s_liq = interior.pop()
-            liquid_depth += (s_liq["disz"] or 0.0) * unit_scale
+            liquid_depth += (interior.pop()["disz"] or 0.0) * unit_scale
 
-        # Check if surface immediately before liquid is a dish/window wall (flat or curved glass plate)
-        if interior and interior[-1]["glas"] and interior[-1]["glas"].upper() not in ("MIRROR", liquid_name):
-            # Only treat as chamber wall if it's a single plate (surface before it is air or none)
-            prev_is_air = (len(interior) == 1) or (not interior[-2]["glas"])
-            if prev_is_air:
-                s_wall = interior.pop()
-                wall_t = (s_wall["disz"] or 0.0) * unit_scale
-                wall_curv = s_wall["curv"] / unit_scale
-                wall_r = (1.0 / wall_curv) if abs(wall_curv) > 1e-12 else None
-                wall_mat = s_wall["glas"].upper()
-                if wall_mat in ("F_SILICA", "FUSED SILICA", "SIO2"):
-                    wall_mat = "SILICA"
-                # Collect air gap immediately before wall
-                air_gap = 0.0
-                while interior and not interior[-1]["glas"] and abs(interior[-1]["curv"]) < 1e-12 and interior[-1]["type"] == "STANDARD":
-                    s_air = interior.pop()
-                    air_gap += (s_air["disz"] or 0.0) * unit_scale
-                if interior:
-                    air_gap += (interior[-1]["disz"] or 0.0) * unit_scale
-                chamber = ChamberSpec(
-                    mode="dish_liquid",
-                    air_gap_before_mm=round(max(0.0, air_gap), 4),
-                    wall=ChamberWallSpec(
-                        material=wall_mat,
-                        thickness_mm=round(max(0.0, wall_t), 4),
-                        radius_mm=round(wall_r, 4) if wall_r is not None else None,
-                    ),
-                    medium=liquid_name,
-                    depth_in_medium_mm=round(max(0.0, liquid_depth), 4),
-                )
-                detected_chamber_note = f"已自动识别样品环境：{wall_mat} 皿壁 ({wall_t:.2f}mm) + {liquid_name} 溶液 (深度 {liquid_depth:.2f}mm)"
-            else:
-                chamber = ChamberSpec(
-                    mode="immersion",
-                    medium=liquid_name,
-                    depth_in_medium_mm=round(max(0.0, liquid_depth), 4),
-                )
-                detected_chamber_note = f"已自动识别直浸液体环境：{liquid_name} (深度 {liquid_depth:.2f}mm)"
+        if interior and is_wall(interior[-1]) and (
+            len(interior) == 1 or interior[-2]["glas"].upper() in ("", "MIRROR") or tx or ty
+        ):
+            s_wall = interior.pop()
+            wall_t = (s_wall["disz"] or 0.0) * unit_scale
+            wall_curv = s_wall["curv"] / unit_scale
+            wall_r = (1.0 / wall_curv) if abs(wall_curv) > 1e-12 else None
+            wall_mat = s_wall["glas"].upper()
+            if wall_mat in ("F_SILICA", "FUSED SILICA", "SIO2"):
+                wall_mat = "SILICA"
+
+            # A planar glass-to-air exit is not an air dummy.
+            air_gap = 0.0
+            while interior:
+                last = interior[-1]
+                if not (not last["glas"] and abs(last["curv"]) < 1e-12
+                        and last["type"] == "STANDARD" and not last["is_stop"]
+                        and (len(interior) == 1 or not interior[-2]["glas"])):
+                    break
+                air_gap += (interior.pop()["disz"] or 0.0) * unit_scale
+            if interior and interior[-1]["glas"].upper() in ("", "MIRROR"):
+                air_gap += (interior[-1]["disz"] or 0.0) * unit_scale
+            chamber = ChamberSpec(
+                mode="dish_liquid",
+                air_gap_before_mm=round(max(0.0, air_gap), 4),
+                wall=ChamberWallSpec(
+                    material=wall_mat, tilt_x_deg=tx, tilt_y_deg=ty,
+                    thickness_mm=round(max(0.0, wall_t), 4),
+                    radius_mm=round(wall_r, 4) if wall_r is not None else None,
+                ),
+                medium=liquid_name,
+                depth_in_medium_mm=round(max(0.0, liquid_depth), 4),
+            )
+            detected_chamber_note = f"已自动识别样品环境：{wall_mat} 皿壁 ({wall_t:.2f}mm) + {liquid_name} 溶液 (深度 {liquid_depth:.2f}mm)"
         else:
             chamber = ChamberSpec(
                 mode="immersion",

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import CatalogRef, ElementSpec, SurfaceSegment
-from .zmf_parser import ParsedLensRecord, parse_zmf_file, parse_zmx_prescription, read_zmx_text_file
+from .zmf_parser import ParsedLensRecord, parse_zmf_file, parse_zmx_prescription
 
 DEFAULT_STOCKCAT_DIR = Path(
     os.environ.get("ZEMAX_STOCKCAT_DIR", str(Path.home() / "Documents" / "Zemax" / "Stockcat"))

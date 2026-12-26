@@ -12,7 +12,9 @@ import ctypes.wintypes
 import json
 import os
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -121,8 +123,18 @@ class AiCredentialStore:
         """Return non-sensitive config for UI rendering (never exposes plaintext key)."""
         with self._lock:
             raw = self._read_raw()
+        from .harness.compaction import resolve_context_window_info
+
         key = self._decrypt_key_from_raw(raw)
+        window = raw.get("model_context_window", 0)
+        if type(window) is not int or not 0 <= window <= 10_000_000:
+            window = 0
+        info = resolve_context_window_info(raw.get("model"), discovered=window)
         return {
+            "model_context_window": window,
+            "resolved_context_window": info["context_window"],
+            "context_source": info["source"],
+            "context_source_label": info["source_label"],
             "api_base": str(raw.get("api_base") or ""),
             "model": str(raw.get("model") or ""),
             "reasoning_effort": str(raw.get("reasoning_effort") or "auto"),
@@ -186,13 +198,19 @@ class AiCredentialStore:
         api_key: str | None = None,
         keep_existing_key: bool = False,
         reasoning_effort: str = "auto",
+        model_context_window: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             raw = self._read_raw()
             new_base = (api_base or "").strip()
             old_base = str(raw.get("api_base") or "").strip()
+            same_base = _normalize_api_base(new_base) == _normalize_api_base(old_base)
+            if model_context_window is None and same_base and raw.get("model") == (model or "").strip():
+                model_context_window = raw.get("model_context_window")
             new_data: dict[str, Any] = {
+                "model_context_window": model_context_window or 0,
                 "api_base": new_base,
+                "storage_backend": "dpapi" if sys.platform == "win32" else "plaintext_fallback",
                 "model": (model or "").strip(),
                 "reasoning_effort": (reasoning_effort or "auto").strip(),
             }
@@ -201,17 +219,31 @@ class AiCredentialStore:
                 new_data["api_key_dpapi_b64"] = base64.b64encode(enc).decode("ascii")
             elif keep_existing_key and raw.get("api_key_dpapi_b64"):
                 # Only preserve the stored secret when the normalized service base URL is unchanged
-                same_base = _normalize_api_base(new_base) == _normalize_api_base(old_base)
                 if same_base:
                     new_data["api_key_dpapi_b64"] = raw["api_key_dpapi_b64"]
+                    if "storage_backend" in raw:
+                        new_data["storage_backend"] = raw["storage_backend"]
 
             self.store_path.parent.mkdir(parents=True, exist_ok=True)
-            self.store_path.write_text(json.dumps(new_data, ensure_ascii=False, indent=2), encoding="utf-8")
-            if sys.platform != "win32":
-                try:
-                    os.chmod(self.store_path, 0o600)
-                except OSError:
-                    pass
+            fd, name = tempfile.mkstemp(dir=self.store_path.parent, prefix=self.store_path.name + ".")
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    if os.name == "posix":
+                        os.fchmod(stream.fileno(), 0o600)
+                    json.dump(new_data, stream, ensure_ascii=False, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                for attempt in range(5):
+                    try:
+                        tmp.replace(self.store_path)
+                        break
+                    except PermissionError:
+                        if os.name != "nt" or attempt == 4:
+                            raise
+                        time.sleep(0.05 * (attempt + 1))
+            finally:
+                tmp.unlink(missing_ok=True)
         return self.get_public_config()
 
     def clear(self) -> dict[str, Any]:

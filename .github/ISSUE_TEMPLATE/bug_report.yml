@@ -1,0 +1,59 @@
+name: Bug report / 缺陷报告
+description: Report reproducible behavior with sanitized diagnostics.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "安全漏洞请按 SECURITY.md 私下报告。请删除密钥、个人路径、私有处方及许可证信息。"
+  - type: input
+    id: version
+    attributes:
+      label: OpticBench version or revision
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and version
+      placeholder: Windows 11
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      description: "Output of python --version"
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine mode
+      multiple: true
+      options:
+        - LensBench
+        - Zemax Standalone
+        - Zemax Interactive Extension
+        - Fast Rail
+        - Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include launch mode, engine version and minimal shareable inputs.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized logs or diagnostics ID
+      description: Include trace_id when available. Do not paste session tokens or private data.
+      render: text

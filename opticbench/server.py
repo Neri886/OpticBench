@@ -14,9 +14,10 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, ConfigDict, Field, HttpUrl, model_validator
+from typing import Annotated, Literal
 from starlette.concurrency import run_in_threadpool
 
 from .ai_tools import AgentServices
@@ -46,6 +47,7 @@ from .models import (
     AiChatRequest,
     ApprovalDecision,
     AiConfigSaveRequest,
+    AiModelsRequest,
     AiTestRequest,
     AnalyzeRequest,
     BenchSpec,
@@ -82,6 +84,7 @@ from .projects import MAX_BUNDLE_BYTES, ProjectStore
 from .reporting import render_project_report_html, render_project_report_markdown
 from .settings import AppSettingsStore
 from .updater import MAX_UPDATE_ZIP_BYTES, UpdateManager, read_version_metadata, schedule_app_restart
+from .literature import ingest_literature_to_kb, search_literature, _normalize_doi, _normalize_arxiv_id
 from .web_catalog import download_and_import_lens, web_search_optics
 from .zemax_service import ZemaxService, _compute_spec_sha256
 from .zmf_parser import parse_zmx_as_system
@@ -98,7 +101,7 @@ _LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(
 _LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", re.IGNORECASE)
 _SENSITIVE_GET_PREFIXES = (
     "/api/ai/approvals", "/api/harness/mcp", "/api/harness/sessions", "/api/errors/recent", "/api/ai/config",
-    "/api/knowledge", "/api/projects", "/api/settings/ui", "/api/compare/metrics",
+    "/api/knowledge", "/api/literature", "/api/projects", "/api/settings/ui", "/api/compare/metrics",
     "/api/compare/snapshots", "/api/zemax/pop/", "/api/zemax/huygens-psf/",
 )
 _MAX_SNAPSHOT_BODY_BYTES = 2 * 1024 * 1024
@@ -412,6 +415,87 @@ def api_delete_project(project_id: str):
     return {"ok": True, **api_projects(), "active_project": project_store.get_full_project_state(active)}
 
 
+@projects_api.get("/{project_id}/claims")
+def project_claims(project_id: str):
+    return project_store.build_claims_index(project_id)
+
+
+@projects_api.get("/{project_id}/research")
+def research_history(project_id: str):
+    from .research.report import recent, brief
+    return [{"id": s["id"], "phase": s["phase"], "question": s["contract"]["question"],
+             "axis": s["contract"]["axis"]["param"], "unit": s["contract"]["unit"],
+             "points": [{k: r[k] for k in ("field","wave","value","metric")} for r in s["results"].values()],
+             "parent": s["contract"].get("parent_id"), "code":s.get("code"), "probe":s.get("probe"),
+             "claim":(s.get("verdict") or {}).get("claim_id"),"published":s.get("published"),
+             "job":s.get("job"),"pending":s.get("inflight"),"review_pending":bool(s.get("review_checkpoint")),
+             "datasets":[dict(id=k,value=d["value"],variant=d["variant"],field=d["config"]["field"],
+                              wave=d["config"]["wave"],count=len(d["planes"])) for k,d in s["datasets"].items()],
+             "report": brief(s)} for s in recent(project_store, project_id)]
+
+
+@projects_api.get("/{project_id}/research/{eid}/plane/{key}/{index}")
+def research_plane(project_id: str, eid: str, key: str, index: int):
+    from .research import store, library
+    try:
+        root = store.directory(project_store, project_id, eid)
+        return library.preview(root, store.load(root), key, index)
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        raise HTTPException(400, "分片不可用或校验失败") from exc
+
+
+@projects_api.post("/{project_id}/research/{eid}/pause")
+def research_pause(project_id: str, eid: str, request_id: str):
+    from .research import store, jobs
+    try:
+        jobs.request_pause(store.directory(project_store, project_id, eid), request_id)
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@projects_api.post("/{project_id}/research/{eid}/reviewed/{action}")
+def research_reviewed(project_id: str, eid: str, action: str, probe: str, claim: str,
+                      spec: BenchSpec | None = None, other: str = ""):
+    from .research import store, library, broker
+    try:
+        root = store.directory(project_store, project_id, eid)
+        s = store.load(root)
+        library.checked(s)
+        if s["probe"] != probe or s["verdict"]["claim_id"] != claim:
+            raise ValueError("实验已变更")
+        if action == "publish":
+            return library.publish(project_store, project_id, eid, probe, claim)
+        if action == "compare":
+            return library.compare(s, store.load(store.directory(project_store, project_id, other)))
+        if action == "replay" and s.get("published"):
+            with store.exclusive(project_store, project_id, eid):
+                return {"points":library.replay(root, s)}
+        if action == "candidate" and spec and store.digest(spec.model_dump(mode="json")) == s["baseline"]:
+            return dict(spec=broker.variant(spec, s["contract"], s["verdict"]["point"]),
+                        axis=s["contract"]["axis"], point=s["verdict"]["point"])
+        raise ValueError("画布不匹配、尚未发布或操作无效")
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@projects_api.get("/{project_id}/research/{eid}/export")
+def export_research(project_id: str, eid: str):
+    from .research.report import archive
+    from .research.store import directory
+    try:
+        fp = archive(directory(project_store, project_id, eid))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "实验或分片不存在") from exc
+
+    def stream():
+        with fp:
+            yield from iter(lambda: fp.read(256 * 1024), b"")
+
+    return StreamingResponse(stream(), media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="research-{eid}.zip"'})
+
+
 @projects_api.put("/{project_id}/workspace")
 def api_save_workspace(project_id: str, req: WorkspaceSaveRequest):
     workspace = project_store.save_workspace(project_id, req.model_dump(exclude_unset=True))
@@ -508,10 +592,106 @@ def add_knowledge(req: KnowledgeEntry, kb=Depends(_knowledge)):
     return {"ok": True, "entry": kb.upsert(**req.model_dump())}
 
 
+class LiteratureSearchRequest(BaseModel):
+    model_config = ConfigDict(strict=True, str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=512)
+    sources: list[Literal["openalex", "arxiv", "europepmc"]] | None = Field(None, max_length=3)
+    year_from: int | None = Field(None, ge=1, le=2100)
+    max_results: int = Field(8, ge=1, le=15)
+
+
+_LitLabel = Annotated[str, Field(max_length=512)]
+
+
+class LiteraturePaperInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    title: str = Field("", max_length=2048)
+    doi: str | None = Field(None, max_length=180)
+    arxiv_id: _LitLabel | None = None
+    authors: list[_LitLabel] = Field(default_factory=list, max_length=64)
+    keywords: list[_LitLabel] = Field(default_factory=list, max_length=64)
+    year: int | None = Field(None, ge=1, le=2100)
+    citation_count: int = Field(0, ge=0, le=10**12)
+    abstract: str = Field("", max_length=20000)
+    venue: _LitLabel = ""
+    source: _LitLabel = ""
+    pmid: _LitLabel | None = None
+    pmcid: _LitLabel | None = None
+    open_access: bool = False
+    pdf_url: HttpUrl | None = None
+    landing_url: HttpUrl | None = None
+
+    @model_validator(mode="after")
+    def identity(self):
+        for name, normalize in (("doi", _normalize_doi), ("arxiv_id", _normalize_arxiv_id)):
+            value = getattr(self, name)
+            if value is not None:
+                canonical = normalize(value)
+                if not canonical or len(canonical) > 150:
+                    raise ValueError(f"Invalid {name}")
+                setattr(self, name, canonical)
+        for url in (self.pdf_url, self.landing_url):
+            if url and (url.username or url.password):
+                raise ValueError("URL credentials not supported")
+        if not (self.title or self.doi or self.arxiv_id):
+            raise ValueError("Missing paper identity")
+        return self
+
+
+class LiteratureImportRequest(BaseModel):
+    model_config = ConfigDict(strict=True, str_strip_whitespace=True)
+    identifier: str = Field("", max_length=2083)
+    paper: LiteraturePaperInput | None = None
+    notes: str = Field("", max_length=20000)
+    tags: list[_LitLabel] | None = Field(None, max_length=50)
+    fetch_full_text: bool = True
+
+    @model_validator(mode="after")
+    def identity(self):
+        if self.identifier:
+            doi = _normalize_doi(self.identifier)
+            aid = _normalize_arxiv_id(self.identifier)
+            if not doi and not aid:
+                url = HttpUrl(self.identifier)
+                if url.username or url.password:
+                    raise ValueError("URL credentials not supported")
+            if self.paper and ((doi and self.paper.doi and doi != self.paper.doi)
+                               or (aid and self.paper.arxiv_id and aid != self.paper.arxiv_id)):
+                raise ValueError("Conflicting paper identifiers")
+        elif not self.paper:
+            raise ValueError("Missing paper or identifier")
+        return self
+
+
+@app.post("/api/literature/search")
+async def api_search_literature(req: LiteratureSearchRequest):
+    res = await asyncio.to_thread(
+        search_literature,
+        req.query,
+        sources=req.sources,
+        year_from=req.year_from,
+        max_results=req.max_results,
+    )
+    return res
+
+
 @knowledge_api.post("/import")
 async def import_knowledge(file: UploadFile = File(...), kb=Depends(_knowledge)):
-    raw = await _read_upload_bounded(file, 1024 * 1024)
+    raw = await _read_upload_bounded(file, 15 * 1024 * 1024, "文献文件")
     return {"ok": True, "entry": await asyncio.to_thread(kb.import_file, file.filename or "", raw)}
+
+
+@knowledge_api.post("/import-literature")
+async def import_literature_entry(req: LiteratureImportRequest, kb=Depends(_knowledge)):
+    return await asyncio.to_thread(
+        ingest_literature_to_kb,
+        kb,
+        req.identifier,
+        paper=req.paper.model_dump(mode="json") if req.paper else None,
+        notes=req.notes,
+        extra_tags=req.tags,
+        fetch_full_text=req.fetch_full_text,
+    )
 
 
 @knowledge_api.get("/{entry_id}")
@@ -752,7 +932,7 @@ async def api_upload_catalog_zmf(file: UploadFile = File(...)) -> dict[str, Any]
         raise HTTPException(status_code=400, detail="上传文件为空")
     fname = file.filename or "vendor.zmf"
     try:
-        res = catalog_db.ingest_catalog_upload(fname, raw, DATA_DIR / "uploaded_catalogs")
+        res = await run_in_threadpool(catalog_db.ingest_catalog_upload, fname, raw, DATA_DIR / "uploaded_catalogs")
         return {"ok": True, **res}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"镜头库导入失败: {exc}")
@@ -863,6 +1043,14 @@ def api_update_scheme_custom_metrics(snap_id: str, req: SchemeCustomMetricsReque
         "snapshots": compare_store.list_snapshots(),
         "catalog": compare_store.metric_catalog(),
     }
+
+
+@app.get("/api/compare/snapshots/{snap_id}")
+def api_get_scheme_snapshot(snap_id: str) -> dict[str, Any]:
+    snap = compare_store.get_snapshot(snap_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"未找到方案快照：{snap_id}")
+    return {"ok": True, "snapshot": snap}
 
 
 @app.delete("/api/compare/snapshots/{snap_id}")
@@ -1147,6 +1335,7 @@ def api_ai_config_save(req: AiConfigSaveRequest) -> dict[str, Any]:
         model=req.model,
         api_key=req.api_key,
         keep_existing_key=req.keep_existing_key,
+        model_context_window=req.model_context_window,
         reasoning_effort=req.reasoning_effort,
     )
 
@@ -1154,6 +1343,12 @@ def api_ai_config_save(req: AiConfigSaveRequest) -> dict[str, Any]:
 @app.delete("/api/ai/config")
 def api_ai_config_clear() -> dict[str, Any]:
     return credential_store.clear()
+
+
+@app.post("/api/ai/models")
+async def api_ai_models(req: AiModelsRequest) -> dict[str, Any]:
+    eff_base, eff_key, _ = credential_store.resolve_runtime_credentials(req.api_base, req.api_key, None)
+    return await run_in_threadpool(harness.list_models, eff_base, eff_key)
 
 
 @app.post("/api/ai/test")
@@ -1584,6 +1779,27 @@ def api_zemax_connect(req: ZemaxConnectRequest) -> dict[str, Any]:
         raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
+class ZemaxRecoveryRequest(BaseModel):
+    baseline: BenchSpec
+    confirm: bool = Field(strict=True)
+
+
+@app.post("/api/zemax/recover-dirty")
+def api_zemax_recover_dirty(req: ZemaxRecoveryRequest) -> dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="请明确确认恢复基线")
+    try:
+        if zemax_service.tx_status["status"] != "DIRTY":
+            raise ValueError("当前没有待恢复的 DIRTY 事务")
+        tx = zemax_service.recover_dirty(req.baseline)
+        if (tx["status"] != "COMPLETED" or not tx["baseline_digest"]
+                or tx["post_digest"] != tx["baseline_digest"]):
+            raise ValueError("基线尚未通过回读验证")
+        return dict(zemax_service.status(), tx_status=tx)
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/zemax/disconnect")
 def api_zemax_disconnect() -> dict[str, Any]:
     return zemax_service.disconnect()
@@ -1602,7 +1818,7 @@ def api_zemax_sync_bench(spec: BenchSpec) -> dict[str, Any]:
 async def api_zemax_load_file(file: UploadFile = File(...)) -> dict[str, Any]:
     try:
         raw = await _read_upload_bounded(file, 16 * 1024 * 1024, "Zemax 镜头文件")
-        return zemax_service.load_uploaded_file(file.filename or "lens.zmx", raw)
+        return await run_in_threadpool(zemax_service.load_uploaded_file, file.filename or "lens.zmx", raw)
     except HTTPException:
         raise
     except Exception as exc:

@@ -339,57 +339,16 @@ def detect_local_zemax() -> dict[str, Any]:
     Only checks filesystem paths and Windows registry metadata — never imports
     `pythonnet` or loads any .NET/OpticStudio DLLs.
     """
-    candidates: list[Path] = []
-    env_dir = os.environ.get("ZEMAX_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir) / "ZOSAPI_NetHelper.dll")
+    from .zemax_worker import _find_nethelper_candidates
 
-    candidates.append(
-        Path.home() / "Documents" / "Zemax" / "ZOS-API" / "Libraries" / "ZOSAPI_NetHelper.dll"
-    )
-
-    if os.name == "nt":
-        try:
-            import winreg
-
-            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-                try:
-                    with winreg.OpenKey(hive, r"Software\Zemax") as key:
-                        zroot, _ = winreg.QueryValueEx(key, "ZemaxRoot")
-                        if zroot:
-                            candidates.append(Path(zroot) / "ZOS-API" / "Libraries" / "ZOSAPI_NetHelper.dll")
-                except OSError:
-                    pass
-        except Exception:
-            pass
-
-        for base in (Path(r"C:\Program Files"), Path(r"D:\zemax"), Path(r"C:\Zemax")):
-            if base.exists():
-                candidates.append(base / "ZOSAPI_NetHelper.dll")
-                if base.name.lower() == "program files":
-                    try:
-                        for child in base.iterdir():
-                            lname = child.name.lower()
-                            if child.is_dir() and ("zemax" in lname or "opticstudio" in lname):
-                                candidates.append(child / "ZOSAPI_NetHelper.dll")
-                    except OSError:
-                        pass
-
-    seen: set[str] = set()
-    for p in candidates:
-        key = str(p).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if p.exists():
-                return {
-                    "installed": True,
-                    "detected_path": str(p.parent),
-                    "reason": f"已检测到 ZOS-API 库：{p.parent}",
-                }
-        except OSError:
-            continue
+    candidates = _find_nethelper_candidates()
+    if candidates:
+        directory = str(candidates[0].parent)
+        return {
+            "installed": True,
+            "detected_path": directory,
+            "reason": f"已检测到 ZOS-API 库：{directory}",
+        }
 
     return {
         "installed": False,
