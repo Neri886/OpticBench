@@ -7871,10 +7871,11 @@ function renderZemaxPopSlice(idx) {
 function exportZemaxPopCsv() {
   const res = zemaxState.popResult;
   if (!res || !res.planes || !res.planes.length) return;
-  const header = ["plane_index", "z_offset_mm", "thickness_mm", "ok", "box_um", "dx_um", "peak", "fwhm_x_um", "fwhm_y_um", "sidelobe_ratio", "ring_count", "beam_width_x_um", "total_power_est"];
+  const header = ["plane_index", "z_offset_mm", "thickness_mm", "ok", "box_um", "dx_um", "peak", "fwhm_x_um", "fwhm_y_um", "sidelobe_ratio", "ring_count", "beam_width_x_um", "total_power_est", "working_distance_mm", "data_type"];
   const rows = [header.join(",")];
   res.planes.forEach(p => {
-    rows.push(header.map(k => (p[k] == null ? "" : p[k])).join(","));
+    const row = { ...p, plane_index: p.plane_index ?? p.index, data_type: res.config?.data_type };
+    rows.push(header.map(k => (row[k] == null ? "" : row[k])).join(","));
   });
   const blob = new Blob(["\ufeff" + rows.join("\n")], { type: "text/csv;charset=utf-8;" });
   const a = document.createElement("a");
