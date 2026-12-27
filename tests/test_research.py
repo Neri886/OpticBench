@@ -75,9 +75,9 @@ class ResearchTests(unittest.TestCase):
         )
         self.kernel = HarnessKernel(self.services)
         mount_builtin_plugins(self.kernel, self.root)
-        self.capture = self.enterContext(
-            patch.object(broker, "capture", side_effect=capture)
-        )
+        patcher = patch.object(broker, "capture", side_effect=capture)
+        self.capture = patcher.start()
+        self.addCleanup(patcher.stop)
         self.start()
 
     def start(self, **kw):
