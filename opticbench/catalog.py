@@ -602,42 +602,77 @@ class CatalogDB:
             params.extend([qpat, qpat, qpat])
 
         where_sql = " AND ".join(clauses)
-        # Rank by closeness to target EFL and target diameter
+        # Rank exact part_no matches first, then closeness to target EFL and target diameter
         score_parts = []
         score_params: list[Any] = []
+        if query:
+            q_upper = query.strip().upper()
+            score_parts.append("CASE WHEN UPPER(part_no) = ? THEN 0 WHEN UPPER(part_no) LIKE ? THEN 1 ELSE 2 END")
+            score_params.extend([q_upper, f"{q_upper}%"])
+        closeness_parts = []
         if target_efl_mm is not None:
             denom = max(abs(target_efl_mm), 1.0)
-            score_parts.append(f"ABS(COALESCE(efl_mm, 1e9) - ?) / {denom}")
+            closeness_parts.append(f"ABS(COALESCE(efl_mm, 1e9) - ?) / {denom}")
             score_params.append(target_efl_mm)
         if target_dia_mm is not None:
             denom = max(abs(target_dia_mm), 1.0)
-            score_parts.append(f"0.6 * ABS(COALESCE(diameter_mm, 1e9) - ?) / {denom}")
+            closeness_parts.append(f"0.6 * ABS(COALESCE(diameter_mm, 1e9) - ?) / {denom}")
             score_params.append(target_dia_mm)
-        order_sql = " + ".join(score_parts) if score_parts else "vendor, part_no"
+        if closeness_parts:
+            score_parts.append(" + ".join(closeness_parts))
+        order_sql = ", ".join(score_parts) if score_parts else "vendor, part_no"
 
         sql = f"SELECT * FROM lenses WHERE {where_sql} ORDER BY {order_sql} LIMIT ?"
         with self._connect() as conn:
             rows = conn.execute(sql, params + score_params + [limit]).fetchall()
             # Smart token fallback when LLM passes descriptive multi-word query like "2 degree axicon 25.4"
+            # CRITICAL: if query contains an explicit part-number token (e.g. "Thorlabs XYZ-9999" or "CL20650"),
+            # require matching that part token rather than falling back to unrelated vendor/category hits.
             if not rows and query:
-                stop_words = {"DEGREE", "DEG", "MM", "UM", "NM", "LENS", "AXICON", "OPTICAL", "PLANO", "CONVEX", "锥镜", "轴锥镜", "透镜", "平凸"}
-                tokens = [
-                    t.strip("°()[].,;")
+                stop_words = {
+                    "DEGREE", "DEG", "MM", "UM", "NM", "INCH", "LENS", "AXICON", "OPTICAL",
+                    "PLANO", "CONVEX", "CONCAVE", "ACHROMAT", "DOUBLET", "SINGLET", "MIRROR",
+                    "锥镜", "轴锥镜", "透镜", "平凸", "双胶合", "消色差",
+                }
+                raw_tokens = [
+                    t.strip("°()[].,;:\"'Ø∅")
                     for t in re.split(r"[\s,;/]+", query.strip().upper())
-                    if t.strip("°()[].,;") and t.strip("°()[].,;") not in stop_words
+                    if t.strip("°()[].,;:\"'Ø∅")
+                ]
+                tokens = [t for t in raw_tokens if t not in stop_words]
+                spec_or_glass_like = re.compile(
+                    r"^(?:\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?(?:MM|UM|NM|DEG|INCH|IN)|"
+                    r"F=?\d+(?:\.\d+)?(?:MM)?|"
+                    r"(?:N-|S-|H-|L-|D-)?(?:BK7|K5|K9L|SK\d+|SSK\d+|SF\d+(?:HT)?|F\d+(?:HT)?|BAK\d+|BAF\d+|LAK\d+|LAF\d+|LASF\d+|BSL\d+|TIM\d+|TIH\d+|LAH\d+|LAL\d+|ZK\d+M?|ZF\d+A?)|"
+                    r"UVFS|FS|CAF2|MGF2|ZNSE|SIO2|AL2O3|B270)$"
+                )
+                part_tokens = [
+                    t for t in tokens
+                    if not spec_or_glass_like.fullmatch(t)
+                    and re.fullmatch(r"(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*\d)[A-Z0-9-]{3,}", t)
                 ]
                 base_clauses = clauses[:-1]  # drop literal query clause
                 base_params = params[:-3]
-                if tokens:
-                    or_parts = []
+                if part_tokens:
+                    and_parts = []
                     tok_params: list[Any] = []
-                    for tok in tokens[:5]:
+                    for tok in part_tokens[:3]:
                         pat = f"%{tok}%"
-                        or_parts.append("(UPPER(part_no) LIKE ? OR UPPER(name) LIKE ? OR UPPER(vendor) LIKE ?)")
-                        tok_params.extend([pat, pat, pat])
-                    fb_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses + ['(' + ' OR '.join(or_parts) + ')'])} ORDER BY {order_sql} LIMIT ?"
+                        and_parts.append("(UPPER(part_no) LIKE ? OR UPPER(name) LIKE ?)")
+                        tok_params.extend([pat, pat])
+                    fb_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses + and_parts)} ORDER BY {order_sql} LIMIT ?"
                     rows = conn.execute(fb_sql, base_params + tok_params + score_params + [limit]).fetchall()
-                if not rows and category and category != "all":
-                    cat_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses)} ORDER BY {order_sql} LIMIT ?"
-                    rows = conn.execute(cat_sql, base_params + score_params + [limit]).fetchall()
+                else:
+                    if tokens:
+                        or_parts = []
+                        tok_params = []
+                        for tok in tokens[:5]:
+                            pat = f"%{tok}%"
+                            or_parts.append("(UPPER(part_no) LIKE ? OR UPPER(name) LIKE ? OR UPPER(vendor) LIKE ?)")
+                            tok_params.extend([pat, pat, pat])
+                        fb_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses + ['(' + ' OR '.join(or_parts) + ')'])} ORDER BY {order_sql} LIMIT ?"
+                        rows = conn.execute(fb_sql, base_params + tok_params + score_params + [limit]).fetchall()
+                    if not rows and category and category != "all":
+                        cat_sql = f"SELECT * FROM lenses WHERE {' AND '.join(base_clauses)} ORDER BY {order_sql} LIMIT ?"
+                        rows = conn.execute(cat_sql, base_params + score_params + [limit]).fetchall()
         return [self.row_to_item(r) for r in rows]

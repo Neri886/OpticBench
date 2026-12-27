@@ -31,16 +31,53 @@ BUILTIN_MATERIALS = {
 
 GLASS_ALIASES = {
     "FUSED SILICA": "SILICA",
+    "FUSED_SILICA": "SILICA",
+    "FUSED-SILICA": "SILICA",
     "FSILICA": "SILICA",
     "F_SILICA": "SILICA",
     "SIO2": "SILICA",
     "UVFS": "SILICA",
+    "QUARTZ": "SILICA",
+    "FUSED QUARTZ": "SILICA",
+    "FUSED_QUARTZ": "SILICA",
     "CORNING 7980": "SILICA",
+    "CORNING7980": "SILICA",
+    "C79-80": "SILICA",
     "JGS1": "SILICA",
     "JGS2": "SILICA",
     "JGS3": "SILICA",
+    "熔石英": "SILICA",
+    "熔融石英": "SILICA",
+    "石英": "SILICA",
+    "石英玻璃": "SILICA",
+    "NBK7": "N-BK7",
     "FEP": "ideal(1.344)",
     "PBS": "WATER",
+    "水": "WATER",
+    "纯水": "WATER",
+    "去离子水": "WATER",
+    "超纯水": "WATER",
+    "蒸馏水": "WATER",
+    "生理盐水": "WATER",
+    "甘油": "GLYCEROL",
+    "丙三醇": "GLYCEROL",
+    "IMMERSION OIL": "IMMOIL_ISO8036",
+    "IMMERSION_OIL": "IMMOIL_ISO8036",
+    "镜油": "IMMOIL_ISO8036",
+    "浸油": "IMMOIL_ISO8036",
+    "香柏油": "IMMOIL_ISO8036",
+    "ACRYLIC": "PMMA",
+    "亚克力": "PMMA",
+    "有机玻璃": "PMMA",
+    "聚苯乙烯": "POLYSTYR",
+    "聚碳酸酯": "POLYCARB",
+    "AL2O3": "SAPPHIRE",
+    "蓝宝石": "SAPPHIRE",
+    "氟化钙": "CAF2",
+    "氟化镁": "MGF2",
+    "硒化锌": "ZNSE",
+    "硅": "SILICON",
+    "锗": "GERMANIUM",
 }
 
 KNOWN_CATALOGS = {
@@ -70,8 +107,8 @@ def normalize_material(
 ) -> str | None:
     if material is None:
         return None
-    m = material.strip()
-    if not m or m.upper() == "AIR":
+    m = " ".join(str(material).strip().split())
+    if not m or m.upper() == "AIR" or m == "空气":
         return None
     if m.lower() == "custom":
         if custom_nd is None or custom_nd < 1.0 or custom_nd > 5.0:

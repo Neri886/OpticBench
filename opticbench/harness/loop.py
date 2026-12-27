@@ -68,7 +68,16 @@ def strip_json_block(text: str) -> str:
 
 def _summarize_tool_result(tool_name: str, res: dict[str, Any]) -> str:
     if not res.get("ok"):
-        raw_err = str(res.get("error") or res.get("stderr") or "未知错误").strip()
+        raw_err = str(res.get("error") or res.get("stderr") or "").strip()
+        if not raw_err and isinstance(res.get("failures"), list) and res["failures"]:
+            raw_err = "; ".join(str(x) for x in res["failures"][:3])
+        if not raw_err:
+            raw_err = str(
+                res.get("unresolved_objections")
+                or (res.get("verdict") or {}).get("review")
+                or ""
+            ).strip()
+        raw_err = raw_err or "未知错误"
         first_line = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), "未知错误")
         return f"失败：{first_line[:160]}"
     if tool_name == "search_catalog":
@@ -111,6 +120,10 @@ def _summarize_tool_result(tool_name: str, res: dict[str, Any]) -> str:
         effl = s.get("effl_mm", res.get("effl_mm"))
         rms = s.get("rms_spot_um", res.get("rms_spot_um"))
         return f"EFFL={effl}mm, RMS={rms}µm"
+    if tool_name == "run_chromatic_analysis":
+        rng = res.get("range_nm") or []
+        nw = res.get("num_waves", 0)
+        return f"色差分析 {rng[0]:g}-{rng[1]:g}nm ({nw}点)" if len(rng) == 2 else f"色差分析完成 ({nw}点)"
     if tool_name == "run_parameter_sweep":
         return f"扫描完成（{res.get('engine_used', '')}, {res.get('ok_points', 0)} 点）"
     if tool_name == "inspect_metric_rules":

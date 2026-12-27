@@ -37,7 +37,12 @@ def summarize_tool_payload_on_write(tool_name, raw_text, spool, max_chars=4000):
         result["content"] = str(obj["content"])[:max_chars // 2]
     if tool_name == "search_tools" and isinstance(obj.get("tools"), list):
         result["matches"] = [t["name"] for t in obj["tools"][:12]]
-    priority = ("ok", "error", "summary", "metrics", "diagnostics", "artifact_ids", "datasets")
+    priority = (
+        "ok", "error", "failures", "phase", "next_action", "unresolved_objections",
+        "verdict", "summary", "metrics", "measurements", "proposals",
+        "check_summary", "diagnostics_blocking", "diagnostics",
+        "artifact_ids", "datasets",
+    )
     ids = [k for k in obj if k.endswith(("_id", "_ids"))]
     for key in dict.fromkeys((*priority, *ids, *obj)):
         if key not in obj or key in result or key == "preview":
@@ -48,7 +53,19 @@ def summarize_tool_payload_on_write(tool_name, raw_text, spool, max_chars=4000):
         elif isinstance(item, list):
             if key not in priority and not key.endswith("_ids"):
                 continue
-            item = item[:8]
+            if key in ("datasets", "measurements"):
+                compact_rows = []
+                for row in item[:16]:
+                    if isinstance(row, dict):
+                        compact_rows.append({
+                            rk: rv for rk, rv in row.items()
+                            if rk in ("dataset_id", "id", "value", "field", "wave", "metric", "edge", "max_edge", "focus_z", "status")
+                        })
+                    else:
+                        compact_rows.append(row)
+                item = compact_rows
+            else:
+                item = item[:12]
         elif isinstance(item, str):
             item = item[:350]
         if len(json.dumps({**result, key: item}, ensure_ascii=False)) < max_chars - min(400, max_chars // 4):
@@ -133,11 +150,97 @@ class ContextBuilder:
         if not delta:
             return
         if "bench_hash" in delta:
-            delta["bench"] = dict(title=spec.title, wavelengths_nm=[round(w * 1000, 1) for w in spec.source.wavelengths_um],
-                aperture_mm=spec.source.aperture_value, chamber_mode=spec.image_plane.chamber.mode,
-                auto_focus=spec.image_plane.auto_focus, distance_mm=spec.image_plane.distance_mm,
-                elements=[dict(id=e.id, name=e.name, kind=e.kind, spacing_before_mm=e.spacing_before_mm)
-                          for e in spec.elements])
+            src = spec.source
+            ip = spec.image_plane
+            ch = ip.chamber
+            waves_nm = [round(w * 1000, 1) for w in src.wavelengths_um]
+            primary_nm = waves_nm[src.primary_index] if src.primary_index < len(waves_nm) else waves_nm[0]
+            fields_view = [
+                {"x": f.x, "y": f.y, **({"weight": f.weight} if abs(f.weight - 1.0) > 1e-9 else {})}
+                for f in src.fields
+            ]
+            chamber_view: dict = {"mode": ch.mode}
+            if ch.mode == "dish_liquid":
+                wall_view: dict = {"material": ch.wall.material, "thickness_mm": ch.wall.thickness_mm}
+                if ch.wall.radius_mm is not None:
+                    wall_view["radius_mm"] = ch.wall.radius_mm
+                if abs(ch.wall.tilt_x_deg) > 1e-12 or abs(ch.wall.tilt_y_deg) > 1e-12:
+                    wall_view["tilt_x_deg"] = ch.wall.tilt_x_deg
+                    wall_view["tilt_y_deg"] = ch.wall.tilt_y_deg
+                chamber_view.update(
+                    air_gap_before_mm=ch.air_gap_before_mm,
+                    wall=wall_view,
+                    medium=ch.medium,
+                    depth_in_medium_mm=ch.depth_in_medium_mm,
+                )
+                if ch.medium.lower() == "custom":
+                    chamber_view["custom_medium_nd"] = ch.custom_medium_nd
+                    chamber_view["custom_medium_vd"] = ch.custom_medium_vd
+            elif ch.mode == "immersion":
+                chamber_view.update(medium=ch.medium, depth_in_medium_mm=ch.depth_in_medium_mm)
+                if ch.medium.lower() == "custom":
+                    chamber_view["custom_medium_nd"] = ch.custom_medium_nd
+                    chamber_view["custom_medium_vd"] = ch.custom_medium_vd
+
+            el_views = []
+            for idx, e in enumerate(spec.elements):
+                ev: dict = {
+                    "index": idx,
+                    "id": e.id,
+                    "name": e.name,
+                    "kind": e.kind,
+                    "spacing_before_mm": e.spacing_before_mm,
+                    "flipped": bool(e.flipped),
+                }
+                if e.bypassed:
+                    ev["bypassed"] = True
+                if e.is_stop:
+                    ev["is_stop"] = True
+                if e.clear_semi_dia_mm is not None:
+                    ev["clear_semi_dia_mm"] = e.clear_semi_dia_mm
+                if e.catalog_ref is not None:
+                    ev["part_no"] = e.catalog_ref.part_no
+                    ev["vendor"] = e.catalog_ref.vendor
+                    if e.catalog_ref.catalog_efl_mm is not None:
+                        ev["catalog_efl_mm"] = e.catalog_ref.catalog_efl_mm
+                if e.pose.is_nonzero():
+                    ev["pose"] = {
+                        k: v for k, v in e.pose.model_dump().items()
+                        if k in ("order", "pivot") or (isinstance(v, (int, float)) and abs(v) > 1e-12)
+                    }
+                if e.params:
+                    ev["params"] = {
+                        k: v for k, v in e.params.items()
+                        if not isinstance(v, (dict, list)) and len(str(v)) < 80
+                    }
+                el_views.append(ev)
+
+            bench_view: dict = dict(
+                title=spec.title,
+                wavelengths_nm=waves_nm,
+                primary_wave_nm=primary_nm,
+                aperture_type=src.aperture_type,
+                aperture_value=src.aperture_value,
+                object_distance_mm=src.object_distance_mm,
+                field_type=src.field_type,
+                fields=fields_view,
+                auto_focus=ip.auto_focus,
+                distance_mm=ip.distance_mm,
+                chamber=chamber_view,
+                elements=el_views,
+            )
+            if src.apodization_type != "uniform" or src.apodization_factor > 0:
+                bench_view["apodization"] = {
+                    "type": src.apodization_type,
+                    "factor": src.apodization_factor,
+                }
+            if src.afocal_image:
+                bench_view["afocal_image"] = True
+            if src.telecentric:
+                bench_view["telecentric"] = True
+            if src.ray_aim != "off":
+                bench_view["ray_aim"] = src.ray_aim
+            delta["bench"] = bench_view
             if ctx.research_mode:
                 delta["parameters"] = spec.model_dump_json()[:12000]
         if not self._state:

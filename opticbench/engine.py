@@ -1093,6 +1093,7 @@ class SimulationService:
                 or req.axis1.param.startswith("wall.tilt")
                 or (req.axis2 is not None and (req.axis2.param.startswith("pose.") or req.axis2.param.startswith("wall.tilt")))
             )
+            locked_focus: dict[str, Any] | None = None
             if base_spec.image_plane.auto_focus and sweep_introduces_cb:
                 nom_bfl: float | None = None
                 if active_engine == "zemax":
@@ -1147,8 +1148,10 @@ class SimulationService:
                     base_spec.image_plane.auto_focus = False
                     if base_spec.image_plane.chamber.mode == "air":
                         base_spec.image_plane.distance_mm = nom_bfl
+                        locked_focus = {"param": "image_plane.distance_mm", "value_mm": round(float(nom_bfl), 5)}
                     else:
                         base_spec.image_plane.chamber.depth_in_medium_mm = nom_bfl
+                        locked_focus = {"param": "chamber.depth_in_medium_mm", "value_mm": round(float(nom_bfl), 5)}
 
             evidences: list[str] = []
             point_errors: list[str] = []
@@ -1251,6 +1254,7 @@ class SimulationService:
                     "engine_used": active_engine,
                     "axis1": req.axis1.model_dump(),
                     "nominal_x": read_axis_value(base_spec, req.axis1),
+                    "locked_focus": locked_focus,
                     "x": vals1,
                     "metrics": series,
                     "ok_points": ok_points,
@@ -1327,6 +1331,7 @@ class SimulationService:
                     "axis2": req.axis2.model_dump(),
                     "nominal_x": read_axis_value(base_spec, req.axis1),
                     "nominal_y": read_axis_value(base_spec, req.axis2),
+                    "locked_focus": locked_focus,
                     "x": vals1,
                     "y": vals2,
                     "metrics": grids,

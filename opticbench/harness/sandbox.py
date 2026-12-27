@@ -337,7 +337,7 @@ def _optical_scope(scope, handles):
             return dict(ok=False, budget_exceeded=True, error=str(exc) or "IPC budget exhausted")
 
     scope.update(get_parameter_space=lambda: call("get_parameter_space"),
-                 trace_fast=lambda overrides: call("trace_fast", overrides),
+                 trace_fast=lambda overrides=None: call("trace_fast", {} if overrides is None else overrides),
                  trace_fast_batch=lambda candidates: call("trace_fast_batch", candidates),
                  read_dataset=lambda name, start=None, stop=None: call("read_dataset", name, start, stop),
                  emit_candidate=lambda candidate: call("emit_candidate", candidate))

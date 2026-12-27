@@ -23,7 +23,7 @@ z_mm 为相对固定像面距离的偏移，强制关闭自动对焦。不要把
 新课题用 action=start，提交 contract，说明容差、边缘能量上限依据。一次只研究一个参数和一个指标。goal 默认为 trend；用户要求寻优时才用 min/max。移动元件间距默认连后组一起，固定最后面到探测器距离，fixed_detector=true 则联动补偿像距。逐点重新调焦另建 focus=best_z_min 或 best_z_max，返回 through_focus（各z指标列表）和对应极值metric，真实场必须包围唯一极值。改约定用 parent_id 新建。已有 published 方法可 inspect，核对适用域后在新实验复用代码，不继承结论。
 内置 reference=sidelobe_ratio 表示径向第一旁瓣峰值强度/中心峰值强度；专用四场为中心 Bessel J0²、偏心 Airy、单调高斯、常数场。后两者必须返回 RESULT={'valid':False}，严禁编造回退数值。
 必须指定 reference：variance_x/second_moment_x/centroid_x/sigma_x/fwhm_x/peak 表示对应解析参考，单位用微米及其幂。也可选 custom，给 reference_basis 推导和 reference_values 三个独立参考答案（不可测为 null），不要用被测程序自证。合成场按约定 z 各面相同，x,y=-32:0.5:31.5 µm；除 sidelobe_ratio 外依次为峰值1中心(0,0)σ=2和峰值2中心(3,0)σ=3的二维圆高斯 exp(-r²/(2σ²))，以及常数1。无半高边界、无极小值等不可测场必须返回 RESULT={'valid':False}。轴向长度设置 boundary_required，找到两端才返回 bounded=True。
-默认从单点小样本出发。每组场波单z至少约25面含验证和预留；按组数与z数增加 plane_budget，最高512。建议合理控制开销。判断收敛，区间边缘截断或漂移时用新修订扩窗、加密，不放宽阈值迁就结果。
+默认从单点小样本出发。先用 fast_rail_trace 核对真实焦面位置再定 axis 与视窗；LensBench 后端 pupil 须为 32 或 64（validate 加密复核需 2×pupil ≤ 128），且 DATA['intensity'] 尺寸可能为 (pixels+1, pixels+1)，脚本须按 F.shape 动态读取。注意 Huygens 网格周期别名 λ·f·pupil/D，避免 window 扩窗（2×pixels×pitch_um）跨入别名区导致边缘能量暴涨。每组场波单z至少约25面含验证和预留；按组数与z数增加 plane_budget，最高512。建议合理控制开销。判断收敛，区间边缘截断或漂移时用新修订扩窗、加密，不放宽阈值迁就结果。
 2. collect_optical_dataset 先采单点，返回每个视场、波长的数据 ID。用 run_python_calc 传
 experiment_id、dataset_ids、code。每个数据集单独执行相同脚本，DATA 是只读字典（必须用下标 DATA['intensity'] 等，不能用属性访问）：
 intensity[z,y,x], x_um, y_um, z_mm。RESULT={'metric':标量,'diagnostics':简短说明,'next_candidates':[数值]}。
@@ -656,8 +656,44 @@ def verify(run, root, s, value, claim=None):
             event["claim_id"] = row.claim_id
             s.pop("verdict", None)
         s.update(phase="inconclusive", frozen=False)
+        check_summary = []
+        for grp in groups:
+            if not grp:
+                continue
+            b0 = grp.get("base") or next(iter(grp.values()))
+            check_summary.append({
+                "value": b0.get("value"),
+                "field": b0.get("field"),
+                "wave": b0.get("wave"),
+                "tags": {
+                    t: {
+                        "metric": round(float(r["metric"]), 5) if isinstance(r.get("metric"), (int, float)) else None,
+                        "edge": round(float(r["edge"]), 5) if isinstance(r.get("edge"), (int, float)) else None,
+                    }
+                    for t, r in grp.items()
+                },
+            })
+        diagnostics_blocking = []
+        for rname, payload in reports.items():
+            rep = payload.get("report") or {}
+            if rep.get("blocking_codes"):
+                rm = rep.get("metrics") or {}
+                ds_obj = s["datasets"].get(payload.get("dataset_id") or "") or {}
+                diagnostics_blocking.append({
+                    "tag": ds_obj.get("variant") or rname,
+                    "value": ds_obj.get("value"),
+                    "blocking_codes": rep.get("blocking_codes"),
+                    "boundary_energy_fraction": round(float(rm["boundary_energy_fraction"]), 5) if isinstance(rm.get("boundary_energy_fraction"), (int, float)) else None,
+                    "r50_um": round(float(rm["r50_um"]), 3) if isinstance(rm.get("r50_um"), (int, float)) else None,
+                    "r90_um": round(float(rm["r90_um"]), 3) if isinstance(rm.get("r90_um"), (int, float)) else None,
+                })
         return dict(
-            ok=False, failures=failures[:10], checks=groups[:1], effects=effects
+            ok=False,
+            failures=failures[:10],
+            check_summary=check_summary[:8],
+            diagnostics_blocking=diagnostics_blocking[:8],
+            checks=groups[:1],
+            effects=effects,
         )
     if not final:
         _freeze(run, root, s)
