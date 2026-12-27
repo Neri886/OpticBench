@@ -82,11 +82,23 @@ class OpticalCapabilityBroker:
                 row["f_mm"] = focal_length_mm(e)
                 row["bounds"]["f_mm"] = [[-1e6, -1e-6], [1e-6, 1e6]]
             elements.append(row)
-        return dict(elements=elements, image_plane=dict(distance_mm=self.spec.image_plane.distance_mm,
-                                                       bounds=[0, 1e6]), wavelengths_um=src.wavelengths_um,
-                    aperture=dict(type=src.aperture_type, value=src.aperture_value))
+        example = dict(image_distance_mm=self.spec.image_plane.distance_mm)
+        if elements:
+            example[elements[-1]["id"]] = dict(spacing_before_mm=elements[-1]["spacing_before_mm"])
+        return dict(
+            elements=elements,
+            image_plane=dict(distance_mm=self.spec.image_plane.distance_mm, bounds=[0, 1e6]),
+            object_distance_mm=src.object_distance_mm,
+            field_type=src.field_type,
+            fields=[dict(x=f.x, y=f.y) for f in src.fields],
+            wavelengths_um=src.wavelengths_um,
+            aperture=dict(type=src.aperture_type, value=src.aperture_value),
+            override_example=example,
+        )
 
     def _trial(self, overrides):
+        if overrides is None:
+            overrides = {}
         if not isinstance(overrides, dict):
             raise ValueError("Expected overrides object")
         spec = self.spec.model_copy(deep=True)
@@ -99,6 +111,14 @@ class OpticalCapabilityBroker:
         for k, v in overrides.items():
             if k == "image_distance_mm":
                 spec.image_plane.distance_mm = _number(v, 0)
+            elif k == "object_distance_mm":
+                if v == "inf":
+                    spec.source.object_distance_mm = "inf"
+                else:
+                    spec.source.object_distance_mm = _number(v, 1e-6)
+            elif k == "field_index":
+                if type(v) is not int or not 0 <= v < len(spec.source.fields):
+                    raise ValueError("Invalid field_index")
             elif k != "elements":
                 items.append(dict(v, id=k))
         lookup = {e.id: e for e in spec.elements}
@@ -147,7 +167,8 @@ class OpticalCapabilityBroker:
         if time.monotonic() >= self.deadline:
             raise IPCBudgetError("Deadline exceeded")
         spec = self._trial(item)
-        trace = fast_trace_bench(spec, num_rays=self.rays_per_candidate)
+        fi = int(item.get("field_index", 0)) if isinstance(item, dict) else 0
+        trace = fast_trace_bench(spec, num_rays=self.rays_per_candidate, field_index=fi)
         d = trace["diagnostics"]
         initial, relay = d.get("initial_bessel", {}), d.get("relayed_bessel", {})
         ys = []
@@ -162,9 +183,14 @@ class OpticalCapabilityBroker:
                        relay_bessel_length_mm=relay.get("span_mm"), relay_start_mm=relay.get("z_start_mm"),
                        relay_end_mm=relay.get("z_end_mm"), vignetted_count=d["vignetted_count"],
                        lost_rays=d["vignetted_count"], element_count=len(spec.elements), surface_count=self.surfaces,
+                       exit_beam_dia_mm=d.get("exit_beam_dia_mm"), image_beam_dia_mm=d.get("image_beam_dia_mm"),
+                       exit_divergence_mrad=d.get("exit_divergence_mrad"),
+                       chief_ray_image_y_mm=d.get("chief_ray_image_y_mm"),
+                       real_magnification=d.get("real_magnification"),
+                       angular_magnification=d.get("angular_magnification"),
                        rms_radius_mm=math.sqrt(sum((y-center)**2 for y in ys)/len(ys)) if ys else None,
                        spot_radius_mm=max((abs(y-center) for y in ys), default=None))
-        result = {k: v for k, v in metrics.items() if v is not None and math.isfinite(v)}
+        result = {k: v for k, v in metrics.items() if v is not None and type(v) in (int, float) and math.isfinite(v)}
         if self.exposure_sink:
             self.exposure_sink(spec, result, self.rays_per_candidate)
         return result

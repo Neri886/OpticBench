@@ -36,13 +36,52 @@ _SELLMEIER = {
     # CDGM optical glass catalog: use its dispersion, not the nearest Schott equivalent.
     "H-K9L": (.302, 2.325, (.614555251, .0145987884, .656775017, .00287769588, 1.02699346, 107.653051)),
     "H-ZF52": (.4047, 2.325, (.409982615, .0621421199, 2.37517176, 185.055134, 1.83913582, .0136093459)),
-    # Malitson (silica and CaF2); Connolly et al. (ZnSe).
+    # Malitson (silica, CaF2, sapphire); Dodge (MgF2); Li (LiF); Salzberg & Villa (Si); Connolly et al. (ZnSe).
     "SILICA": (.21, 6.7, (.6961663, .0684043**2, .4079426, .1162414**2, .8974794, 9.896161**2)),
     "CAF2": (.23, 9.7, (.5675888, .050263605**2, .4710914, .1003909**2, 3.8484723, 34.649040**2)),
+    "SAPPHIRE": (.26, 5.5, (1.4313493, .0726631**2, .65054713, .1193242**2, 5.3414021, 18.028251**2)),
+    "MGF2": (.20, 7.0, (.48755108, .04338408**2, .39875031, .09461442**2, 2.3120353, 23.793604**2)),
+    "LIF": (.19, 6.0, (.92549, .07376**2, 6.96747, 32.79**2)),
+    "SILICON": (1.36, 11.0, (10.6684293, .301516485**2, .0030434748, 1.13475115**2, 1.54133408, 1104.0**2)),
     "ZNSE": (.54, 18.2, (4.45813734, .200859853**2, .467216334, .391371166**2, 2.89566290, 47.1362108**2)),
 }
+# Verified (nd, Vd) dispersion constants for major SCHOTT / OHARA / CDGM / HOYA / polymer catalog glasses.
+_CAUCHY_GLASSES: dict[str, tuple[float, float]] = {
+    "S-BSL7": (1.51633, 64.14), "N-SF10": (1.72828, 28.53), "SF10": (1.72825, 28.41),
+    "B270": (1.52300, 58.77), "S-TIM22": (1.64769, 33.79), "N-K5": (1.52249, 59.48),
+    "N-SK11": (1.56384, 60.80), "N-SSK8": (1.61773, 49.83), "S-LAH64": (1.78800, 47.37),
+    "N-BAK4": (1.56883, 55.98), "BAF2": (1.56970, 49.44), "L-BAL35": (1.58913, 61.15),
+    "N-SF56": (1.78470, 26.10), "F4": (1.62005, 36.36), "N-SF57": (1.84666, 23.78),
+    "N-LASF44": (1.80420, 46.50), "N-SF8": (1.68894, 31.31), "N-BAK1": (1.57250, 57.55),
+    "S-BAH11": (1.66672, 48.33), "POLYCARB": (1.58476, 27.86), "POLYSTYR": (1.59048, 30.87),
+    "E48R": (1.53052, 51.79), "N-FK5": (1.48749, 70.41), "N-PSK53A": (1.61800, 63.39),
+    "BAFN11": (1.66672, 48.42), "N-SK2": (1.60738, 56.65), "S-TIH53": (1.84666, 23.78),
+    "N-SF15": (1.69892, 30.20), "SF15": (1.69895, 30.07), "SSK4A": (1.61765, 55.14),
+    "S-LAH79": (2.00330, 28.27), "D263TECO": (1.52330, 54.52), "N-BASF64": (1.70400, 39.38),
+    "F1": (1.60342, 38.01), "SK5": (1.58913, 61.27), "N-SF66": (1.92286, 20.88),
+    "H-ZBAF52": (1.67003, 47.20), "SSKN8": (1.61772, 49.77), "N-SSK2": (1.62229, 53.27),
+    "S-LAL54": (1.65100, 56.16), "S-TIH6": (1.80518, 25.43), "S-NSL5": (1.52249, 59.84),
+    "BAF5": (1.60562, 43.89), "H-LAF10LA": (1.78800, 47.49), "TAC4": (1.73400, 51.05),
+    "S-TIH4": (1.75520, 27.51), "S-LAL8": (1.71299, 53.87), "N-LAK14": (1.69680, 55.41),
+    "H-ZF2": (1.67270, 32.17), "N-SF4": (1.75513, 27.38), "SF4": (1.75520, 27.58),
+    "H-BAK7": (1.56883, 56.04), "H-LAK2A": (1.69211, 54.54), "H-ZLAF55C": (1.83481, 42.71),
+    "H-ZF6": (1.75520, 27.53), "BALKN3": (1.51849, 60.26), "N-SF1": (1.71736, 29.62),
+    "BACD9": (1.61405, 55.12), "H-ZK3": (1.58913, 61.25), "H-ZF52A": (1.84667, 23.79),
+    "FK5": (1.48749, 70.41), "S-TIL25": (1.58144, 40.75), "S-BAL12": (1.53996, 59.46),
+    "S-NPH3": (1.95906, 17.47), "FN11": (1.62096, 36.18), "F3": (1.61659, 36.63),
+    "LASFN30": (1.80318, 46.38), "N-LAK10": (1.72003, 50.62), "D-ZK3M": (1.58913, 61.25),
+    "D-ZLAF52LA_M": (1.81000, 40.90), "D-ZLAF52LAM": (1.81000, 40.90),
+    "H-LAK54_MOLD": (1.73400, 51.47), "ECO550": (1.60265, 60.64),
+    "ECO550_E": (1.60265, 60.64), "ECO550M": (1.60265, 60.64),
+    "BD2": (2.60000, 12.00), "SF12": (1.64831, 33.84), "BAK2": (1.53996, 59.71),
+    "K3": (1.51823, 58.90), "H-ZF4": (1.72825, 28.41),
+}
 _ALIASES = {
-    **GLASS_ALIASES, "FS": "SILICA", "BK7": "N-BK7", "LAK22": "N-LAK22", "BAF10": "N-BAF10",
+    **GLASS_ALIASES,
+    "FS": "SILICA", "BK7": "N-BK7", "LAK22": "N-LAK22", "BAF10": "N-BAF10",
+    "BAFN10": "N-BAF10", "N-SF6HT": "N-SF6", "SFL6": "N-SF6", "SFL57": "N-SF57",
+    "SFL56": "N-SF56", "F2HT": "F2", "LAKN22": "N-LAK22", "LASFN9": "N-LASF9",
+    "SF8": "N-SF8", "BAK4": "N-BAK4", "SK11": "N-SK11",
 }
 # Adachi & Taguchi: real index near the ZnSe absorption edge (absorption itself is not traced).
 _ZNSE_UV = (
@@ -92,6 +131,17 @@ def glass_refractive_index(material: str | None, wave_um: float) -> tuple[float,
             w2 = (wave_um if .35 <= wave_um < lo else w)**2
             n2 = 1 + sum(bc[i] * w2 / (w2 - bc[i+1]) for i in range(0, len(bc), 2))
             return math.sqrt(n2), w != wave_um
+        if name == "GERMANIUM":
+            # Icenogle / Li (2.0-14.0 µm IR Sellmeier fit).
+            w = max(2.0, min(14.0, wave_um))
+            w2 = w * w
+            n2 = 9.28156 + 6.72880 * w2 / (w2 - 0.44105) + 0.21307 * w2 / (w2 - 3870.1)
+            return math.sqrt(n2), w != wave_um
+        if name in _CAUCHY_GLASSES:
+            nd, vd = _CAUCHY_GLASSES[name]
+            w = max(0.35, min(2.0, wave_um))
+            n = _cauchy(nd, vd, w, 0.5875618, 0.4861327, 0.6562725)
+            return (n, not (0.38 <= wave_um <= 1.2)) if math.isfinite(n) and n >= 1.0 else (nd, True)
         if name == "WATER":
             # IAPWS R9-97 at 20 °C, 998.2 kg/m³.
             w2 = (max(.2, min(2.5, wave_um)) / .589)**2
@@ -593,6 +643,46 @@ def fast_trace_bench(
     vignetted = num_rays-len(exits)
     active_els = [e for e in elements if not e.get("bypassed")]
     last_active_el = active_els[-1] if active_els else (elements[-1] if elements else None)
+    def _y_at(ray: _Ray, target_z: float) -> float | None:
+        z0, y0, dz, dy = ray
+        if abs(dz) <= _EPS:
+            return None
+        return y0 + (target_z - z0) * dy / dz
+
+    exit_beam_dia_mm: float | None = None
+    image_beam_dia_mm: float | None = None
+    exit_divergence_mrad: float | None = None
+    is_collimated: bool | None = None
+    chief_ray_image_y_mm: float | None = None
+    real_magnification: float | None = None
+    angular_magnification: float | None = None
+
+    chief_exit = exits.get(0.0)
+    if chief_exit is not None:
+        chief_y_img = _y_at(chief_exit, image_z)
+        if chief_y_img is not None and math.isfinite(chief_y_img):
+            chief_ray_image_y_mm = round(chief_y_img, 6)
+            if source.field_type == "object_height" and abs(field_y) > 1e-9:
+                real_magnification = round(chief_y_img / field_y, 6)
+        if source.field_type == "angle" and abs(field_y) > 1e-9 and abs(chief_exit[2]) > _EPS:
+            chief_out_deg = math.degrees(math.atan2(chief_exit[3], chief_exit[2] * sign))
+            angular_magnification = round(chief_out_deg / field_y, 6)
+
+    pos_marg, neg_marg = exits.get(1.0), exits.get(-1.0)
+    if pos_marg is not None and neg_marg is not None:
+        yp_last, yn_last = _y_at(pos_marg, last_z), _y_at(neg_marg, last_z)
+        if yp_last is not None and yn_last is not None:
+            exit_beam_dia_mm = round(abs(yp_last - yn_last), 6)
+        yp_img, yn_img = _y_at(pos_marg, image_z), _y_at(neg_marg, image_z)
+        if yp_img is not None and yn_img is not None:
+            image_beam_dia_mm = round(abs(yp_img - yn_img), 6)
+        if abs(pos_marg[2]) > _EPS and abs(neg_marg[2]) > _EPS:
+            ang_p = math.atan2(pos_marg[3], pos_marg[2] * sign)
+            ang_n = math.atan2(neg_marg[3], neg_marg[2] * sign)
+            # Half-angle spread between +1 and -1 marginal rays (mrad): 0 = collimated
+            exit_divergence_mrad = round(abs(ang_p - ang_n) * 500.0, 6)
+            is_collimated = (exit_divergence_mrad < 0.2) and (best is None)
+
     d = {
         "last_element_name": last_active_el["name"] if last_active_el else None,
         "last_element_z_end_mm": last_z, "image_plane_z_mm": image_z, "total_length_mm": total,
@@ -600,6 +690,13 @@ def fast_trace_bench(
         "mid_focus_z_mm": mid, "mid_wd_mm": wd_at(mid),
         "paraxial_focus_z_mm": near, "paraxial_wd_mm": wd_at(near),
         "best_focus_z_mm": best, "best_focus_wd_mm": wd_at(best),
+        "exit_beam_dia_mm": exit_beam_dia_mm,
+        "image_beam_dia_mm": image_beam_dia_mm,
+        "exit_divergence_mrad": exit_divergence_mrad,
+        "is_collimated": is_collimated,
+        "chief_ray_image_y_mm": chief_ray_image_y_mm,
+        "real_magnification": real_magnification,
+        "angular_magnification": angular_magnification,
         "has_axicon": axicon_exit is not None, "traced_count": num_rays, "vignetted_count": vignetted,
         "approx_glasses": sorted(approx),
     }

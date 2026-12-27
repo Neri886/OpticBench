@@ -104,6 +104,8 @@ BUILTIN_COMPARE_METRICS: tuple[dict[str, Any], ...] = (
      "group": "imaging", "source": "analysis", "key": "opd_pv_waves", "default_imaging": False},
     {"id": "strehl", "label": "斯特利尔率 (Strehl)", "unit": "",
      "group": "imaging", "source": "analysis", "key": "strehl", "default_imaging": True},
+    {"id": "chromatic_shift_pv_um", "label": "多波长色焦移范围", "unit": "µm",
+     "group": "imaging", "source": "analysis", "key": "chromatic_shift_pv_um", "default_imaging": False},
 )
 
 _BUILTIN_BY_ID: dict[str, dict[str, Any]] = {m["id"]: m for m in BUILTIN_COMPARE_METRICS}
@@ -584,6 +586,13 @@ def _resolve_selected_metrics(
         has_bessel = _summary_has_bessel_or_wave(sa) or _summary_has_bessel_or_wave(sb)
         base_ids = _DEFAULT_BESSEL_IDS if has_bessel else _DEFAULT_IMAGING_IDS
         specs = [_BUILTIN_BY_ID[mid] for mid in base_ids]
+        if not has_bessel:
+            chr_spec = _BUILTIN_BY_ID.get("chromatic_shift_pv_um")
+            if chr_spec and (
+                _extract_builtin_value(sa, chr_spec) is not None
+                or _extract_builtin_value(sb, chr_spec) is not None
+            ):
+                specs.append(chr_spec)
         # Always append any custom / AI-written metrics present on either snapshot.
         specs.extend(custom_specs.values())
         return specs

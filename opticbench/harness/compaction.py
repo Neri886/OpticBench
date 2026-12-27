@@ -139,7 +139,7 @@ class ToolSpool:
 
     def read(self, spool_id, offset=0, limit=4000):
         if offset < 0 or not 1 <= limit <= 4000:
-            raise ValueError("Invalid spool range")
+            raise ValueError(f"Invalid spool range: offset={offset}, limit={limit} (require offset>=0 and 1<=limit<=4000)")
         text = self.text(spool_id)
         return dict(ok=True, spool_id=spool_id, offset=offset, total_chars=len(text),
                     content=text[offset:offset + limit])

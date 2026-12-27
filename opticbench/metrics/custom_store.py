@@ -60,6 +60,16 @@ def validate_recipe_safety(recipe: CustomMetricRecipe, known_metric_ids: set[str
         tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)
         if not tokens:
             raise ValueError("lb calc 表达式必须包含至少一个合法光学操作数")
+        unsupported_hints = {
+            "BFL": "lb calc 不支持 BFL()，请改用 source_kind='formula' 直接引用内置指标 bfl_mm",
+            "FNO": "lb calc 不支持 FNO()，请改用 WFNO() 或 formula 引用内置指标",
+            "ENPD": "lb calc 不支持 ENPD()，请用光源入瞳或 formula 计算",
+            "REAZ": "lb calc 不支持 REAZ()，请改用 REAX()/REAY() 或 TOTR()",
+        }
+        for t in tokens:
+            tu = t.upper()
+            if tu in unsupported_hints and re.search(rf"\b{re.escape(t)}\s*\(", expr):
+                raise ValueError(unsupported_hints[tu])
         unknown = [t for t in tokens if t not in ALLOWED_CALC_IDENTS and t.upper() not in ALLOWED_CALC_IDENTS
                    and not re.fullmatch(r"[RTK]\d+", t)]
         if unknown:

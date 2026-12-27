@@ -83,6 +83,10 @@ class Contract(BaseModel):
                 )
             if self.input_width_mm <= 2 * self.waist_mm:
                 raise ValueError("入射窗口过小")
+        if self.backend == "lensbench" and self.pupil > 64:
+            raise ValueError(
+                "LensBench 后端 pupil 上限为 64（validate 加密复核需 2×pupil ≤ 128），请将 pupil 设为 32 或 64"
+            )
         if self.min_ray_fraction and not self.ray_rings:
             raise ValueError("须启用光线采样")
         if self.reference == "custom" and (

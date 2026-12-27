@@ -9,7 +9,7 @@ tools: ["search_catalog", "web_search_optics", "web_fetch_page", "download_and_i
 
 当用户提到的镜头型号在本地元件库未命中时，严格执行以下步骤：
 
-1. **先查本地库**：调用 `search_catalog(q=<型号>)` 确认确实缺失，避免重复下载。
+1. **先查本地库**：调用 `search_catalog(query=<型号>)` 确认确实缺失，避免重复下载。
 2. **联网检索**：调用 `web_search_optics(query="<厂商> <型号> Zemax zmx")` 获取厂商官方页面与 `.zmx` / `.zmf` / `.zip` 链接。
 3. **优先直接下载精确处方**：
    - 若搜索结果中包含 `.zmx`、`.zmf`、`.zip` 或厂商产品页（如 Thorlabs/Edmund），直接调用 `download_and_import_lens(url=..., vendor=..., part_no=...)`，它会自动追踪页面中的 Zemax 模型并永久写入本地 `catalog.sqlite`。

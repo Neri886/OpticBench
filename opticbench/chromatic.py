@@ -459,9 +459,12 @@ def run_chromatic_analysis(
                 calls.append(("calc", {"expr": expr}))
                 tags.append(("effl", None))
             if need_bfl:
-                expr = f"BFL(wave=2:{k_len + 1})" if k_len > 1 else "BFL(wave=2)"
-                calls.append(("calc", {"expr": expr}))
-                tags.append(("bfl", None))
+                # lb.exe calc does not expose BFL(); compute exact paraxial BFL(λ) via py=0.001 ray crossing
+                calls.append(("ray", {"hx": 0.0, "hy": 0.0, "px": 0.0, "py": 0.0, "wave": ref_um, "detail": "full"}))
+                tags.append(("bfl_ref", None))
+                for wi_local, w_um_val in enumerate(sub_um):
+                    calls.append(("ray", {"hx": 0.0, "hy": 0.0, "px": 0.0, "py": 0.001, "wave": w_um_val, "detail": "full"}))
+                    tags.append(("bfl_ray", wi_local))
             if need_lat_w:
                 w_arg = f"2:{k_len + 1}" if k_len > 1 else "2"
                 expr = f"(REAY({ima}, Hx={hx:.6g}, Hy={hy:.6g}, Px=0, Py=0, wave={w_arg}) - REAY({ima}, Hx={hx:.6g}, Hy={hy:.6g}, Px=0, Py=0, wave=1)) * 1000"
@@ -480,11 +483,36 @@ def run_chromatic_analysis(
                     tags.append(("strehl", wi_local))
 
             res_list = worker.run_session_batch(comp_c.lens_text, job_dir / f"c{c_idx}", calls)
+            last_opt_c = _extract_last_opt_surface(comp_c)
+            z_last_vtx_c: float | None = None
             for (tag, payload), r in zip(tags, res_list):
                 if r.get("isError"):
                     continue
                 d = r.get("data") or {}
-                if tag == "spot":
+                if tag == "bfl_ref":
+                    for row in d.get("rows") or []:
+                        if str(row.get("surface")) == str(last_opt_c) and isinstance(row.get("z"), (int, float)):
+                            z_last_vtx_c = float(row["z"])
+                            break
+                elif tag == "bfl_ray":
+                    wi_local = int(payload)
+                    if d.get("lost_at") is not None:
+                        continue
+                    rows = d.get("rows") or []
+                    exit_row = next((row for row in rows if str(row.get("surface")) == str(last_opt_c)), None)
+                    if exit_row is None and len(rows) >= 2:
+                        exit_row = rows[-2]
+                    if exit_row:
+                        y_v = float(exit_row.get("y", 0.0))
+                        z_v = float(exit_row.get("z", 0.0))
+                        m_v = float(exit_row.get("M", 0.0))
+                        n_v = float(exit_row.get("N", 1.0))
+                        vtx = z_last_vtx_c if z_last_vtx_c is not None else z_v
+                        if abs(m_v) > 1e-11:
+                            bfl_val = (z_v - y_v * (n_v / m_v)) - vtx
+                            if math.isfinite(bfl_val):
+                                series["bfl_mm"][start + wi_local] = round(bfl_val, 4)
+                elif tag == "spot":
                     rms_mat = d.get("rms") or []
                     geo_mat = d.get("geo") or []
                     if fi < len(rms_mat) and isinstance(rms_mat[fi], list):
