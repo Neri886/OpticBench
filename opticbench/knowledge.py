@@ -114,6 +114,7 @@ class KnowledgeStore:
     def connect(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
+            db.create_function("norm", 1, _norm)
             yield db
 
     def tags(self):
@@ -196,7 +197,6 @@ class KnowledgeStore:
     def _match(db, data):
         if data["key"]:
             return db.execute("SELECT * FROM kb_entries WHERE key=?", (data["key"].strip(),)).fetchone()
-        db.create_function("norm", 1, _norm)
         return db.execute("SELECT * FROM kb_entries WHERE category=? AND norm(title)=?",
                           (data["category"], _norm(data["title"]))).fetchone()
 
