@@ -1652,9 +1652,9 @@ async function pollHealth() {
       txt.textContent = secs > 0 ? `预热 (${secs}s)` : "预热...";
       txt.title = `LensBench 首次冷启动约需 30~45 秒（路径：${d.lensbench_exe || "—"}）`;
     } else if (!d.lensbench_exists) {
-      dot.className = "w-2 h-2 rounded-full bg-rose-500";
-      txt.textContent = "未找到 lb.exe";
-      txt.title = "未在本机定位到 LensBench (lb.exe)，点击此按钮自动扫描整机或手动指定路径";
+      dot.className = "w-2 h-2 rounded-full bg-amber-400";
+      txt.textContent = "预览模式（未配置 lb.exe）";
+      txt.title = "未配置外部 LensBench (lb.exe)：可直接用内置 Fast Rail 滑轨预览与 .zmx 导入；点击扫描或指定 lb.exe 以启用完整追迹与 PSF 计算";
     } else if (d.lensbench_breaker_open) {
       dot.className = "w-2 h-2 rounded-full bg-rose-500";
       txt.textContent = "离线";

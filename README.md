@@ -4,10 +4,10 @@
 
 ## English overview / Quick facts
 
-OpticBench is a local optical workbench for building prescriptions, comparing simulations and tracing scientific claims back to measurements. Use the interactive rail for fast exploration, then test candidates with LensBench or Zemax OpticStudio. The agent proposes experiments; host code checks the evidence. A fast preview is not a certified result.
+OpticBench is a local optical workbench for building prescriptions, comparing simulations, and tracing scientific claims back to quantitative measurements. Start immediately with the built-in Fast Rail preview, 7 built-in axicons, and `.zmx` import—then validate candidates with LensBench or Ansys Zemax OpticStudio. The AI agent proposes experiments; host code verifies the evidence. A fast preview is never a certified result.
 
-- **Desktop:** Windows, Python and WebView2. Install dependencies below and run `python launch_opticbench.pyw`.
-- **Engines:** external installations and applicable licenses are separate. Model calls and literature searches can send data off-device.
+- **Desktop:** Windows, Python 3.10–3.12, and Edge WebView2. Install dependencies below and run `python launch_opticbench.pyw`.
+- **Engines & privacy:** External optical engines and commercial lens catalogs are not bundled (see [Third-Party Notices](THIRD_PARTY_NOTICES.md)). External LLM calls and literature searches send requests off-device.
 - **Start here:** [Usage](USAGE.md) · [Research protocol](RESEARCH.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## 可以做什么
@@ -46,7 +46,7 @@ flowchart TD
   git clone https://github.com/Neri886/OpticBench.git
   cd OpticBench
   ```
-- **Release ZIP**：在 [GitHub Releases](https://github.com/Neri886/OpticBench/releases) 选择对应版本的 **Source code (zip)**，解压后进入包含 `requirements.txt` 的目录。当前[发布工作流](.github/workflows/release.yml)另上传 `latest.json` 和 `OpticBench-update-v<version>.zip`；不要把更新包当作含 Python 和引擎的安装器。
+- **Release ZIP**：在 [GitHub Releases](https://github.com/Neri886/OpticBench/releases) 下载对应版本的 **Source code (zip)**，解压后进入包含 `requirements.txt` 的目录。当前[发布工作流](.github/workflows/release.yml)还会上传用于应用内更新的 `latest.json` 与 `OpticBench-update-v<version>.zip`；更新包仅含源码与前端资源，不是附带 Python 或光学引擎的安装器。
 
 在项目根目录执行：
 
@@ -55,9 +55,20 @@ python -m pip install -r requirements.txt
 python launch_opticbench.pyw
 ```
 
-也可双击 `OpticBench.vbs`，确保启动器与安装依赖使用同一环境。Windows 的 `pywin32` 用于沙箱 Job 资源限制；`pythonnet` 用于 Zemax。需要 SciPy 拟合时另装 `python -m pip install scipy`（未列入当前依赖，沙箱只开放部分接口）。
+也可双击 `OpticBench.vbs` 启动（请确保系统默认 Python 与安装依赖的环境一致）。`requirements.txt` 中的 `pywin32`（沙箱 Job 资源限制）与 `pythonnet`（Zemax ZOS-API 集成）均带有 `sys_platform == "win32"` 平台条件，仅在 Windows 上安装。需要 SciPy 拟合时可另装 `python -m pip install scipy`（未列入默认依赖，沙箱仅开放白名单接口）。
 
-开发时可替代桌面入口，运行 `python -m uvicorn opticbench.server:app --host 127.0.0.1 --port 8000`，打开 <http://127.0.0.1:8000/>。不要绑定公网。配置引擎后，先完成一次[工作台体检](USAGE.md)，再配置 AI。
+开发调试时也可直接启动后端：`python -m uvicorn opticbench.server:app --host 127.0.0.1 --port 8000`，再访问 <http://127.0.0.1:8000/>（请勿绑定到公网地址）。配置外部引擎后，建议先运行一次[工作台体检](USAGE.md)，再配置 AI 助手。
+
+## 无外部引擎起步与数据边界
+
+本仓库和发布压缩包**不附带** LensBench (`lb.exe`)、Zemax OpticStudio 或商业厂商 `.ZMF` 镜头库（如 Zemax `Stockcat`）。首次安装后即使尚未配置外部引擎，也可直接体验：
+
+- **立即可用**：可视化光具座搭台、内置 **Fast Rail** 实时交互式滑轨追迹预览、7 个内置实验室轴锥镜（`OPTICBENCH_LAB`）、导入自有 `.zmx` 处方、项目管理与本地双层知识库。
+- **需配置外部条件**：
+  - 完整光线追迹、点列图、色差、Huygens PSF 与自动化扫描：需本机另行安装 LensBench（使 `lb.exe` 位于 `PATH`、环境变量 `LENSBENCH_EXE` 或在界面弹窗中指定路径）；
+  - Zemax 深度仿真（POP / 原生 Huygens PSF）：需本机 Windows 已安装并获授权的 Ansys Zemax OpticStudio（启用 ZOS-API）；若本机存在 Zemax `Stockcat` 目录，首次启动时会自动导入常见厂商 `.ZMF` 一次；
+  - AI 助手对话与智能搭台：需在右侧助手面板配置可用的 OpenAI 兼容模型接口与 API Key（未配置时仅运行本地基础规则回退）。
+- **科学边界**：内置 Fast Rail 仅作交互式几何快速估算，**不可替代** LensBench / Zemax 实算或科研模式下的冻结验证。
 
 ## 更新与信任
 
@@ -84,7 +95,7 @@ node --check web/app.js
 | [科研规范](RESEARCH.md) | 冻结、验证、比较、证据 |
 | [架构](docs/ARCHITECTURE.md) | 调用链、持久化与恢复 |
 | [扩展 SDK](docs/PLUGIN_AND_SKILL_SDK.md) · [插件目录](plugins/README.md) | 工具、技能、MCP、指标 |
-| [贡献指南](CONTRIBUTING.md) · [Windows CI](.github/workflows/ci.yml) | 开发、测试与构建 |
+| [贡献指南](CONTRIBUTING.md) · [CI 工作流](.github/workflows/ci.yml) | 开发、测试、双平台 CI 与构建 |
 | [安全政策](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) | 信任边界与报告 |
-| [变更记录](CHANGELOG.md) · [许可](LICENSE) | 版本与授权 |
+| [变更记录](CHANGELOG.md) · [许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) | 版本、授权与内置库声明 |
 | [缺陷表单](.github/ISSUE_TEMPLATE/bug_report.yml) · [功能建议](.github/ISSUE_TEMPLATE/feature_request.yml) · [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) | 参与协作 |

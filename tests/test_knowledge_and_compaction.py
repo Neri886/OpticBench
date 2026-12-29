@@ -60,7 +60,7 @@ class MilestoneTest(unittest.TestCase):
 
     def test_seed_filter_fts_like_and_isolation(self):
         kb = self.store.global_knowledge
-        self.assertEqual(kb.path, self.root / "knowledge/global.sqlite")
+        self.assertEqual(kb.path, (self.root / "knowledge/global.sqlite").resolve())
         self.assertEqual(len(kb.search()), 8)
         self.assertEqual(len(kb.search(tags=["zemax"])), 2)
         self.assertIn("WFNO", kb.search("惠更斯", tags=["psf"], category="optics")[0]["content"])
@@ -333,3 +333,73 @@ class MilestoneTest(unittest.TestCase):
         self.assertFalse(self.local.search("660nm"))
         self.assertEqual(self.local.search("532nm")[0]["content"], "人工校准记录")
         self.assertEqual(self.local.search("彗差")[0]["source"], "compaction")
+
+    def test_archive_registers_norm_function_once_before_queries(self):
+        events = []
+        real_connect = sqlite3.connect
+
+        class StrictConnection(sqlite3.Connection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._executed = False
+
+            def create_function(self, name, num_params, func, **kwargs):
+                if self._executed:
+                    raise sqlite3.OperationalError("Error creating function")
+                events.append(name)
+                return super().create_function(name, num_params, func, **kwargs)
+
+            def execute(self, *args, **kwargs):
+                self._executed = True
+                return super().execute(*args, **kwargs)
+
+        with patch("opticbench.knowledge.sqlite3.connect",
+                   side_effect=lambda *a, **kw: real_connect(*a, factory=StrictConnection, **kw)):
+            self.local.archive(["实测波长 532nm", "口径 8mm", "实测波长 532nm", "焦距 50mm"])
+        self.assertEqual(events, ["norm"])
+        self.assertEqual(len(self.local.search("532nm")), 1)
+        self.assertEqual(len(self.local.search("50mm")), 1)
+
+    def test_windows_short_path_accepted_and_junction_rejected(self):
+        import ctypes
+        import os
+        import subprocess
+
+        with self.assertRaises(ValueError):
+            ToolSpool(self.root / "a" / ".." / "spool")
+        with self.assertRaises(ValueError):
+            KnowledgeStore(self.root / "a" / ".." / "kb.sqlite")
+
+        if os.name != "nt":
+            return
+
+        long_dir = self.root / "LongRunnerAdminDir"
+        long_dir.mkdir()
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(long_dir), buf, 1024)
+        short_dir = Path(buf.value) if n else long_dir
+
+        kb = KnowledgeStore(short_dir / "kb.sqlite")
+        self.assertEqual(kb.path, (long_dir / "kb.sqlite").resolve())
+        kb.upsert(title="8.3 short path", content="ok")
+        self.assertEqual(len(kb.search("short path")), 1)
+
+        spool = ToolSpool(short_dir / "spool")
+        sid = spool.save("short-path-payload")
+        self.assertEqual(spool.read(sid)["content"], "short-path-payload")
+
+        short_temp = short_dir / "tmp"
+        short_temp.mkdir()
+        with patch.dict(os.environ, {"TEMP": str(short_temp), "TMP": str(short_temp)}):
+            _, raw = self.store.export_project_bundle(self.pid)
+        self.assertTrue(raw.startswith(b"PK"))
+
+        target = long_dir / "target"
+        target.mkdir()
+        junc = long_dir / "junc"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(target)], check=True, capture_output=True)
+        self.addCleanup(lambda: subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True))
+        with self.assertRaises(ValueError):
+            KnowledgeStore(junc / "kb.sqlite")
+        with self.assertRaises(ValueError):
+            ToolSpool(junc / "spool")

@@ -392,7 +392,7 @@ class ProjectStore:
         name = self.get_project(project_id)["name"]
         out = io.BytesIO()
         with TemporaryDirectory() as tmp, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            snapshot = Path(tmp) / "knowledge.sqlite"
+            snapshot = Path(tmp).resolve() / "knowledge.sqlite"
             with self.knowledge(project_id).connect() as src, closing(sqlite3.connect(snapshot)) as dest:
                 src.backup(dest)
             files = {key: path / key for key in _REQUIRED}

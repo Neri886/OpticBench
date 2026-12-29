@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python -m pip install ruff
 ```
 
-桌面调试需要 Windows 和 WebView2，入口见 [README](README.md)。非 Windows 可用虚拟环境和同样的测试命令做不依赖桌面、DPAPI 和商业引擎的单元测试；不要把这些结果当成 Windows 端到端验收。`pywin32` 有平台条件，`pythonnet` 仅用于 Zemax；科学拟合按需另装 `scipy`。
+桌面调试需要 Windows 和 WebView2，入口见 [README](README.md)。非 Windows 环境可用虚拟环境和同样的测试命令运行不依赖桌面、DPAPI 与商业引擎的跨平台离线测试，但不能将其等同于 Windows 端到端验收。`pywin32` 与 `pythonnet` 在 `requirements.txt` 中均带有 `sys_platform == "win32"` 平台条件；科学拟合可按需另装 `scipy`。
 
 可选本地条件：`LENSBENCH_EXE` 指向 `lb.exe`，`OPTICSTUDIO_DIR` 指向 OpticStudio 安装目录，`OPTICBENCH_TEST_AXICON_ZMX` 指向有权使用的轴锥 `.zmx` 样本。不要提交这些路径、许可、项目数据或密钥。没有必要条件时标明跳过或未验证。
 
@@ -40,7 +40,7 @@ ruff check --no-cache --target-version py310 --select F401,F811,F821,F841 opticb
 node --check web/app.js
 ```
 
-[Windows CI](.github/workflows/ci.yml) 在 3.10、3.12 上执行静态检查、全量发现、评估和解压冒烟。模拟评估不能证明真实模型或商业引擎可用。
+[CI 工作流](.github/workflows/ci.yml) 在 Windows（Python 3.10 / 3.12）上执行静态检查、全量单测、评估和打包解压冒烟，并在 Linux（Python 3.12）上执行跨平台打包与核心离线单测。离线模拟评估不能替代真实模型或商业引擎验证。
 
 ## 发布预检
 
@@ -52,7 +52,7 @@ python scripts/build_release.py --no-catalog --verify-extract
 
 默认以 Git 跟踪列表选文件，再过滤不应发布的路径；`--no-catalog` 排除本地目录库。构建器在 `dist/` 生成 `OpticBench.zip`、`OpticBench-update-v<version>.zip` 和 `latest.json`，核对 Python 源、静态引用等，并在临时目录解压两包执行隔离导入。缺文件时先检查跟踪状态。`--include-working-tree` 只适合本地排查指定源码范围的未跟踪文件，不能替代干净检出验收。
 
-核对 [版本元数据](opticbench/version.json) 与 `v<version>` 标签。[发布工作流](.github/workflows/release.yml) 上传清单和更新包，不上传本地完整包。发布签名须单独配置，见[更新信任模型](SECURITY.md)。
+核对 [版本元数据](opticbench/version.json) 与 `v<version>` 标签。[发布工作流](.github/workflows/release.yml) 会先运行 Windows 全量预发布门禁（`verify-windows`），通过后再在 Ubuntu 上构建并上传清单与更新包（不上传含目录库的本地完整包）。发布签名须单独配置，见[更新信任模型](SECURITY.md)。
 
 ## PR 审查清单
 

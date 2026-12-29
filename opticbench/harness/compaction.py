@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import math
 import threading
-from pathlib import Path
 import re
 from uuid import uuid4
 
 import httpx
+
+from ..knowledge import resolve_no_links
 
 
 def extract_model_context_window(entry: dict) -> int | None:
@@ -86,9 +87,7 @@ class ToolSpool:
 
     def __init__(self, directory, max_files=60):
         self.max_files = max(1, max_files)
-        self.directory = Path(directory).absolute()
-        if self.directory.resolve() != self.directory.absolute():
-            raise ValueError("Invalid spool path")
+        self.directory = resolve_no_links(directory, "Invalid spool path")
 
     def save(self, text: str) -> str:
         spool_id = uuid4().hex
@@ -133,7 +132,7 @@ class ToolSpool:
         if not re.fullmatch("[0-9a-f]{32}", spool_id):
             raise ValueError("Invalid spool id or range")
         path = self.directory / (spool_id + ".json")
-        if not path.is_file() or path.resolve() != path.absolute():
+        if not path.is_file() or path.resolve() != path:
             raise ValueError("未找到该项目的输出")
         return path.read_text(encoding="utf8")
 

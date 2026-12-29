@@ -22,7 +22,7 @@
 - [公共资源抓取](opticbench/web_catalog.py) 的受控路径验证目标地址、绑定已解析地址并限制响应，不是所有网络客户端的全局防火墙。PDF 提取采用工作进程与页数、字符等限制，回退解析限制解压量。[文献 XML](opticbench/literature.py) 检查类型、拒绝 NUL、DOCTYPE 和 ENTITY，限制复杂度，降低实体膨胀风险。仍应拒绝可疑文档。
 - [项目导入](opticbench/projects.py) 校验归档成员和清单；[更新器](opticbench/updater.py) 检查 ZIP 大小、路径穿越、符号链接与根文件。格式检查不能排除恶意代码。项目迁移包和可执行更新包不要混用。
 
-## 更新信任模型 · AUD-20
+## 更新信任模型
 
 自定义清单优先；未指定时，有有效提交的 Git 工作副本走 Git 更新（仅快进，信任配置的 origin），普通解压安装走 GitHub Releases。Git 拉取不使用下述 ZIP 清单验签。
 

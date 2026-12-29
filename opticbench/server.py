@@ -249,12 +249,11 @@ def _apply_zemax_settings(cfg: dict[str, Any]) -> dict[str, Any]:
 @app.on_event("startup")
 def _startup() -> None:
     threading.Thread(target=mcp_manager.start, daemon=True).start()
-    # Auto-ingest priority local ZMF catalogs if DB is empty
-    if catalog_db.stats()["total"] == 0:
-        threading.Thread(
-            target=lambda: catalog_db.ingest_stockcat_dir(only_files=PRIORITY_ZMF_FILES),
-            daemon=True,
-        ).start()
+    # Auto-ingest priority local ZMF catalogs once when only built-in axicons exist
+    threading.Thread(
+        target=lambda: catalog_db.auto_ingest_stockcat_once(only_files=PRIORITY_ZMF_FILES),
+        daemon=True,
+    ).start()
     # Warm up persistent LensBench MCP engine in background so first click is instant
     threading.Thread(target=_safe_warmup, daemon=True).start()
 

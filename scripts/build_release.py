@@ -95,12 +95,13 @@ def verify_archive_completeness(archive_or_paths, repo_root: Path) -> None:
 
 def _verify_extract(archive: Path) -> None:
     with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory).resolve()
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(directory)
+            zf.extractall(target)
         subprocess.run([sys.executable, "-I", "-c",
                         "import sys; sys.path.insert(0, '.'); import opticbench.server; "
-                        "from pathlib import Path; assert Path(opticbench.server.__file__).resolve().is_relative_to(Path.cwd())"],
-                       cwd=directory, check=True)
+                        "from pathlib import Path; assert Path(opticbench.server.__file__).resolve().is_relative_to(Path.cwd().resolve())"],
+                       cwd=str(target), check=True)
 
 
 def _recent_changelog(limit: int = 8) -> list[dict[str, str]]:
@@ -122,16 +123,17 @@ def _recent_changelog(limit: int = 8) -> list[dict[str, str]]:
 
 
 def _write_zip(dest: Path, rel_files: list[str]) -> tuple[str, int]:
-    verify_archive_completeness(rel_files, ROOT)
+    root = Path(ROOT).resolve()
+    verify_archive_completeness(rel_files, root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel in rel_files:
-            src = ROOT / rel
-            if src.resolve() != src.absolute():
+            src = root / rel
+            if src.resolve() != src:
                 raise ValueError(f"Refusing linked release file: {rel}")
             zf.write(src, rel)
     with zipfile.ZipFile(dest, "r") as zf:
-        verify_archive_completeness(zf, ROOT)
+        verify_archive_completeness(zf, root)
         bad = zf.testzip()
         if bad is not None:
             raise RuntimeError(f"ZIP CRC failed at {bad}")

@@ -196,6 +196,14 @@ def _build_builtin_axicon_records() -> list[ParsedLensRecord]:
     return records
 
 
+class _AutoCloseConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 class CatalogDB:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -218,7 +226,7 @@ class CatalogDB:
         self.upsert_records(_build_builtin_axicon_records())
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=_AutoCloseConnection)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -254,8 +262,31 @@ class CatalogDB:
                 CREATE INDEX IF NOT EXISTS idx_lenses_cat_efl ON lenses(category, efl_mm, diameter_mm);
                 CREATE INDEX IF NOT EXISTS idx_lenses_vendor ON lenses(vendor, supported);
                 CREATE INDEX IF NOT EXISTS idx_lenses_part ON lenses(part_no);
+                CREATE TABLE IF NOT EXISTS catalog_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
+
+    def get_meta(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM catalog_meta WHERE key=?", (key,)).fetchone()
+            return str(row[0]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO catalog_meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            conn.commit()
+
+    def non_builtin_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM lenses WHERE vendor != 'OPTICBENCH_LAB'").fetchone()
+            return int(row[0]) if row else 0
 
     def upsert_records(self, records: list[ParsedLensRecord]) -> tuple[int, int]:
         supported_cnt = 0
@@ -358,22 +389,32 @@ class CatalogDB:
         self.upsert_records([rec])
         return self.row_to_item(self.get_by_vendor_part(vendor, part_no))  # type: ignore[arg-type]
 
-    def ingest_stockcat_dir(
-        self,
+    @staticmethod
+    def _resolve_stockcat_targets(
         stockcat_dir: Path = DEFAULT_STOCKCAT_DIR,
         only_files: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[Path]:
         if not stockcat_dir.exists():
             return []
         targets = (
             [stockcat_dir / name for name in only_files if (stockcat_dir / name).exists()]
             if only_files
-            else sorted(stockcat_dir.glob("*.ZMF"))
+            else list(stockcat_dir.glob("*.ZMF"))
         )
         # Skip duplicate mirror catalog if OPTOSIGMA.ZMF is already present
         names_upper = {p.name.upper() for p in targets}
         if "OPTOSIGMA.ZMF" in names_upper:
             targets = [p for p in targets if p.name.upper() != "SIGMA KOKI.ZMF"]
+        return sorted(targets, key=lambda p: p.name.upper())
+
+    def ingest_stockcat_dir(
+        self,
+        stockcat_dir: Path = DEFAULT_STOCKCAT_DIR,
+        only_files: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        targets = self._resolve_stockcat_targets(stockcat_dir, only_files)
+        if not targets:
+            return []
 
         summary = []
         for zmf_path in targets:
@@ -382,6 +423,57 @@ class CatalogDB:
             except Exception as exc:
                 summary.append({"file": zmf_path.name, "error": str(exc)})
         return summary
+
+    def auto_ingest_stockcat_once(
+        self,
+        stockcat_dir: Path = DEFAULT_STOCKCAT_DIR,
+        only_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Auto-ingest stock ZMF catalogs on first run when only built-in axicons exist.
+
+        Persists the sorted file signature only after clean completion or deterministic
+        format/corruption errors, so transient I/O errors remain retryable on next startup
+        while unchanged corrupt/empty files are not re-parsed on every launch.
+        """
+        if self.non_builtin_count() > 0:
+            return {"skipped": True, "reason": "already_populated", "summary": []}
+        targets = self._resolve_stockcat_targets(stockcat_dir, only_files)
+        if not targets:
+            return {"skipped": True, "reason": "no_stockcat_files", "summary": []}
+        sig_entries: list[list[Any]] = []
+        for zmf_path in targets:
+            try:
+                st = zmf_path.stat()
+            except OSError as exc:
+                return {
+                    "skipped": False,
+                    "transient_error": True,
+                    "summary": [{"file": zmf_path.name, "error": str(exc), "transient": True}],
+                }
+            sig_entries.append([zmf_path.name.upper(), int(st.st_mtime_ns), int(st.st_size)])
+        sig = hashlib.sha256(json.dumps(sig_entries, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if self.get_meta("stockcat_auto_ingest_sig") == sig:
+            return {"skipped": True, "reason": "unchanged_signature", "signature": sig, "summary": []}
+
+        summary: list[dict[str, Any]] = []
+        transient_error = False
+        for zmf_path in targets:
+            try:
+                summary.append(self.ingest_zmf(zmf_path))
+            except (OSError, sqlite3.Error) as exc:
+                transient_error = True
+                summary.append({"file": zmf_path.name, "error": str(exc), "transient": True})
+            except Exception as exc:
+                summary.append({"file": zmf_path.name, "error": str(exc), "transient": False})
+
+        if not transient_error:
+            self.set_meta("stockcat_auto_ingest_sig", sig)
+        return {
+            "skipped": False,
+            "transient_error": transient_error,
+            "signature": sig,
+            "summary": summary,
+        }
 
     def ingest_catalog_upload(self, filename: str, raw_bytes: bytes, staging_dir: Path) -> dict[str, Any]:
         """Validate the entire upload before writing any model to the catalog."""

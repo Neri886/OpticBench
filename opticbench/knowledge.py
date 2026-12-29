@@ -1,9 +1,12 @@
 """One SQLite file per knowledge scope. No prompt construction here."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 import time
 import unicodedata
 from contextlib import closing, contextmanager
@@ -81,11 +84,72 @@ def _entry(row):
     return item
 
 
+_LINK_REPARSE_TAGS = (
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+)
+
+
+def _expand_windows_short_path(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    tail: list[str] = []
+    cur = path
+    while True:
+        try:
+            os.lstat(cur)
+            break
+        except FileNotFoundError:
+            if cur == cur.parent:
+                return path
+            tail.append(cur.name)
+            cur = cur.parent
+        except OSError:
+            return path
+    src = str(cur)
+    kernel32 = ctypes.windll.kernel32
+    size = max(260, len(src) + 64)
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        needed = kernel32.GetLongPathNameW(src, buf, size)
+        if needed == 0:
+            return path
+        if needed < size:
+            expanded = Path(buf.value)
+            for part in reversed(tail):
+                expanded = expanded / part
+            return expanded
+        size = needed + 1
+
+
+def resolve_no_links(path: str | Path, error_message: str = "Invalid path") -> Path:
+    raw = Path(path).absolute()
+    if ".." in raw.parts:
+        raise ValueError(error_message)
+    for cur in (raw, *raw.parents):
+        if cur == cur.parent:
+            break
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(error_message) from exc
+        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS):
+            raise ValueError(error_message)
+    expected = _expand_windows_short_path(raw)
+    resolved = raw.resolve()
+    if os.name == "nt":
+        if os.path.normcase(str(resolved)) != os.path.normcase(str(expected)):
+            raise ValueError(error_message)
+    elif resolved != expected:
+        raise ValueError(error_message)
+    return resolved
+
+
 class KnowledgeStore:
     def __init__(self, path: Path, *, global_scope=False, vector_scorer=None):
-        self.path = Path(path).absolute()
-        if self.path.resolve() != self.path:
-            raise ValueError("Invalid knowledge path")
+        self.path = resolve_no_links(path, "Invalid knowledge path")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.vector_scorer = vector_scorer
         with self.connect() as db:
@@ -114,6 +178,9 @@ class KnowledgeStore:
     def connect(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
+            db.create_function("norm", 1, _norm, deterministic=True)
+            if self.vector_scorer:
+                db.create_function("vector_score", 2, self.vector_scorer)
             yield db
 
     def tags(self):
@@ -137,7 +204,6 @@ class KnowledgeStore:
                 score = "coalesce(-hits.rank, 0)"
                 params.insert(0, phrase)
                 if self.vector_scorer:
-                    db.create_function("vector_score", 2, self.vector_scorer)
                     score += " + vector_score(?,title||' '||content)"
                     params.insert(0, query)
                 sql = f"""SELECT kb_entries.*, {score} AS relevance FROM kb_entries
@@ -196,7 +262,6 @@ class KnowledgeStore:
     def _match(db, data):
         if data["key"]:
             return db.execute("SELECT * FROM kb_entries WHERE key=?", (data["key"].strip(),)).fetchone()
-        db.create_function("norm", 1, _norm)
         return db.execute("SELECT * FROM kb_entries WHERE category=? AND norm(title)=?",
                           (data["category"], _norm(data["title"]))).fetchone()
 

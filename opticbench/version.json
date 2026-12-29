@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "channel": "stable",
-  "released_at": "2026-12-23",
+  "released_at": "2026-12-29",
   "release_repo": "Neri886/OpticBench",
   "release_public_key": "",
-  "notes": "新增科研闭环模式与三档审批权限、学术文献调研入库、主面板科研实证与自定义 Python 可视化持久化、以及方案快照一键载入切换（载入 A/B）；修复沙箱 NumPy 导入拦截、LensBench 居中网格与流式重排卡顿。"
+  "notes": "开源首版准备完成：科研助手平台与 Optical CodeAct、双引擎精度与 Zemax 单写者事务、AI 光学理解与色差/滑轨精度升级、Windows 8.3 短路径与 SQLite 3.45+ UDF 兼容修复、无外部引擎预览指引与第三方许可声明。"
 }

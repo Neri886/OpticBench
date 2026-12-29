@@ -9,4 +9,4 @@ try:
         raise ValueError("Invalid version")
     __version__ = __version__.strip()
 except (OSError, ValueError, KeyError, TypeError):
-    __version__ = "0.5.0"
+    __version__ = "0.6.0"
