@@ -12,30 +12,14 @@ OpticBench is a local optical workbench for building prescriptions, comparing si
 
 ## 可以做什么
 
-| 工作 | 操作与边界 |
+| 场景 | 你能完成的工作 |
 |---|---|
-| 搭光路 | 在可视化光具座编辑元件与间距，拖动交互式滑轨看快速预览，再运行体检。可导入序列 `.zmx`。 |
-| 选引擎 | 自动查找 LensBench 的 `lb.exe`；Zemax 通过 ZOS-API Standalone 独立工作进程运行，受管事务采用单写者、基线回读和异常锁止。 |
-| 比方案 | 保存方案快照，载入 A/B，选择指标并用滚轮缩放比较图（`scrollZoom`）。快照比较不是受控实验。 |
-| 做研究 | Phase A 用 Optical CodeAct 探索；以十项哈希的 `ResearchSnapshot` 冻结，Phase B 做确认。跨修订 `ExposureRecord` 记录已看条件，Claim–Evidence Graph 追溯结论。五角色指标、`ComparisonContract` 和 L1/L2 确定性图像诊断约束解释。 |
-| 积累知识 | SQLite + FTS5 全局与项目双层知识库；检索论文、读取附件，核对原文后入库。 |
-| 扩展 | Harness 微内核接入 Python/HTTP 插件、Skill、MCP 和自定义指标包。 |
-
-```mermaid
-flowchart TD
-  UI["WebView2 / 浏览器"] --> API["本机 FastAPI"]
-  API --> H["Harness · 工具策略与审批"]
-  API --> E["光学服务"]
-  H --> X["插件 / Skill / MCP"]
-  H --> R["科研控制器 · 合同与证据"]
-  H --> B["CodeAct 沙箱与能力代理"]
-  B --> F["Fast Rail"]
-  R --> E
-  E --> L["LensBench worker"]
-  E --> Z["Zemax 单写者事务 / worker"]
-  R --> S["实验清单与数据分片"]
-  H --> K["项目 / 全局知识库"]
-```
+| 光路搭台与预览 | 在可视化光具座上增删元件、调整间距、导入序列 `.zmx` 文件，并通过内置交互式滑轨实时预览光束走势与基础体检。 |
+| 双引擎深度仿真 | 接入 LensBench 运行光线追迹、点列图、色差、Huygens PSF 与自动化参数扫描；接入本机 Zemax OpticStudio（ZOS-API）开展 POP 物理光学传播与原生 PSF 分析。 |
+| 多方案快照对比 | 保存不同光路版本的方案快照，加载 A/B 对比并自定义观测指标，支持图表滚轮缩放复核（快照对比用于快速初筛，不等同于受控验证）。 |
+| AI 科研闭环分析 | 围绕实验目标自动提出思路、运行仿真与参数探索、复核定量指标与图像诊断结果，并把结论追溯到具体实算证据（详见[科研规范](RESEARCH.md)）。 |
+| 项目与知识库沉淀 | 以项目为单位管理光路、会话与实验记录；支持全局/项目双层知识库、文献检索与附件读取，核对原文后沉淀可复用的光学与实验知识。 |
+| 插件与技能扩展 | 支持接入自定义 Python/HTTP 插件、Skill、MCP 服务与自定义指标包，按实验室需求扩展工具能力。 |
 
 ## Windows 快速开始
 
