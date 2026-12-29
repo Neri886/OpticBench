@@ -8544,7 +8544,16 @@ function _renderUpdateCapsule() {
   btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950 border border-slate-700 hover:border-sky-500 text-xs text-slate-300 hover:text-white transition";
 }
 
-function _setUpdateBanner(tone, text) {
+const DEFAULT_GITHUB_REPO_URL = "https://github.com/Neri886/OpticBench";
+
+function _resolveUpdateRepoUrls(payload) {
+  const local = _updateState.local || {};
+  const repoUrl = (payload && payload.repo_url) || local.repo_url || DEFAULT_GITHUB_REPO_URL;
+  const releasesUrl = (payload && payload.releases_url) || local.releases_url || `${repoUrl.replace(/\/+$/, "")}/releases`;
+  return { repoUrl, releasesUrl };
+}
+
+function _setUpdateBanner(tone, text, payload = null) {
   const box = document.getElementById("updateMessageBanner");
   if (!box) return;
   if (!text) {
@@ -8558,8 +8567,58 @@ function _setUpdateBanner(tone, text) {
     warn: "bg-amber-950/60 border-amber-700/70 text-amber-200",
     err: "bg-red-950/60 border-red-700/70 text-red-200",
   };
-  box.className = `rounded-lg p-2.5 text-xs leading-relaxed border ${styles[tone] || styles.info}`;
-  box.textContent = text;
+  box.className = `rounded-lg p-2.5 text-xs leading-relaxed border space-y-1.5 ${styles[tone] || styles.info}`;
+  box.textContent = "";
+
+  const msgEl = document.createElement("div");
+  msgEl.className = "break-words";
+  msgEl.textContent = text;
+  box.appendChild(msgEl);
+
+  if (tone === "err" || tone === "warn") {
+    const { repoUrl, releasesUrl } = _resolveUpdateRepoUrls(payload);
+    if (repoUrl && /^https?:\/\//i.test(repoUrl)) {
+      const linkRow = document.createElement("div");
+      linkRow.className = "pt-1 border-t border-current/20 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]";
+
+      const label = document.createElement("span");
+      label.className = "opacity-85";
+      label.textContent = "GitHub 仓库地址：";
+      linkRow.appendChild(label);
+
+      const repoLink = document.createElement("a");
+      repoLink.href = repoUrl;
+      repoLink.target = "_blank";
+      repoLink.rel = "noopener noreferrer";
+      repoLink.className = "underline font-mono text-sky-300 hover:text-sky-200 break-all";
+      repoLink.textContent = repoUrl;
+      linkRow.appendChild(repoLink);
+
+      if (releasesUrl && /^https?:\/\//i.test(releasesUrl) && releasesUrl !== repoUrl) {
+        const relLink = document.createElement("a");
+        relLink.href = releasesUrl;
+        relLink.target = "_blank";
+        relLink.rel = "noopener noreferrer";
+        relLink.className = "underline text-sky-300 hover:text-sky-200 shrink-0";
+        relLink.textContent = "前往 Releases 下载";
+        linkRow.appendChild(relLink);
+      }
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-600/70 text-slate-200 hover:text-white shrink-0";
+      copyBtn.textContent = "复制地址";
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(repoUrl).then(() => {
+          copyBtn.textContent = "已复制";
+          setTimeout(() => { copyBtn.textContent = "复制地址"; }, 1800);
+        }).catch(() => {});
+      });
+      linkRow.appendChild(copyBtn);
+
+      box.appendChild(linkRow);
+    }
+  }
   box.classList.remove("hidden");
 }
 
@@ -8584,11 +8643,11 @@ function _renderUpdateModalBody() {
 
   if (modeBadge) {
     if (local.mode === "release") {
-      modeBadge.textContent = chk && chk.channel_label ? `Releases · ${chk.channel_label}` : "GitHub Releases + 国内镜像";
+      modeBadge.textContent = chk && chk.channel_label ? `GitHub · ${chk.channel_label}` : "GitHub 默认更新";
     } else if (local.mode === "feed") {
       modeBadge.textContent = "自定义只读源";
     } else if (local.mode === "git") {
-      modeBadge.textContent = `Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`;
+      modeBadge.textContent = `GitHub Git · ${local.branch || "main"}${local.dirty ? " (有本地修改)" : ""}`;
     } else {
       modeBadge.textContent = "离线包模式";
     }
@@ -8606,7 +8665,7 @@ function _renderUpdateModalBody() {
   }
   if (repoWrap) {
     repoWrap.textContent = "";
-    const rUrl = local.remote_url || "";
+    const rUrl = local.repo_url || local.remote_url || DEFAULT_GITHUB_REPO_URL;
     if (rUrl && /^https?:\/\//i.test(rUrl)) {
       const a = document.createElement("a");
       a.href = rUrl;
@@ -8626,8 +8685,8 @@ function _renderUpdateModalBody() {
   if (remEl) {
     if (!chk) {
       remEl.textContent = local.mode === "archive"
-        ? "未配置在线更新源；可展开下方高级选项导入离线 .zip 更新包。"
-        : "点击「检查更新」自动检测最新发行版（直连不通将自动切换国内镜像）。";
+        ? "未配置在线更新源；可前往下方 GitHub 仓库下载或展开高级选项导入离线 .zip 更新包。"
+        : "默认从 GitHub 检查并获取最新版本；更新失败时可直接访问下方仓库地址手动下载。";
     } else if (chk.ok === false) {
       remEl.textContent = chk.error || "检查更新失败";
     } else if (chk.has_update) {
@@ -8763,13 +8822,13 @@ async function checkForUpdatesNow() {
     if (d.local) _updateState.local = d.local;
     _updateState.last_check = d;
     if (d.ok === false) {
-      _setUpdateBanner("err", d.error || "检查更新失败");
+      _setUpdateBanner("err", d.error || "检查更新失败", d);
     } else if (d.has_update && d.can_auto_update) {
-      _setUpdateBanner("ok", d.message || "发现可安装更新");
+      _setUpdateBanner("ok", d.message || "发现可安装更新", d);
     } else if (d.has_update) {
-      _setUpdateBanner("warn", d.message || "发现更新但本地有修改冲突");
+      _setUpdateBanner("warn", d.message || "发现更新但本地有修改冲突", d);
     } else {
-      _setUpdateBanner("info", d.message || "已是最新版本");
+      _setUpdateBanner("info", d.message || "已是最新版本", d);
     }
   } catch (e) {
     _setUpdateBanner("err", `检查更新异常：${e.message}`);
@@ -8797,7 +8856,10 @@ async function applyUpdatesNow() {
       method: "POST",
     });
     const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error(d.error || d.detail || `HTTP ${r.status}`);
+    if (!r.ok || !d.ok) {
+      _setUpdateBanner("err", `应用更新失败：${d.error || d.detail || `HTTP ${r.status}`}`, d);
+      return;
+    }
     if (d.local) _updateState.local = d.local;
     _updateState.last_apply = d;
     _updateState.last_check = {

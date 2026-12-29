@@ -39,7 +39,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
-DEFAULT_REPO_WEB_URL = ""
+DEFAULT_REPO_WEB_URL = "https://github.com/Neri886/OpticBench"
 DEFAULT_GH_MIRRORS: tuple[tuple[str, str], ...] = (
     ("", "GitHub 直连"),
     ("https://ghfast.top/", "国内镜像 (ghfast.top)"),
@@ -447,6 +447,43 @@ class UpdateManager:
     def _is_git_repo(self) -> bool:
         return (self.root_dir / ".git").exists() and shutil.which("git") is not None
 
+    def _resolve_repo_urls(self, local: dict[str, Any] | None = None) -> tuple[str, str]:
+        info = local if isinstance(local, dict) else {}
+        release_repo = str(info.get("release_repo") or "").strip().strip("/")
+        if release_repo:
+            repo_url = f"https://github.com/{release_repo}"
+            return repo_url, f"{repo_url}/releases"
+        remote = str(info.get("remote_url") or "").strip()
+        if remote.startswith(("http://", "https://")) and "github.com/" in remote.lower():
+            base = remote.rstrip("/")
+            if base.endswith("/releases"):
+                return base[:-len("/releases")], base
+            return base, f"{base}/releases"
+        base = (self.repo_web_url or DEFAULT_REPO_WEB_URL).strip().rstrip("/")
+        if base:
+            return base, f"{base}/releases"
+        return "", ""
+
+    def _attach_repo_hint(self, payload: dict[str, Any], local: dict[str, Any] | None = None) -> dict[str, Any]:
+        info = local if isinstance(local, dict) else (
+            payload.get("local") if isinstance(payload.get("local"), dict) else self.get_local_info()
+        )
+        repo_url, releases_url = self._resolve_repo_urls(info)
+        if repo_url:
+            payload.setdefault("repo_url", repo_url)
+        if releases_url:
+            payload.setdefault("releases_url", releases_url)
+        if payload.get("ok") is False and repo_url:
+            err = str(payload.get("error") or "更新失败").strip()
+            if repo_url not in err:
+                suffix = (
+                    f" 请手动访问仓库地址：{repo_url}（发布页：{releases_url}）"
+                    if releases_url
+                    else f" 请手动访问仓库地址：{repo_url}"
+                )
+                payload["error"] = f"{err}{suffix}"
+        return payload
+
     def get_local_info(self) -> dict[str, Any]:
         """Pure local read-only version inspection (never touches network)."""
         vmeta = read_version_metadata(self.root_dir, fallback_version=self.app_version)
@@ -457,6 +494,9 @@ class UpdateManager:
             _sanitize_remote_url(feed_url)
             if feed_url
             else (f"https://github.com/{release_repo}/releases" if release_repo else self.repo_web_url)
+        )
+        repo_url, releases_url = self._resolve_repo_urls(
+            {"release_repo": release_repo, "remote_url": default_remote}
         )
         base: dict[str, Any] = {
             "app_version": vmeta["version"],
@@ -476,6 +516,8 @@ class UpdateManager:
             "dirty": False,
             "dirty_files": [],
             "remote_url": default_remote,
+            "repo_url": repo_url,
+            "releases_url": releases_url,
             "has_origin": False,
         }
         if not self._is_git_repo():
@@ -496,11 +538,25 @@ class UpdateManager:
         dirty_files = [ln.strip() for ln in porcelain.splitlines() if ln.strip()][:20]
 
         rc_r, raw_remote, _ = self._run_git(["remote", "get-url", "origin"], timeout_s=5.0)
-        clean_remote = _sanitize_remote_url(raw_remote) if rc_r == 0 and raw_remote else self.repo_web_url
+        has_origin = rc_r == 0 and bool(raw_remote)
+        clean_remote = _sanitize_remote_url(raw_remote) if has_origin else self.repo_web_url
 
-        # Priority: explicit custom feed -> local git clone (team/private dev) -> built-in GitHub Releases (end-users)
-        eff_mode = "feed" if feed_url else "git"
-        eff_remote = _sanitize_remote_url(feed_url) if feed_url else clean_remote
+        # Priority: explicit custom feed -> Git clone with origin -> default GitHub Releases
+        if feed_url:
+            eff_mode = "feed"
+            eff_remote = _sanitize_remote_url(feed_url)
+        elif has_origin:
+            eff_mode = "git"
+            eff_remote = clean_remote
+        elif release_repo:
+            eff_mode = "release"
+            eff_remote = f"https://github.com/{release_repo}/releases"
+        else:
+            eff_mode = "git"
+            eff_remote = clean_remote
+        eff_repo_url, eff_releases_url = self._resolve_repo_urls(
+            {"release_repo": release_repo, "remote_url": clean_remote}
+        )
         base.update(
             {
                 "mode": eff_mode,
@@ -512,7 +568,9 @@ class UpdateManager:
                 "dirty": bool(dirty_files),
                 "dirty_files": dirty_files,
                 "remote_url": eff_remote,
-                "has_origin": rc_r == 0 and bool(raw_remote),
+                "repo_url": eff_repo_url,
+                "releases_url": eff_releases_url,
+                "has_origin": has_origin,
             }
         )
         return base
@@ -550,17 +608,20 @@ class UpdateManager:
         remote_ver = str(manifest.get("version") or "").strip()
         pkg_raw = str(manifest.get("download_url") or manifest.get("package_url") or manifest.get("package_name") or "").strip()
         if not remote_ver or not pkg_raw:
-            res = {
-                "ok": False,
-                "mode": mode,
-                "checked_at": checked_at,
-                "has_update": False,
-                "can_auto_update": False,
-                "local": local,
-                "feed_url": _sanitize_remote_url(feed_url),
-                "channel_label": channel_label,
-                "error": "更新清单缺少必填字段（version / download_url）",
-            }
+            res = self._attach_repo_hint(
+                {
+                    "ok": False,
+                    "mode": mode,
+                    "checked_at": checked_at,
+                    "has_update": False,
+                    "can_auto_update": False,
+                    "local": local,
+                    "feed_url": _sanitize_remote_url(feed_url),
+                    "channel_label": channel_label,
+                    "error": "更新清单缺少必填字段（version / download_url）",
+                },
+                local,
+            )
             with self._state_lock:
                 self._last_check = res
             return res
@@ -634,16 +695,19 @@ class UpdateManager:
                 raise ValueError("更新清单 JSON 必须是对象")
             _authenticate_manifest(manifest, read_version_metadata(self.root_dir)["release_public_key"])
         except Exception as exc:
-            res = {
-                "ok": False,
-                "mode": "feed",
-                "checked_at": checked_at,
-                "has_update": False,
-                "can_auto_update": False,
-                "local": local,
-                "feed_url": _sanitize_remote_url(feed_url),
-                "error": f"读取静态更新源失败：{exc}",
-            }
+            res = self._attach_repo_hint(
+                {
+                    "ok": False,
+                    "mode": "feed",
+                    "checked_at": checked_at,
+                    "has_update": False,
+                    "can_auto_update": False,
+                    "local": local,
+                    "feed_url": _sanitize_remote_url(feed_url),
+                    "error": f"读取静态更新源失败：{exc}",
+                },
+                local,
+            )
             with self._state_lock:
                 self._last_check = res
             return res
@@ -705,17 +769,20 @@ class UpdateManager:
                 "也可点下方「高级选项 → 导入更新包 (.zip)」离线升级。"
             )
         else:
-            err_msg = f"GitHub 直连与国内加速镜像均未能连通（{'；'.join(errors[:3])}）。可稍后重试或使用离线 .zip 更新包。"
-        res = {
-            "ok": False,
-            "mode": "release",
-            "checked_at": checked_at,
-            "has_update": False,
-            "can_auto_update": False,
-            "local": local,
-            "feed_url": f"https://github.com/{release_repo}/releases",
-            "error": err_msg,
-        }
+            err_msg = f"无法从 GitHub 获取最新更新清单（{'；'.join(errors[:3])}）。可稍后重试或前往仓库下载离线 .zip 更新包。"
+        res = self._attach_repo_hint(
+            {
+                "ok": False,
+                "mode": "release",
+                "checked_at": checked_at,
+                "has_update": False,
+                "can_auto_update": False,
+                "local": local,
+                "feed_url": f"https://github.com/{release_repo}/releases",
+                "error": err_msg,
+            },
+            local,
+        )
         with self._state_lock:
             self._last_check = res
         return res
@@ -866,7 +933,7 @@ class UpdateManager:
                 timeout_s=timeout_s,
             )
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            return self._attach_repo_hint({"ok": False, "error": str(exc)})
         finally:
             self._op_lock.release()
 
@@ -912,30 +979,36 @@ class UpdateManager:
                 return res
 
             if not local["has_origin"]:
-                res = {
-                    "ok": False,
-                    "mode": "git",
-                    "checked_at": checked_at,
-                    "has_update": False,
-                    "can_auto_update": False,
-                    "local": local,
-                    "error": "当前 Git 仓库尚未配置 origin 远程地址，可改用上方静态更新源或离线 .zip 包升级。",
-                }
+                res = self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "mode": "git",
+                        "checked_at": checked_at,
+                        "has_update": False,
+                        "can_auto_update": False,
+                        "local": local,
+                        "error": "当前 Git 仓库尚未配置 origin 远程地址，可改用 GitHub Releases 或离线 .zip 包升级。",
+                    },
+                    local,
+                )
                 with self._state_lock:
                     self._last_check = res
                 return res
 
             branch = local["branch"] or "main"
             if branch == "HEAD":
-                res = {
-                    "ok": False,
-                    "mode": "git",
-                    "checked_at": checked_at,
-                    "has_update": False,
-                    "can_auto_update": False,
-                    "local": local,
-                    "error": "当前处于游离 HEAD 状态，请先切回主分支再检测更新。",
-                }
+                res = self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "mode": "git",
+                        "checked_at": checked_at,
+                        "has_update": False,
+                        "can_auto_update": False,
+                        "local": local,
+                        "error": "当前处于游离 HEAD 状态，请先切回主分支再检测更新。",
+                    },
+                    local,
+                )
                 with self._state_lock:
                     self._last_check = res
                 return res
@@ -944,16 +1017,19 @@ class UpdateManager:
             if rc_f != 0:
                 hint = err_f or "无法连接远程 Git 仓库"
                 if any(k in hint.lower() for k in ("authentication", "could not read username", "permission denied", "403", "401")):
-                    hint += "（若不希望在终端登录 Git 凭据，建议改用只读静态更新源或离线 .zip 包更新）"
-                res = {
-                    "ok": False,
-                    "mode": "git",
-                    "checked_at": checked_at,
-                    "has_update": False,
-                    "can_auto_update": False,
-                    "local": local,
-                    "error": f"检查更新失败：{hint}",
-                }
+                    hint += "（若不希望在终端登录 Git 凭据，建议改用 GitHub Releases 或离线 .zip 包更新）"
+                res = self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "mode": "git",
+                        "checked_at": checked_at,
+                        "has_update": False,
+                        "can_auto_update": False,
+                        "local": local,
+                        "error": f"检查更新失败：{hint}",
+                    },
+                    local,
+                )
                 with self._state_lock:
                     self._last_check = res
                 return res
@@ -1036,7 +1112,7 @@ class UpdateManager:
             if feed_url:
                 chk = self._check_static_feed_unlocked(feed_url, local, timeout_s=min(timeout_s, 25.0))
                 if not chk.get("ok"):
-                    return {"ok": False, "error": chk.get("error") or "无法读取静态更新源"}
+                    return self._attach_repo_hint({"ok": False, "error": chk.get("error") or "无法读取静态更新源"}, local)
                 if not chk.get("has_update"):
                     return {
                         "ok": True,
@@ -1047,7 +1123,7 @@ class UpdateManager:
                     }
                 pkg_url = str(chk.get("_raw_package_url") or "")
                 if not pkg_url:
-                    return {"ok": False, "error": "更新清单未提供有效的 package_url"}
+                    return self._attach_repo_hint({"ok": False, "error": "更新清单未提供有效的 package_url"}, local)
                 try:
                     zip_bytes = _http_get_bounded(pkg_url, max_bytes=MAX_UPDATE_ZIP_BYTES, timeout_s=timeout_s)
                     return self._apply_zip_bytes_unlocked(
@@ -1058,13 +1134,13 @@ class UpdateManager:
                         timeout_s=timeout_s,
                     )
                 except Exception as exc:
-                    return {"ok": False, "error": f"下载或应用静态更新包失败：{exc}"}
+                    return self._attach_repo_hint({"ok": False, "error": f"下载或应用静态更新包失败：{exc}"}, local)
 
             release_repo = str(local.get("release_repo") or "").strip()
             if local["mode"] == "release" and release_repo:
                 chk = self._check_github_release_unlocked(release_repo, local, timeout_s=min(timeout_s, 20.0))
                 if not chk.get("ok"):
-                    return {"ok": False, "error": chk.get("error") or "无法获取最新 Release 清单"}
+                    return self._attach_repo_hint({"ok": False, "error": chk.get("error") or "无法获取最新 Release 清单"}, local)
                 if not chk.get("has_update"):
                     return {
                         "ok": True,
@@ -1075,7 +1151,7 @@ class UpdateManager:
                     }
                 pkg_url = str(chk.get("_raw_package_url") or "")
                 if not pkg_url:
-                    return {"ok": False, "error": "Release 更新清单未提供有效的更新包地址"}
+                    return self._attach_repo_hint({"ok": False, "error": "Release 更新清单未提供有效的更新包地址"}, local)
                 try:
                     zip_bytes, used_channel = self._download_github_release_zip(
                         release_repo,
@@ -1092,39 +1168,48 @@ class UpdateManager:
                         timeout_s=timeout_s,
                     )
                 except Exception as exc:
-                    return {"ok": False, "error": f"下载或应用 Release 更新包失败：{exc}"}
+                    return self._attach_repo_hint({"ok": False, "error": f"下载或应用 Release 更新包失败：{exc}"}, local)
 
             if local["mode"] != "git":
-                return {
-                    "ok": False,
-                    "error": "尚未配置在线静态更新源（latest.json）；你也可以直接使用「选择本地更新包 (.zip)」离线升级。",
-                }
+                return self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "error": "尚未配置在线更新源；你也可以前往仓库下载最新包，或使用「选择本地更新包 (.zip)」离线升级。",
+                    },
+                    local,
+                )
             if not local["has_origin"]:
-                return {"ok": False, "error": "尚未配置 origin 远程地址。"}
+                return self._attach_repo_hint({"ok": False, "error": "尚未配置 origin 远程地址。"}, local)
             if local["dirty"]:
-                return {
-                    "ok": False,
-                    "error": "本地存在未提交文件改动，为保护你的修改已拒绝覆盖更新。",
-                    "dirty_files": local["dirty_files"],
-                }
+                return self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "error": "本地存在未提交文件改动，为保护你的修改已拒绝覆盖更新。",
+                        "dirty_files": local["dirty_files"],
+                    },
+                    local,
+                )
 
             branch = local["branch"] or "main"
             if branch == "HEAD":
-                return {"ok": False, "error": "当前处于游离 HEAD 状态，请先切回主分支。"}
+                return self._attach_repo_hint({"ok": False, "error": "当前处于游离 HEAD 状态，请先切回主分支。"}, local)
 
             old_sha = local["local_sha"] or ""
             old_short = local["local_short_sha"] or old_sha[:7]
 
             rc_f, _, err_f = self._run_git(["fetch", "--quiet", "origin", branch], timeout_s=25.0)
             if rc_f != 0:
-                return {"ok": False, "error": f"拉取远程分支信息失败：{err_f or '网络或凭据异常'}"}
+                return self._attach_repo_hint({"ok": False, "error": f"拉取远程分支信息失败：{err_f or '网络或凭据异常'}"}, local)
 
             rc_p, out_p, err_p = self._run_git(["pull", "--ff-only", "origin", branch], timeout_s=min(timeout_s, 45.0))
             if rc_p != 0:
-                return {
-                    "ok": False,
-                    "error": f"安全快进更新（git pull --ff-only）失败：{err_p or out_p or '存在分叉或冲突'}",
-                }
+                return self._attach_repo_hint(
+                    {
+                        "ok": False,
+                        "error": f"安全快进更新（git pull --ff-only）失败：{err_p or out_p or '存在分叉或冲突'}",
+                    },
+                    local,
+                )
 
             new_local = self.get_local_info()
             new_sha = new_local["local_sha"] or old_sha

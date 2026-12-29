@@ -1615,8 +1615,8 @@
             <div id="updateLocalSubject" class="text-[11px] text-slate-400 break-words">—</div>
           </div>
           <div class="card-sub p-2.5 space-y-1">
-            <div class="text-[11px] font-semibold text-emerald-300">☁ 官方发布状态</div>
-            <div id="updateRemoteStatus" class="text-slate-200 leading-relaxed break-words">点击下方「检查更新」自动检测最新发行版（支持国内镜像自动回退）</div>
+            <div class="text-[11px] font-semibold text-emerald-300">☁ GitHub 官方发布状态</div>
+            <div id="updateRemoteStatus" class="text-slate-200 leading-relaxed break-words">默认从 GitHub 检查并获取最新版本（更新失败时将展示仓库地址，支持手动下载或离线导入）</div>
             <div id="updateRepoLinkWrap" class="text-[11px] text-slate-400"></div>
           </div>
         </div>
@@ -1651,9 +1651,9 @@
               </div>
             </div>
             <div class="space-y-1">
-              <div class="text-slate-400">自定义只读静态更新源（覆盖默认的 GitHub Releases + 国内镜像）：</div>
+              <div class="text-slate-400">自定义只读静态更新源（留空则默认从 GitHub 更新）：</div>
               <div class="flex flex-wrap gap-2">
-                <input id="updateFeedUrlInput" type="text" class="inp flex-1 min-w-[220px] font-mono text-xs" placeholder="留空使用默认 GitHub Releases（自动国内镜像回退）" />
+                <input id="updateFeedUrlInput" type="text" class="inp flex-1 min-w-[220px] font-mono text-xs" placeholder="留空默认从 GitHub（Neri886/OpticBench）更新" />
                 <button id="btnSaveFeedUrl" type="button" onclick="saveUpdateFeedUrl()" class="btn btn-ghost text-xs">保存</button>
               </div>
             </div>

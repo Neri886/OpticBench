@@ -278,6 +278,88 @@ print("EXTRACTED_OFFLINE_SMOKE_OK")
             )
             self.assertIn("EXTRACTED_OFFLINE_SMOKE_OK", proc.stdout)
 
+    def test_updater_defaults_to_github_and_shows_repo_url_on_failure(self) -> None:
+        import json
+        from opticbench import updater
+
+        expected_repo = "https://github.com/Neri886/OpticBench"
+        expected_rel = f"{expected_repo}/releases"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "opticbench").mkdir()
+            (root / "opticbench" / "version.json").write_text(
+                json.dumps({"version": "0.6.0", "release_repo": "Neri886/OpticBench"}),
+                encoding="utf-8",
+            )
+            mgr = updater.UpdateManager(root, app_version="0.6.0", feed_url_getter=lambda: "")
+            local = mgr.get_local_info()
+            self.assertEqual(local["mode"], "release")
+            self.assertEqual(local["repo_url"], expected_repo)
+            self.assertEqual(local["releases_url"], expected_rel)
+
+            # 1. Release check network failure surfaces repo_url & releases_url
+            with patch.dict(os.environ, {"OPTICBENCH_GH_MIRRORS": ""}), \
+                 patch.object(updater, "_http_get_bounded", side_effect=RuntimeError("network unreachable")):
+                chk_fail = mgr.check_for_updates()
+            self.assertFalse(chk_fail["ok"])
+            self.assertEqual(chk_fail["repo_url"], expected_repo)
+            self.assertEqual(chk_fail["releases_url"], expected_rel)
+            self.assertIn(expected_repo, chk_fail["error"])
+
+            # 2. Release check HTTP 404 surfaces repo_url & releases_url
+            with patch.dict(os.environ, {"OPTICBENCH_GH_MIRRORS": ""}), \
+                 patch.object(updater, "_http_get_bounded", side_effect=RuntimeError("下载失败（HTTP 404）")):
+                chk_404 = mgr.check_for_updates()
+            self.assertFalse(chk_404["ok"])
+            self.assertEqual(chk_404["repo_url"], expected_repo)
+            self.assertIn(expected_repo, chk_404["error"])
+
+            # 3. Release apply failure surfaces repo_url
+            with patch.dict(os.environ, {"OPTICBENCH_GH_MIRRORS": ""}), \
+                 patch.object(updater, "_http_get_bounded", side_effect=RuntimeError("timed out")):
+                app_fail = mgr.apply_update(install_deps=False)
+            self.assertFalse(app_fail["ok"])
+            self.assertEqual(app_fail["repo_url"], expected_repo)
+            self.assertIn(expected_repo, app_fail["error"])
+
+            # 4. Custom feed failure still includes GitHub repo_url fallback
+            mgr_feed = updater.UpdateManager(
+                root, app_version="0.6.0", feed_url_getter=lambda: "https://example.invalid/latest.json"
+            )
+            with patch.object(updater, "_http_get_bounded", side_effect=RuntimeError("dns error")):
+                feed_fail = mgr_feed.check_for_updates()
+            self.assertFalse(feed_fail["ok"])
+            self.assertEqual(feed_fail["repo_url"], expected_repo)
+            self.assertIn(expected_repo, feed_fail["error"])
+
+            # 5. Invalid offline ZIP upload includes repo_url
+            zip_fail = mgr.apply_zip_package(b"not-a-zip", filename="broken.zip")
+            self.assertFalse(zip_fail["ok"])
+            self.assertEqual(zip_fail["repo_url"], expected_repo)
+            self.assertIn(expected_repo, zip_fail["error"])
+
+            # 6. Local git repo without origin falls back to GitHub Releases when release_repo is present
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(root), env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), env=git_env, check=True, capture_output=True)
+            local_no_origin = mgr.get_local_info()
+            self.assertEqual(local_no_origin["mode"], "release")
+            self.assertEqual(local_no_origin["repo_url"], expected_repo)
+
+        app_js = (ROOT / "web/app.js").read_text(encoding="utf-8")
+        index_html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        self.assertIn("DEFAULT_GITHUB_REPO_URL", app_js)
+        self.assertIn("GitHub 仓库地址：", app_js)
+        self.assertIn("默认从 GitHub", index_html)
+
 
 if __name__ == "__main__":
     unittest.main()
