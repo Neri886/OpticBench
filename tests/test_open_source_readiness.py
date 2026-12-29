@@ -142,8 +142,28 @@ class OpenSourceReadinessTests(unittest.TestCase):
         notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         self.assertIn("plotly.js (v2.35.2)", notices)
         self.assertIn("Tailwind CSS (Play CDN v3.4.17)", notices)
+        self.assertIn("Runtime Dependencies (Installed Separately)", notices)
+        self.assertIn("Trademark & Non-Affiliation Disclaimer", notices)
         self.assertGreaterEqual(notices.count("Permission is hereby granted, free of charge"), 2)
         self.assertTrue((ROOT / "LICENSE").is_file())
+
+        # Validate CITATION.cff (CFF 1.2.0 required keys, entity author with name, version sync)
+        import json
+        cff = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        ver_meta = json.loads((ROOT / "opticbench/version.json").read_text(encoding="utf-8"))
+        self.assertIn("cff-version: 1.2.0", cff)
+        self.assertRegex(cff, r'(?m)^message:\s*"?.+"?$')
+        self.assertRegex(cff, r'(?m)^title:\s*"?OpticBench"?$')
+        self.assertRegex(cff, r'(?m)^\s*-\s*name:\s*"?OpticBench Contributors"?$')
+        self.assertIn(f'version: "{ver_meta["version"]}"', cff)
+        self.assertIn('license: MIT', cff)
+        self.assertIn('repository-code: "https://github.com/Neri886/OpticBench"', cff)
+        self.assertNotIn("@qq.com", cff)
+
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("CITATION.cff", readme)
+        self.assertIn("MIT License", readme)
+        self.assertNotIn("```mermaid", readme)
 
         reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertRegex(reqs, r'pythonnet>=3\.0\.0;\s*sys_platform\s*==\s*"win32"')
@@ -175,7 +195,7 @@ class OpenSourceReadinessTests(unittest.TestCase):
             tracked = [
                 rel
                 for rel in release._git_tracked_files()
-                + release._git_paths("--others", "--exclude-standard", "--", "opticbench", "web", "tests", "THIRD_PARTY_NOTICES.md")
+                + release._git_paths("--others", "--exclude-standard", "--", "opticbench", "web", "tests", "THIRD_PARTY_NOTICES.md", "CITATION.cff")
                 if not release._forbidden(rel) and rel.lower() != "data/catalog.sqlite"
             ]
             # Deduplicate while preserving order
@@ -187,6 +207,7 @@ class OpenSourceReadinessTests(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("LICENSE", names)
                 self.assertIn("THIRD_PARTY_NOTICES.md", names)
+                self.assertIn("CITATION.cff", names)
                 self.assertFalse(any(n.lower().endswith((".zmf", ".zmx", ".sqlite", ".exe")) for n in names))
                 self.assertFalse(any("agy-architecture" in n.lower() for n in names))
                 extract_dir = work / "extracted"
@@ -359,6 +380,56 @@ print("EXTRACTED_OFFLINE_SMOKE_OK")
         self.assertIn("DEFAULT_GITHUB_REPO_URL", app_js)
         self.assertIn("GitHub 仓库地址：", app_js)
         self.assertIn("默认从 GitHub", index_html)
+
+    def test_updater_mid_write_failure_rolls_back_atomically(self) -> None:
+        """Verify mid-transaction os.replace failure restores already-written files and preserves data/."""
+        import io
+        from opticbench import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "opticbench").mkdir()
+            (root / "web").mkdir()
+            (root / "data").mkdir()
+            (root / "opticbench/server.py").write_text("# old server\n", encoding="utf-8")
+            (root / "opticbench/version.json").write_text('{"version": "0.5.0"}\n', encoding="utf-8")
+            (root / "web/index.html").write_text("<html>old</html>\n", encoding="utf-8")
+            (root / "data/catalog.sqlite").write_bytes(b"KEEP_ME_INTACT")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("opticbench/server.py", "# new server\n")
+                zf.writestr("opticbench/version.json", '{"version": "0.6.0"}\n')
+                zf.writestr("web/index.html", "<html>new</html>\n")
+                zf.writestr("opticbench/new_only.py", "# new file\n")
+            zip_bytes = buf.getvalue()
+
+            real_replace = os.replace
+            calls = {"count": 0}
+
+            def _flaky_replace(src, dst):
+                # Allow staging writes/first target swap, then fail on the second real target swap
+                if ".ob-update-" not in str(dst):
+                    calls["count"] += 1
+                    if calls["count"] == 2:
+                        raise PermissionError("simulated mid-update file lock")
+                return real_replace(src, dst)
+
+            mgr = updater.UpdateManager(root, app_version="0.5.0", feed_url_getter=lambda: "")
+            with patch("opticbench.updater.os.replace", side_effect=_flaky_replace):
+                res = mgr.apply_zip_package(zip_bytes, filename="OpticBench-update-v0.6.0.zip", install_deps=False)
+
+            self.assertFalse(res["ok"])
+            self.assertIn("simulated mid-update file lock", res["error"])
+            self.assertIn("https://github.com/Neri886/OpticBench", res["error"])
+            # Every pre-existing file must be restored verbatim, newly added file removed, data/ untouched
+            self.assertEqual((root / "opticbench/server.py").read_text(encoding="utf-8"), "# old server\n")
+            self.assertEqual((root / "opticbench/version.json").read_text(encoding="utf-8"), '{"version": "0.5.0"}\n')
+            self.assertEqual((root / "web/index.html").read_text(encoding="utf-8"), "<html>old</html>\n")
+            self.assertFalse((root / "opticbench/new_only.py").exists())
+            self.assertEqual((root / "data/catalog.sqlite").read_bytes(), b"KEEP_ME_INTACT")
+            # No leftover staging directory
+            self.assertEqual([p.name for p in root.glob(".ob-update-*")], [])
 
 
 if __name__ == "__main__":

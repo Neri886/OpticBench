@@ -4,5 +4,5 @@
   "released_at": "2026-12-29",
   "release_repo": "Neri886/OpticBench",
   "release_public_key": "",
-  "notes": "开源首版准备完成：科研助手平台与 Optical CodeAct、双引擎精度与 Zemax 单写者事务、AI 光学理解与色差/滑轨精度升级、Windows 8.3 短路径与 SQLite 3.45+ UDF 兼容修复、无外部引擎预览指引与第三方许可声明。"
+  "notes": "开源首版 v0.6.0：科研助手平台与 Optical CodeAct、双引擎精度与 Zemax 单写者事务、AI 光学理解与色差/滑轨精度升级、默认 GitHub 更新与失败仓库引导、Windows 8.3 短路径与 SQLite 3.45+ UDF 兼容修复、零引擎预览指引与完整开源许可/引用文档。"
 }

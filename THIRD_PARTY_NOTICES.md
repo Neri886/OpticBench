@@ -9,6 +9,14 @@ This repository vendors the following third-party client libraries under `web/ve
 - **LensBench (`lb.exe`)** and **Ansys Zemax OpticStudio (ZOS-API)** are separate third-party tools and are **not** bundled or redistributed in this repository or in release archives. Users must obtain and license them independently from their respective providers.
 - **Commercial lens catalogs (`.ZMF` / `.zmx` / `data/catalog.sqlite`)** such as Zemax `Stockcat` vendor libraries are **not** tracked in Git or redistributed in release archives. Only 7 built-in parametric axicon definitions (`OPTICBENCH_LAB`) ship in code for quick previewing.
 
+## Runtime Dependencies (Installed Separately)
+
+Python runtime packages listed in [requirements.txt](requirements.txt) (and optional packages such as `scipy`) are **not** vendored or redistributed in this repository or in release archives. Users install them separately via `pip` under their respective upstream open-source licenses.
+
+## Trademark & Non-Affiliation Disclaimer
+
+OpticBench is an independent open-source project and is **not** affiliated with, sponsored by, or endorsed by Ansys, Inc. (Zemax OpticStudio), LensBench, Thorlabs, Edmund Optics, Schott, or any other third-party software or optical component vendor. All third-party product names, file format names, and trademarks belong to their respective owners.
+
 ---
 
 ## 1. plotly.js (v2.35.2)
