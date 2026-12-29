@@ -1034,18 +1034,38 @@ class UpdateManager:
                     self._last_check = res
                 return res
 
-            remote_ref = f"origin/{branch}"
-            _, remote_sha, _ = self._run_git(["rev-parse", remote_ref], timeout_s=5.0)
+            # Read the branch just fetched, not a possibly stale or absent
+            # origin/<branch> tracking ref (custom fetch refspecs are supported).
+            rc_s, remote_sha, _ = self._run_git(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], timeout_s=5.0)
+            if rc_s != 0 or not remote_sha:
+                res = self._attach_repo_hint({
+                    "ok": False, "mode": "git", "checked_at": checked_at,
+                    "has_update": False, "can_auto_update": False, "local": local,
+                    "error": "检查更新失败：无法解析刚拉取的远程提交。",
+                }, local)
+                with self._state_lock:
+                    self._last_check = res
+                return res
+            remote_ref = remote_sha
             _, remote_short, _ = self._run_git(["rev-parse", "--short", remote_ref], timeout_s=5.0)
             _, rlog, _ = self._run_git(["log", "-1", "--format=%ci|%s", remote_ref], timeout_s=5.0)
             remote_date, remote_subject = ("", "")
             if "|" in rlog:
                 remote_date, remote_subject = rlog.split("|", 1)
 
-            _, behind_s, _ = self._run_git(["rev-list", "--count", f"HEAD..{remote_ref}"], timeout_s=5.0)
-            _, ahead_s, _ = self._run_git(["rev-list", "--count", f"{remote_ref}..HEAD"], timeout_s=5.0)
-            behind_count = int(behind_s) if behind_s.isdigit() else 0
-            ahead_count = int(ahead_s) if ahead_s.isdigit() else 0
+            rc_behind, behind_s, _ = self._run_git(["rev-list", "--count", f"HEAD..{remote_ref}"], timeout_s=5.0)
+            rc_ahead, ahead_s, _ = self._run_git(["rev-list", "--count", f"{remote_ref}..HEAD"], timeout_s=5.0)
+            if rc_behind != 0 or rc_ahead != 0 or not behind_s.isdigit() or not ahead_s.isdigit():
+                res = self._attach_repo_hint({
+                    "ok": False, "mode": "git", "checked_at": checked_at,
+                    "has_update": False, "can_auto_update": False, "local": local,
+                    "error": "检查更新失败：无法比较本地与远程提交。",
+                }, local)
+                with self._state_lock:
+                    self._last_check = res
+                return res
+            behind_count = int(behind_s)
+            ahead_count = int(ahead_s)
 
             pending_commits: list[dict[str, str]] = []
             if behind_count > 0:
