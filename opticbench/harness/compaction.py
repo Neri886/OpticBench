@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import re
 from uuid import uuid4
@@ -84,6 +85,7 @@ def is_context_overflow(exc):
 
 class ToolSpool:
     _lock = threading.Lock()
+    _last_mtime_ns = 0
 
     def __init__(self, directory, max_files=60):
         self.max_files = max(1, max_files)
@@ -102,6 +104,10 @@ class ToolSpool:
                 temp.unlink(missing_ok=True)
             older = [p for p in self.directory.glob("*.json")
                      if p != target and re.fullmatch("[0-9a-f]{32}", p.stem) and p.is_file()]
+            max_existing = max((p.stat().st_mtime_ns for p in older), default=0)
+            now_ns = max(target.stat().st_mtime_ns, ToolSpool._last_mtime_ns + 1_000, max_existing + 1_000)
+            ToolSpool._last_mtime_ns = now_ns
+            os.utime(target, ns=(now_ns, now_ns))
             for path in sorted(older, key=lambda p: p.stat().st_mtime_ns)[:max(0, len(older) + 1 - self.max_files)]:
                 path.unlink(missing_ok=True)
         return spool_id
