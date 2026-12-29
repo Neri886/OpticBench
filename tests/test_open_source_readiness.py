@@ -399,24 +399,23 @@ print("EXTRACTED_OFFLINE_SMOKE_OK")
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("opticbench/server.py", "# new server\n")
+                zf.writestr("opticbench/new_only.py", "# new file\n")
                 zf.writestr("opticbench/version.json", '{"version": "0.6.0"}\n')
                 zf.writestr("web/index.html", "<html>new</html>\n")
-                zf.writestr("opticbench/new_only.py", "# new file\n")
             zip_bytes = buf.getvalue()
 
-            real_replace = os.replace
+            real_replace = Path.replace
             calls = {"count": 0}
 
-            def _flaky_replace(src, dst):
-                # Allow staging writes/first target swap, then fail on the second real target swap
-                if ".ob-update-" not in str(dst):
-                    calls["count"] += 1
-                    if calls["count"] == 2:
-                        raise PermissionError("simulated mid-update file lock")
-                return real_replace(src, dst)
+            def _flaky_replace(self_path, target):
+                # Allow 1st modified file + 2nd new file to swap, then fail on the 3rd swap
+                calls["count"] += 1
+                if calls["count"] == 3:
+                    raise PermissionError("simulated mid-update file lock")
+                return real_replace(self_path, target)
 
             mgr = updater.UpdateManager(root, app_version="0.5.0", feed_url_getter=lambda: "")
-            with patch("opticbench.updater.os.replace", side_effect=_flaky_replace):
+            with patch.object(Path, "replace", _flaky_replace):
                 res = mgr.apply_zip_package(zip_bytes, filename="OpticBench-update-v0.6.0.zip", install_deps=False)
 
             self.assertFalse(res["ok"])
