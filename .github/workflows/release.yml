@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   verify-windows:
-    name: Pre-release Windows Gate (Python 3.12)
+    name: Pre-release Windows Gate (Python ${{ matrix.python-version }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     env:
       PYTHONUTF8: "1"
     steps:
@@ -21,10 +25,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
