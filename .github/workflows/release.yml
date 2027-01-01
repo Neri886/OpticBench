@@ -54,6 +54,8 @@ jobs:
   release:
     name: Build & Publish GitHub Release
     needs: [verify-windows]
+    # Manual branch dispatches are verification-only; publish tagged sources.
+    if: ${{ success() && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -77,7 +79,9 @@ jobs:
           ver = str(v["version"]).strip()
           ref = os.environ.get("GITHUB_REF_NAME", "")
           tag = f"v{ver}"
-          if os.environ.get("GITHUB_REF_TYPE") == "tag" and ref != tag:
+          if os.environ.get("GITHUB_REF_TYPE") != "tag":
+              raise SystemExit("Release publishing requires a version tag")
+          if ref != tag:
               raise SystemExit(f"Tag {ref} does not match opticbench/version.json ({tag})")
           print(f"version={ver}")
           print(f"tag={tag}")
