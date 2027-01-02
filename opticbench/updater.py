@@ -1026,7 +1026,10 @@ class UpdateManager:
                         ["rev-parse", "--verify", check_ref + "^{commit}"], timeout_s=5.0
                     )
             finally:
-                self._run_git(["update-ref", "-d", check_ref], timeout_s=5.0)
+                rc_cleanup, _, _ = self._run_git(["update-ref", "-d", check_ref], timeout_s=5.0)
+            if rc_cleanup != 0:
+                rc_f = rc_cleanup
+                err_f = f"无法清理临时引用 {check_ref}。{err_f}".strip()
             if rc_f != 0:
                 hint = err_f or "无法连接远程 Git 仓库"
                 if any(k in hint.lower() for k in ("authentication", "could not read username", "permission denied", "403", "401")):

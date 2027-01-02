@@ -92,6 +92,20 @@ class GitUpdateRefTests(unittest.TestCase):
         self.assertFalse(result["can_auto_update"])
         self.assertFalse(self.git(self.checkout, "for-each-ref", "refs/opticbench/checks"))
 
+    def test_cleanup_failure_is_reported(self):
+        actual = self.manager._run_git
+
+        def fail_cleanup(args, **kwargs):
+            if args[:2] == ["update-ref", "-d"]:
+                return 1, "", "ref locked"
+            return actual(args, **kwargs)
+
+        with patch.object(self.manager, "_run_git", side_effect=fail_cleanup):
+            result = self.manager.check_for_updates()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["can_auto_update"])
+        self.assertIn("清理", result["error"])
+
     def test_comparison_error_is_not_latest(self):
         actual_run_git = self.manager._run_git
 
