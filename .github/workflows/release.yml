@@ -30,6 +30,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Verify version tag before granting publish access
+        if: github.ref_type == 'tag'
+        shell: python
+        run: |
+          import json, os, pathlib
+          version = json.loads(pathlib.Path("opticbench/version.json").read_text(encoding="utf-8"))["version"]
+          expected = f"v{str(version).strip()}"
+          if os.environ["GITHUB_REF_NAME"] != expected:
+              raise SystemExit(f"Expected release tag {expected}")
+
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -38,15 +48,17 @@ jobs:
       - name: Install dependencies and Ruff
         run: python -m pip install -r requirements.txt ruff
 
-      - name: Check Python and JavaScript
-        run: |
-          ruff check --no-cache --target-version py310 --select F401,F811,F821,F841 opticbench/
-          node --check web/app.js
+      - name: Check Python
+        run: ruff check --no-cache --target-version py310 --select F401,F811,F821,F841 opticbench/
 
-      - name: Run unit tests and evals
-        run: |
-          python -u -m unittest discover -s tests -p "test_*.py"
-          python -u -m tests.evals.runner --split all
+      - name: Check JavaScript
+        run: node --check web/app.js
+
+      - name: Run unit tests
+        run: python -u -m unittest discover -s tests -p "test_*.py"
+
+      - name: Run evals
+        run: python -u -m tests.evals.runner --split all
 
       - name: Smoke-test release archives on Windows
         run: python scripts/build_release.py --no-catalog --verify-extract
