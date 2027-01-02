@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
@@ -1013,7 +1014,22 @@ class UpdateManager:
                     self._last_check = res
                 return res
 
-            rc_f, _, err_f = self._run_git(["fetch", "--quiet", "origin", branch], timeout_s=timeout_s)
+            # FETCH_HEAD is shared with unrelated fetches in this checkout.
+            check_ref = f"refs/opticbench/checks/{uuid.uuid4().hex}"
+            try:
+                rc_f, _, err_f = self._run_git(
+                    ["fetch", "--quiet", "--no-write-fetch-head", "origin", f"refs/heads/{branch}:{check_ref}"],
+                    timeout_s=timeout_s,
+                )
+                if rc_f == 0:
+                    rc_s, remote_sha, _ = self._run_git(
+                        ["rev-parse", "--verify", check_ref + "^{commit}"], timeout_s=5.0
+                    )
+            finally:
+                rc_cleanup, _, _ = self._run_git(["update-ref", "-d", check_ref], timeout_s=5.0)
+            if rc_cleanup != 0:
+                rc_f = rc_cleanup
+                err_f = f"无法清理临时引用 {check_ref}。{err_f}".strip()
             if rc_f != 0:
                 hint = err_f or "无法连接远程 Git 仓库"
                 if any(k in hint.lower() for k in ("authentication", "could not read username", "permission denied", "403", "401")):
@@ -1034,18 +1050,35 @@ class UpdateManager:
                     self._last_check = res
                 return res
 
-            remote_ref = f"origin/{branch}"
-            _, remote_sha, _ = self._run_git(["rev-parse", remote_ref], timeout_s=5.0)
+            if rc_s != 0 or not remote_sha:
+                res = self._attach_repo_hint({
+                    "ok": False, "mode": "git", "checked_at": checked_at,
+                    "has_update": False, "can_auto_update": False, "local": local,
+                    "error": "检查更新失败：无法解析刚拉取的远程提交。",
+                }, local)
+                with self._state_lock:
+                    self._last_check = res
+                return res
+            remote_ref = remote_sha
             _, remote_short, _ = self._run_git(["rev-parse", "--short", remote_ref], timeout_s=5.0)
             _, rlog, _ = self._run_git(["log", "-1", "--format=%ci|%s", remote_ref], timeout_s=5.0)
             remote_date, remote_subject = ("", "")
             if "|" in rlog:
                 remote_date, remote_subject = rlog.split("|", 1)
 
-            _, behind_s, _ = self._run_git(["rev-list", "--count", f"HEAD..{remote_ref}"], timeout_s=5.0)
-            _, ahead_s, _ = self._run_git(["rev-list", "--count", f"{remote_ref}..HEAD"], timeout_s=5.0)
-            behind_count = int(behind_s) if behind_s.isdigit() else 0
-            ahead_count = int(ahead_s) if ahead_s.isdigit() else 0
+            rc_behind, behind_s, _ = self._run_git(["rev-list", "--count", f"HEAD..{remote_ref}"], timeout_s=5.0)
+            rc_ahead, ahead_s, _ = self._run_git(["rev-list", "--count", f"{remote_ref}..HEAD"], timeout_s=5.0)
+            if rc_behind != 0 or rc_ahead != 0 or not behind_s.isdigit() or not ahead_s.isdigit():
+                res = self._attach_repo_hint({
+                    "ok": False, "mode": "git", "checked_at": checked_at,
+                    "has_update": False, "can_auto_update": False, "local": local,
+                    "error": "检查更新失败：无法比较本地与远程提交。",
+                }, local)
+                with self._state_lock:
+                    self._last_check = res
+                return res
+            behind_count = int(behind_s)
+            ahead_count = int(ahead_s)
 
             pending_commits: list[dict[str, str]] = []
             if behind_count > 0:
