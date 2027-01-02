@@ -62,6 +62,50 @@ class GitUpdateRefTests(unittest.TestCase):
         self.git(self.checkout, "update-ref", "-d", "refs/remotes/origin/main")
         self.assert_update_detected()
 
+    def test_overlapping_fetch_cannot_replace_checked_commit(self):
+        self.git(self.upstream, "branch", "other", "HEAD^")
+        actual = self.manager._run_git
+
+        def overlap(args, **kwargs):
+            result = actual(args, **kwargs)
+            if args[0] == "fetch" and result[0] == 0:
+                self.git(self.checkout, "fetch", "origin", "other")
+            return result
+
+        with patch.object(self.manager, "_run_git", side_effect=overlap):
+            self.assert_update_detected()
+        self.assertEqual(self.git(self.checkout, "rev-parse", "FETCH_HEAD"),
+                         self.git(self.checkout, "rev-parse", "HEAD"))
+        self.assertFalse(self.git(self.checkout, "for-each-ref", "refs/opticbench/checks"))
+
+    def test_failed_resolution_cleans_private_ref(self):
+        actual = self.manager._run_git
+
+        def fail_resolution(args, **kwargs):
+            if args[:2] == ["rev-parse", "--verify"] and args[-1].endswith("^{commit}"):
+                return 128, "", "cannot resolve"
+            return actual(args, **kwargs)
+
+        with patch.object(self.manager, "_run_git", side_effect=fail_resolution):
+            result = self.manager.check_for_updates()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["can_auto_update"])
+        self.assertFalse(self.git(self.checkout, "for-each-ref", "refs/opticbench/checks"))
+
+    def test_cleanup_failure_is_reported(self):
+        actual = self.manager._run_git
+
+        def fail_cleanup(args, **kwargs):
+            if args[:2] == ["update-ref", "-d"]:
+                return 1, "", "ref locked"
+            return actual(args, **kwargs)
+
+        with patch.object(self.manager, "_run_git", side_effect=fail_cleanup):
+            result = self.manager.check_for_updates()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["can_auto_update"])
+        self.assertIn("清理", result["error"])
+
     def test_comparison_error_is_not_latest(self):
         actual_run_git = self.manager._run_git
 
